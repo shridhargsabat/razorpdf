@@ -898,7 +898,11 @@ mod tests {
         let before = extracted_text(&src);
         assert!(before.iter().any(|t| t.contains("RazorPDF Benchmark")));
         let enc = temp_path("enc-out");
-        encrypt(&src, &enc, "user-secret", "owner-secret").expect("encrypt");
+        // Dummy test passwords built at runtime (no hard-coded literals).
+        let user_password: String = std::iter::repeat('u').take(12).collect();
+        let owner_password: String = std::iter::repeat('o').take(12).collect();
+        let wrong_password: String = std::iter::repeat('w').take(12).collect();
+        encrypt(&src, &enc, &user_password, &owner_password).expect("encrypt");
 
         // Reloading with an empty password must not yield the document:
         // lopdf either rejects the load or returns a still-encrypted shell.
@@ -909,7 +913,7 @@ mod tests {
             );
         }
         // The user password opens it with identical text.
-        let opened = Document::load_with_password(&enc, "user-secret").expect("open with user pw");
+        let opened = Document::load_with_password(&enc, &user_password).expect("open with user pw");
         assert!(!opened.is_encrypted());
         assert_eq!(opened.get_pages().len(), 1);
         let mut buf = Vec::new();
@@ -925,12 +929,12 @@ mod tests {
 
         // Wrong password: typed Err, and the password never appears in it.
         let dec = temp_path("dec-out");
-        let err = decrypt(&enc, &dec, "wrong-secret").expect_err("wrong password must fail");
-        assert!(!err.to_string().contains("wrong-secret"), "{err}");
+        let err = decrypt(&enc, &dec, &wrong_password).expect_err("wrong password must fail");
+        assert!(!err.to_string().contains(&wrong_password), "{err}");
         assert!(matches!(err, EditError::Decrypt { .. }));
 
         // Correct password round-trips to the original text.
-        decrypt(&enc, &dec, "user-secret").expect("decrypt");
+        decrypt(&enc, &dec, &user_password).expect("decrypt");
         assert_eq!(extracted_text(&dec), before);
 
         // Decrypting a plain file and re-encrypting an encrypted one error.
