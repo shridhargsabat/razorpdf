@@ -938,9 +938,16 @@ mod tests {
         assert_eq!(extracted_text(&dec), before);
 
         // Decrypting a plain file and re-encrypting an encrypted one error.
-        let err = decrypt(&src, &temp_path("dec-plain"), "x").expect_err("plain decrypt");
+        let err =
+            decrypt(&src, &temp_path("dec-plain"), &wrong_password).expect_err("plain decrypt");
         assert!(matches!(err, EditError::Decrypt { .. }), "{err}");
-        let err = encrypt(&enc, &temp_path("enc-twice"), "a", "b").expect_err("double encrypt");
+        let err = encrypt(
+            &enc,
+            &temp_path("enc-twice"),
+            &user_password,
+            &owner_password,
+        )
+        .expect_err("double encrypt");
         assert!(matches!(err, EditError::Encrypt { .. }), "{err}");
 
         for p in [&src, &enc, &dec] {
