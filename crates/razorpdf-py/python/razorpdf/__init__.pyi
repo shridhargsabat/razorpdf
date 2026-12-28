@@ -81,3 +81,55 @@ def to_columnar_dict(path: str) -> dict[str, list[Any]]:
 def to_jsonl(path: str) -> str:
     """Render grounded chunks as newline-delimited JSON (one record/line)."""
     ...
+
+def merge(
+    paths: list[str],
+    output: str,
+    bookmarks: bool = ...,
+) -> dict[str, Any]:
+    """Merge PDFs in order into one output file.
+
+    Returns `{output, page_count, input_page_counts, bookmarks}`.
+    """
+    ...
+
+def split(
+    path: str,
+    ranges: str,
+    output: str,
+    rotate: int | None = ...,
+) -> dict[str, Any]:
+    """Extract 1-based page ranges from a PDF into an output file.
+
+    Returns `{output, page_count, pages}`.
+    """
+    ...
+
+def rotate(
+    path: str,
+    output: str,
+    degrees: int = ...,
+    pages: str | None = ...,
+) -> dict[str, Any]:
+    """Rotate pages by 90, 180 or 270 degrees (added to existing /Rotate).
+
+    Returns `{output, page_count, pages, degrees}`.
+    """
+    ...
+
+def encrypt(
+    path: str,
+    output: str,
+    user_password: str,
+    owner_password: str | None = ...,
+) -> dict[str, Any]:
+    """AES-256 encrypt a PDF into an output file. Returns `{output}`."""
+    ...
+
+def decrypt(
+    path: str,
+    output: str,
+    password: str,
+) -> dict[str, Any]:
+    """Decrypt an encrypted PDF into an output file. Returns `{output}`."""
+    ...

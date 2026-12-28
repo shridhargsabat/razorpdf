@@ -1,0 +1,23 @@
+[package]
+name = "razorpdf-edit"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Structural PDF editing for razorpdf: merge, split, rotate, AES-256 encrypt/decrypt"
+keywords = ["pdf", "merge", "split", "rotate", "encryption"]
+categories = ["parser-implementations"]
+
+[lib]
+name = "razorpdf_edit"
+path = "src/lib.rs"
+
+[dependencies]
+lopdf.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+razorpdf-core = { version = "0.3", path = "../razorpdf-core" }
+serde_json.workspace = true

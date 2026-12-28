@@ -219,7 +219,7 @@ From source: `cd crates/razorpdf-py && pip install maturin && maturin develop --
 
 ### 3. MCP Server (Claude Code / OpenCode / Hermes)
 
-`razorpdf` includes a built-in Model Context Protocol (MCP) JSON-RPC 2.0 server over `stdio` exposing ten tools: `parse_pdf`, `inspect_pdf_layout`, and `extract_pdf_tables`, plus progressive-disclosure tools `get_pdf_toc` (outline + per-page complexity scores), `search_pdf_chunks` (offline BM25 retrieval with bboxes), `read_pdf_page_range` (1-based page slices), `render_pdf_region` (WebP image blocks with citation highlights), `extract_pdf_schema` (structured JSON + field provenance), `diff_pdfs` (revision redlines), and `extract_pdf_annotations_and_forms` (links, form fields, footnotes). Parsed documents are cached in memory by path + mtime, so follow-up calls on the same PDF answer in milliseconds.
+`razorpdf` includes a built-in Model Context Protocol (MCP) JSON-RPC 2.0 server over `stdio` exposing fifteen tools: `parse_pdf`, `inspect_pdf_layout`, and `extract_pdf_tables`, plus progressive-disclosure tools `get_pdf_toc` (outline + per-page complexity scores), `search_pdf_chunks` (offline BM25 retrieval with bboxes), `read_pdf_page_range` (1-based page slices), `render_pdf_region` (WebP image blocks with citation highlights), `extract_pdf_schema` (structured JSON + field provenance), `diff_pdfs` (revision redlines), `extract_pdf_annotations_and_forms` (links, form fields, footnotes), and the editing tools `merge_pdfs`, `split_pdf`, `rotate_pdf_pages`, `encrypt_pdf`, and `decrypt_pdf` (see **Editing** below). Parsed documents are cached in memory by path + mtime, so follow-up calls on the same PDF answer in milliseconds.
 
 **Claude Code:**
 
@@ -279,6 +279,51 @@ echo '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"parse_pdf"
 * **RAG frameworks:** [`docs/integrations.md`](docs/integrations.md) — LangChain loader (tested, in `demo/`) + LlamaIndex snippet.
 * **VLM providers:** [`docs/vlm-providers.md`](docs/vlm-providers.md) — Ollama, OpenAI, Gemini, and any OpenAI-compatible endpoint.
 
+## Editing
+
+`razorpdf-edit` (crate `razorpdf_edit`) provides structural PDF operations —
+merge, split, rotate, and AES-256 encrypt/decrypt — on the CLI, as MCP
+tools, and in Python. Page ranges are always **1-based** (`1-3,7,9-`).
+Editing commands print one JSON report per run to stdout; errors go to
+stderr with a non-zero exit, and passwords are never echoed.
+
+```bash
+# Merge in order, one outline bookmark per input file
+razorpdf merge chapter1.pdf chapter2.pdf -o book.pdf --bookmarks
+# -> {"output":"book.pdf","page_count":42,...}
+
+# Keep pages 1-3, 7 and 9 onwards (1-based), rotating kept pages 90 degrees
+razorpdf split book.pdf "1-3,7,9-" -o excerpt.pdf --rotate 90
+
+# Rotate pages 2-4 by 180 degrees (added to any existing /Rotate)
+razorpdf rotate book.pdf 180 -o rotated.pdf --pages "2-4"
+
+# AES-256 encrypt / decrypt (owner password defaults to the user password)
+razorpdf encrypt book.pdf -o book.locked.pdf --user-password "$PW"
+razorpdf decrypt book.locked.pdf -o book.open.pdf --password "$PW"
+```
+
+```python
+import razorpdf
+
+razorpdf.merge(["a.pdf", "b.pdf"], output="merged.pdf", bookmarks=True)
+razorpdf.split("book.pdf", ranges="1-3,7", output="excerpt.pdf")
+razorpdf.rotate("book.pdf", output="rotated.pdf", degrees=90, pages="1-2")
+razorpdf.encrypt("book.pdf", output="locked.pdf", user_password=pw)
+razorpdf.decrypt("locked.pdf", output="open.pdf", password=pw)
+```
+
+MCP tools: `merge_pdfs` (`paths`, `output`, `bookmarks?`), `split_pdf`
+(`path`, `ranges`, `output`, `rotate?`), `rotate_pdf_pages` (`path`,
+`output`, `degrees`, `pages?`), `encrypt_pdf` (`path`, `output`,
+`user_password`, `owner_password?`), `decrypt_pdf` (`path`, `output`,
+`password`). Editing tools are annotated `readOnlyHint: false` /
+`destructiveHint: true` (they create/overwrite the output file).
+
+Limits: cross-document links are not rewritten, annotations travel with
+their page as-is, `split` drops the outline, and encrypted inputs must be
+decrypted before editing unless they open with an empty user password.
+
 ## CLI Reference
 
 | Command | Purpose |
@@ -290,6 +335,11 @@ echo '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"parse_pdf"
 | `razorpdf diff <old> <new> [--json] [-o out]` | Revision redline (Markdown) or structured block diff (JSON) |
 | `razorpdf jsonl <pdf> [-o out.jsonl]` | Grounded chunks as newline-delimited JSON |
 | `razorpdf mcp` (or `razorpdf --mcp`) | Start the MCP JSON-RPC 2.0 server over `stdio` |
+| `razorpdf merge <pdf>... -o <out> [--bookmarks]` | Merge PDFs in order; prints a JSON report |
+| `razorpdf split <pdf> <ranges> -o <out> [--rotate <deg>]` | Extract 1-based page ranges (e.g. `1-3,7,9-`); prints a JSON report |
+| `razorpdf rotate <pdf> <degrees> -o <out> [--pages <ranges>]` | Rotate pages by 90/180/270 deg (1-based ranges); prints a JSON report |
+| `razorpdf encrypt <pdf> -o <out> --user-password <pw> [--owner-password <pw>]` | AES-256 encrypt; prints a JSON report (password never echoed) |
+| `razorpdf decrypt <pdf> -o <out> --password <pw>` | Decrypt; prints a JSON report (password never echoed) |
 
 ## Examples
 
@@ -395,7 +445,8 @@ razorpdf/
 │   ├── razorpdf-core/            # Engine: extract -> geometry -> triage -> VLM -> emit
 │   │   ├── benches/throughput.rs # Criterion pages/sec benchmark suite
 │   │   └── examples/dump_fixtures.rs
-│   ├── razorpdf/             # Binary: parse / inspect / bench / schema / diff / jsonl / mcp
+│   ├── razorpdf-edit/        # Structural editing: merge / split / rotate / encrypt / decrypt
+│   ├── razorpdf/             # Binary: parse / inspect / bench / schema / diff / jsonl / mcp / merge / split / rotate / encrypt / decrypt
 │   └── razorpdf-py/              # PyO3 bindings: parse_file / to_markdown / search_chunks / render_citation / extract_schema / diff_pdfs / to_columnar_dict / to_jsonl (+ GIL release, .pyi stubs)
 ├── scripts/
 │   ├── bench_wild.py             # Real-world PDF benchmark vs pypdf, pdfminer.six, pymupdf

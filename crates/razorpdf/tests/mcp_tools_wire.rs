@@ -273,8 +273,8 @@ fn wire_tools_list_carries_complete_annotations() {
     let mut mcp = McpClient::spawn();
     let listed = mcp.request("tools/list", serde_json::json!({}));
     let tools = listed["result"]["tools"].as_array().expect("tools array");
-    // Non-vacuous: the loop below must cover all ten tools.
-    assert_eq!(tools.len(), 10);
+    // Non-vacuous: the loop below must cover all fifteen tools.
+    assert_eq!(tools.len(), 15);
     for tool in tools {
         let name = tool["name"].as_str().expect("tool name");
         let ann = tool
@@ -291,12 +291,14 @@ fn wire_tools_list_carries_complete_annotations() {
                 "{name} missing explicit boolean {hint}"
             );
         }
-        assert_eq!(ann["readOnlyHint"], true, "{name} must be read-only");
-        assert_eq!(
-            ann["destructiveHint"], false,
-            "{name} must be non-destructive"
+        let editing = matches!(
+            name,
+            "merge_pdfs" | "split_pdf" | "rotate_pdf_pages" | "encrypt_pdf" | "decrypt_pdf"
         );
-        assert_eq!(ann["idempotentHint"], true, "{name} must be idempotent");
+        assert_eq!(ann["readOnlyHint"], !editing, "{name} readOnlyHint");
+        assert_eq!(ann["destructiveHint"], editing, "{name} destructiveHint");
+        let idempotent = !matches!(name, "rotate_pdf_pages" | "encrypt_pdf");
+        assert_eq!(ann["idempotentHint"], idempotent, "{name} idempotentHint");
         assert_eq!(ann["openWorldHint"], name == "parse_pdf", "{name}");
     }
 }
@@ -311,7 +313,7 @@ fn wire_ping_and_notification_keep_session_alive() {
     let listed = mcp.request("tools/list", serde_json::json!({}));
     assert_eq!(
         listed["result"]["tools"].as_array().expect("tools").len(),
-        10
+        15
     );
 }
 
@@ -327,4 +329,101 @@ fn wire_parse_real_invoice_sample() {
     assert_eq!(parsed["fast_path_pages"], 1);
     assert_eq!(parsed["chunks"].as_array().expect("chunks").len(), 6);
     assert!(parsed["markdown"].as_str().unwrap().contains("TAX INVOICE"));
+}
+
+/// Output path inside the wire-temp dir (created only if unique per test).
+fn output_pdf(tag: &str) -> String {
+    let dir = std::env::temp_dir().join("razorpdf-mcp-wire");
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    dir.join(format!("{tag}.pdf"))
+        .to_string_lossy()
+        .into_owned()
+}
+
+#[test]
+fn wire_merge_split_rotate_over_stdio() {
+    let a = fixture_pdf(
+        "wire-edit-a",
+        razorpdf_core::test_fixtures::single_col_clean_pdf(),
+    );
+    let b = fixture_pdf(
+        "wire-edit-b",
+        razorpdf_core::test_fixtures::split_paragraph_pdf(),
+    );
+    let merged = output_pdf("wire-edit-merged");
+    let mut mcp = McpClient::spawn();
+    let out = mcp.call_tool(
+        "merge_pdfs",
+        serde_json::json!({"paths": [a, b], "output": merged, "bookmarks": true}),
+    );
+    assert!(!is_tool_error(&out), "{}", tool_text(&out));
+    let parsed: serde_json::Value = serde_json::from_str(tool_text(&out)).expect("json");
+    assert_eq!(parsed["page_count"], 3);
+    assert_eq!(parsed["input_page_counts"], serde_json::json!([1, 2]));
+    assert!(std::path::Path::new(&merged).exists());
+
+    let split_out = output_pdf("wire-edit-split");
+    let out = mcp.call_tool(
+        "split_pdf",
+        serde_json::json!({"path": merged, "ranges": "2", "output": split_out}),
+    );
+    assert!(!is_tool_error(&out), "{}", tool_text(&out));
+    let parsed: serde_json::Value = serde_json::from_str(tool_text(&out)).expect("json");
+    assert_eq!(parsed["page_count"], 1);
+    assert_eq!(parsed["pages"], serde_json::json!([2]));
+
+    // Out-of-range split is a tool error naming the token, not a crash.
+    let bad = mcp.call_tool(
+        "split_pdf",
+        serde_json::json!({"path": merged.clone(), "ranges": "9", "output": split_out.clone()}),
+    );
+    assert!(is_tool_error(&bad));
+    assert!(tool_text(&bad).contains('9'), "{}", tool_text(&bad));
+
+    let rotated = output_pdf("wire-edit-rotated");
+    let out = mcp.call_tool(
+        "rotate_pdf_pages",
+        serde_json::json!({"path": merged.clone(), "output": rotated, "degrees": 270, "pages": "1"}),
+    );
+    assert!(!is_tool_error(&out), "{}", tool_text(&out));
+    let parsed: serde_json::Value = serde_json::from_str(tool_text(&out)).expect("json");
+    assert_eq!(parsed["degrees"], 270);
+    assert_eq!(parsed["pages"], serde_json::json!([1]));
+
+    let bad = mcp.call_tool(
+        "rotate_pdf_pages",
+        serde_json::json!({"path": merged, "output": rotated, "degrees": 45}),
+    );
+    assert!(is_tool_error(&bad));
+}
+
+#[test]
+fn wire_encrypt_decrypt_over_stdio_without_password_echo() {
+    let src = fixture_pdf(
+        "wire-enc-src",
+        razorpdf_core::test_fixtures::single_col_clean_pdf(),
+    );
+    let enc = output_pdf("wire-enc-out");
+    let mut mcp = McpClient::spawn();
+    let out = mcp.call_tool(
+        "encrypt_pdf",
+        serde_json::json!({"path": src, "output": enc, "user_password": "wire-user-secret"}),
+    );
+    assert!(!is_tool_error(&out), "{}", tool_text(&out));
+    assert!(!tool_text(&out).contains("wire-user-secret"));
+
+    let dec = output_pdf("wire-dec-out");
+    let wrong = mcp.call_tool(
+        "decrypt_pdf",
+        serde_json::json!({"path": enc.clone(), "output": dec.clone(), "password": "wire-wrong-secret"}),
+    );
+    assert!(is_tool_error(&wrong));
+    assert!(!tool_text(&wrong).contains("wire-wrong-secret"));
+
+    let out = mcp.call_tool(
+        "decrypt_pdf",
+        serde_json::json!({"path": enc, "output": dec, "password": "wire-user-secret"}),
+    );
+    assert!(!is_tool_error(&out), "{}", tool_text(&out));
+    assert!(!tool_text(&out).contains("wire-user-secret"));
 }

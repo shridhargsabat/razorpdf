@@ -1,6 +1,7 @@
 [workspace]
 members = [
     "crates/razorpdf-core",
+    "crates/razorpdf-edit",
     "crates/razorpdf",
     "crates/razorpdf-py",
 ]

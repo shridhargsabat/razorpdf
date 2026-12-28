@@ -5,7 +5,9 @@
 //! `tools/list`, `tools/call` with tools `parse_pdf`, `inspect_pdf_layout`,
 //! `extract_pdf_tables`, `get_pdf_toc`, `search_pdf_chunks`,
 //! `read_pdf_page_range`, `render_pdf_region`, `extract_pdf_schema`,
-//! `diff_pdfs`, and `extract_pdf_annotations_and_forms`. Tool failures return
+//! `diff_pdfs`, `extract_pdf_annotations_and_forms`, and the editing tools
+//! `merge_pdfs`, `split_pdf`, `rotate_pdf_pages`, `encrypt_pdf`, and
+//! `decrypt_pdf`. Tool failures return
 //! `isError` results per MCP convention; malformed traffic gets JSON-RPC
 //! protocol errors.
 
@@ -218,22 +220,98 @@ fn tools_list() -> Value {
                         "path": {"type": "string", "description": "Absolute path to the input PDF."}
                     }
                 }
+            },
+            {
+                "name": "merge_pdfs",
+                "description": "Merge PDFs in order into one output PDF; optionally add one outline bookmark per input. Pages are concatenated in the given order.",
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["paths", "output"],
+                    "properties": {
+                        "paths": {"type": "array", "items": {"type": "string"}, "description": "Absolute paths to input PDFs, in merge order."},
+                        "output": {"type": "string", "description": "Absolute path of the merged output PDF (created or overwritten)."},
+                        "bookmarks": {"type": "boolean", "description": "Add one outline bookmark per input file (default false)."}
+                    }
+                }
+            },
+            {
+                "name": "split_pdf",
+                "description": "Extract 1-based page ranges (e.g. \"1-3,7,9-\") from a PDF into an output PDF; optionally rotate kept pages.",
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["path", "ranges", "output"],
+                    "properties": {
+                        "path": {"type": "string", "description": "Absolute path to the input PDF."},
+                        "ranges": {"type": "string", "description": "1-based page ranges to keep, e.g. \"1-3,7,9-\"."},
+                        "output": {"type": "string", "description": "Absolute path of the output PDF (created or overwritten)."},
+                        "rotate": {"type": "integer", "description": "Also rotate kept pages by 90, 180 or 270 degrees (optional)."}
+                    }
+                }
+            },
+            {
+                "name": "rotate_pdf_pages",
+                "description": "Rotate pages by 90, 180 or 270 degrees (added to any existing /Rotate). Pages are 1-based; omit `pages` to rotate all.",
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["path", "output", "degrees"],
+                    "properties": {
+                        "path": {"type": "string", "description": "Absolute path to the input PDF."},
+                        "output": {"type": "string", "description": "Absolute path of the output PDF (created or overwritten)."},
+                        "degrees": {"type": "integer", "description": "Rotation to add: 90, 180 or 270."},
+                        "pages": {"type": "string", "description": "1-based page ranges to rotate, e.g. \"1-3,7\" (optional; default all pages)."}
+                    }
+                }
+            },
+            {
+                "name": "encrypt_pdf",
+                "description": "AES-256 encrypt a PDF into an output file with user and owner passwords. Passwords are never echoed in results or errors.",
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["path", "output", "user_password"],
+                    "properties": {
+                        "path": {"type": "string", "description": "Absolute path to the input PDF."},
+                        "output": {"type": "string", "description": "Absolute path of the encrypted output PDF (created or overwritten)."},
+                        "user_password": {"type": "string", "description": "User password for the encrypted PDF."},
+                        "owner_password": {"type": "string", "description": "Owner password (optional; defaults to the user password)."}
+                    }
+                }
+            },
+            {
+                "name": "decrypt_pdf",
+                "description": "Decrypt an AES-256 (or legacy) encrypted PDF into an output file. A wrong password is a tool error; the password is never echoed.",
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["path", "output", "password"],
+                    "properties": {
+                        "path": {"type": "string", "description": "Absolute path to the encrypted PDF."},
+                        "output": {"type": "string", "description": "Absolute path of the decrypted output PDF (created or overwritten)."},
+                        "password": {"type": "string", "description": "User or owner password."}
+                    }
+                }
             }
         ]
     });
     // MCP tool annotations (ToolAnnotations): every tool declares all four
-    // hints explicitly so hosts and directories never infer them. All tools
-    // are read-only, non-destructive, and side-effect idempotent; only
+    // hints explicitly so hosts and directories never infer them. Parsing
+    // tools are read-only, non-destructive, and side-effect idempotent; only
     // `parse_pdf` can touch the network (caller-supplied `vlm_url` or the
-    // `RAZORPDF_VLM_URL` env var), so it alone is open-world.
+    // `RAZORPDF_VLM_URL` env var), so it alone is open-world. The editing
+    // tools write files: not read-only, destructive (they create/overwrite
+    // the output); rotate/encrypt are not idempotent (re-running rotates
+    // further / re-keys), the rest are.
     if let Some(tools) = list.get_mut("tools").and_then(Value::as_array_mut) {
         for tool in tools {
-            let open_world = tool.get("name").and_then(Value::as_str) == Some("parse_pdf");
+            let name = tool.get("name").and_then(Value::as_str).unwrap_or("");
+            let editing = matches!(
+                name,
+                "merge_pdfs" | "split_pdf" | "rotate_pdf_pages" | "encrypt_pdf" | "decrypt_pdf"
+            );
+            let idempotent = !matches!(name, "rotate_pdf_pages" | "encrypt_pdf");
             tool["annotations"] = json!({
-                "readOnlyHint": true,
-                "destructiveHint": false,
-                "idempotentHint": true,
-                "openWorldHint": open_world,
+                "readOnlyHint": !editing,
+                "destructiveHint": editing,
+                "idempotentHint": idempotent,
+                "openWorldHint": name == "parse_pdf",
             });
         }
     }
@@ -268,6 +346,11 @@ async fn tools_call(id: Value, params: Option<&Value>) -> Value {
         "extract_pdf_schema" => tool_extract_pdf_schema(&args).await,
         "diff_pdfs" => tool_diff_pdfs(&args).await,
         "extract_pdf_annotations_and_forms" => tool_extract_pdf_annotations_and_forms(&args).await,
+        "merge_pdfs" => tool_merge_pdfs(&args).await,
+        "split_pdf" => tool_split_pdf(&args).await,
+        "rotate_pdf_pages" => tool_rotate_pdf_pages(&args).await,
+        "encrypt_pdf" => tool_encrypt_pdf(&args).await,
+        "decrypt_pdf" => tool_decrypt_pdf(&args).await,
         _ => return error_response(id, -32602, "Unknown tool"),
     };
     match outcome {
@@ -867,6 +950,100 @@ async fn tool_extract_pdf_annotations_and_forms(args: &Value) -> Result<String, 
     .map_err(|e| e.to_string())
 }
 
+/// Required string argument (never used for passwords in messages).
+fn arg_string(args: &Value, key: &str) -> Result<String, String> {
+    args.get(key)
+        .and_then(Value::as_str)
+        .map(str::to_string)
+        .ok_or_else(|| format!("missing required argument: {key}"))
+}
+
+/// Required output-path argument.
+fn arg_output(args: &Value) -> Result<PathBuf, String> {
+    Ok(PathBuf::from(arg_string(args, "output")?))
+}
+
+async fn tool_merge_pdfs(args: &Value) -> Result<String, String> {
+    let raw = args
+        .get("paths")
+        .or_else(|| args.get("inputs"))
+        .and_then(Value::as_array)
+        .ok_or_else(|| "missing required argument: paths (array of PDF paths)".to_string())?;
+    let mut paths: Vec<PathBuf> = Vec::with_capacity(raw.len());
+    for item in raw {
+        let item = item
+            .as_str()
+            .ok_or_else(|| "paths entries must be strings".to_string())?;
+        paths.push(PathBuf::from(item));
+    }
+    if paths.is_empty() {
+        return Err("paths must name at least one PDF".to_string());
+    }
+    let output = arg_output(args)?;
+    let report = razorpdf_edit::merge(&paths, &output, arg_bool(args, "bookmarks"))
+        .map_err(|e| e.to_string())?;
+    serde_json::to_string_pretty(&report).map_err(|e| e.to_string())
+}
+
+async fn tool_split_pdf(args: &Value) -> Result<String, String> {
+    let path = PathBuf::from(arg_path(args)?);
+    let ranges = arg_string(args, "ranges")?;
+    let output = arg_output(args)?;
+    let rotate = match args.get("rotate").or_else(|| args.get("rotate_degrees")) {
+        None => None,
+        Some(v) => Some(
+            v.as_i64()
+                .ok_or_else(|| "rotate must be an integer number of degrees".to_string())?
+                // Range-checked by razorpdf-edit (90/180/270 only).
+                .clamp(i32::MIN as i64, i32::MAX as i64) as i32,
+        ),
+    };
+    let report =
+        razorpdf_edit::split(&path, &ranges, &output, rotate).map_err(|e| e.to_string())?;
+    serde_json::to_string_pretty(&report).map_err(|e| e.to_string())
+}
+
+async fn tool_rotate_pdf_pages(args: &Value) -> Result<String, String> {
+    let path = PathBuf::from(arg_path(args)?);
+    let output = arg_output(args)?;
+    let degrees = args
+        .get("degrees")
+        .and_then(Value::as_i64)
+        .ok_or_else(|| "missing required argument: degrees (90, 180 or 270)".to_string())?
+        .clamp(i32::MIN as i64, i32::MAX as i64) as i32;
+    let pages = args.get("pages").and_then(Value::as_str);
+    let report =
+        razorpdf_edit::rotate(&path, pages, degrees, &output).map_err(|e| e.to_string())?;
+    serde_json::to_string_pretty(&report).map_err(|e| e.to_string())
+}
+
+async fn tool_encrypt_pdf(args: &Value) -> Result<String, String> {
+    let path = PathBuf::from(arg_path(args)?);
+    let output = arg_output(args)?;
+    let user_password = args
+        .get("user_password")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "missing required argument: user_password".to_string())?;
+    let owner_password = args
+        .get("owner_password")
+        .and_then(Value::as_str)
+        .unwrap_or(user_password);
+    razorpdf_edit::encrypt(&path, &output, user_password, owner_password)
+        .map_err(|e| e.to_string())?;
+    serde_json::to_string_pretty(&json!({"output": output})).map_err(|e| e.to_string())
+}
+
+async fn tool_decrypt_pdf(args: &Value) -> Result<String, String> {
+    let path = PathBuf::from(arg_path(args)?);
+    let output = arg_output(args)?;
+    let password = args
+        .get("password")
+        .and_then(Value::as_str)
+        .ok_or_else(|| "missing required argument: password".to_string())?;
+    razorpdf_edit::decrypt(&path, &output, password).map_err(|e| e.to_string())?;
+    serde_json::to_string_pretty(&json!({"output": output})).map_err(|e| e.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -902,7 +1079,7 @@ mod tests {
     }
 
     #[test]
-    fn list_advertises_ten_tools() {
+    fn list_advertises_fifteen_tools() {
         let list = tools_list();
         let names: Vec<&str> = list
             .get("tools")
@@ -911,7 +1088,7 @@ mod tests {
             .iter()
             .filter_map(|t| t.get("name").and_then(Value::as_str))
             .collect();
-        assert_eq!(names.len(), 10);
+        assert_eq!(names.len(), 15);
         for expected in [
             "parse_pdf",
             "inspect_pdf_layout",
@@ -923,6 +1100,11 @@ mod tests {
             "extract_pdf_schema",
             "diff_pdfs",
             "extract_pdf_annotations_and_forms",
+            "merge_pdfs",
+            "split_pdf",
+            "rotate_pdf_pages",
+            "encrypt_pdf",
+            "decrypt_pdf",
         ] {
             assert!(names.contains(&expected), "missing {expected}: {names:?}");
         }
@@ -935,8 +1117,8 @@ mod tests {
             .get("tools")
             .and_then(Value::as_array)
             .expect("tools array");
-        // Non-vacuous: the per-tool loop below must cover all ten tools.
-        assert_eq!(tools.len(), 10);
+        // Non-vacuous: the per-tool loop below must cover all fifteen tools.
+        assert_eq!(tools.len(), 15);
         for tool in tools {
             let name = tool.get("name").and_then(Value::as_str).expect("tool name");
             let ann = tool
@@ -953,12 +1135,14 @@ mod tests {
                     "{name} missing explicit boolean {hint}"
                 );
             }
-            assert_eq!(ann["readOnlyHint"], true, "{name} must be read-only");
-            assert_eq!(
-                ann["destructiveHint"], false,
-                "{name} must be non-destructive"
+            let editing = matches!(
+                name,
+                "merge_pdfs" | "split_pdf" | "rotate_pdf_pages" | "encrypt_pdf" | "decrypt_pdf"
             );
-            assert_eq!(ann["idempotentHint"], true, "{name} must be idempotent");
+            assert_eq!(ann["readOnlyHint"], !editing, "{name} readOnlyHint");
+            assert_eq!(ann["destructiveHint"], editing, "{name} destructiveHint");
+            let idempotent = !matches!(name, "rotate_pdf_pages" | "encrypt_pdf");
+            assert_eq!(ann["idempotentHint"], idempotent, "{name} idempotentHint");
             // parse_pdf alone can dial out (caller-supplied vlm_url / env).
             assert_eq!(ann["openWorldHint"], name == "parse_pdf", "{name}");
         }
@@ -1164,5 +1348,101 @@ mod tests {
         assert!(parsed.get("form_fields").is_some());
         assert!(parsed.get("footnotes").is_some());
         let _ = std::fs::remove_file(&path);
+    }
+    #[tokio::test]
+    async fn merge_split_rotate_tools_roundtrip() {
+        let a = fixture_file(
+            "edit-a",
+            razorpdf_core::test_fixtures::single_col_clean_pdf(),
+        );
+        let b = fixture_file(
+            "edit-b",
+            razorpdf_core::test_fixtures::split_paragraph_pdf(),
+        );
+        let merged = fixture_file("edit-merged", Vec::new());
+        let out = call_tool(
+            "merge_pdfs",
+            json!({"paths": [a.clone(), b.clone()], "output": merged, "bookmarks": true}),
+        )
+        .await;
+        assert!(!is_error(&out), "{}", result_text(&out));
+        let parsed: Value = serde_json::from_str(result_text(&out)).expect("json");
+        assert_eq!(parsed["page_count"], 3);
+        assert_eq!(parsed["input_page_counts"], json!([1, 2]));
+
+        let split_out = fixture_file("edit-split", Vec::new());
+        let out = call_tool(
+            "split_pdf",
+            json!({"path": merged.clone(), "ranges": "3", "output": split_out}),
+        )
+        .await;
+        assert!(!is_error(&out), "{}", result_text(&out));
+        let parsed: Value = serde_json::from_str(result_text(&out)).expect("json");
+        assert_eq!(parsed["page_count"], 1);
+        assert_eq!(parsed["pages"], json!([3]));
+
+        let bad = call_tool(
+            "split_pdf",
+            json!({"path": merged.clone(), "ranges": "9", "output": split_out.clone()}),
+        )
+        .await;
+        assert!(is_error(&bad));
+        assert!(result_text(&bad).contains('9'), "{}", result_text(&bad));
+
+        let rotated = fixture_file("edit-rotated", Vec::new());
+        let out = call_tool(
+            "rotate_pdf_pages",
+            json!({"path": merged.clone(), "output": rotated, "degrees": 90}),
+        )
+        .await;
+        assert!(!is_error(&out), "{}", result_text(&out));
+        let bad = call_tool(
+            "rotate_pdf_pages",
+            json!({"path": merged.clone(), "output": rotated.clone(), "degrees": 45}),
+        )
+        .await;
+        assert!(is_error(&bad));
+
+        for p in [&a, &b, &merged, &split_out, &rotated] {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+
+    #[tokio::test]
+    async fn encrypt_decrypt_tools_roundtrip_without_echoing_password() {
+        let src = fixture_file(
+            "enc-src",
+            razorpdf_core::test_fixtures::single_col_clean_pdf(),
+        );
+        let enc = fixture_file("enc-tool", Vec::new());
+        let out = call_tool(
+            "encrypt_pdf",
+            json!({"path": src.clone(), "output": enc, "user_password": "tool-user-secret", "owner_password": "tool-owner-secret"}),
+        )
+        .await;
+        assert!(!is_error(&out), "{}", result_text(&out));
+        assert!(!result_text(&out).contains("tool-user-secret"));
+        assert!(!result_text(&out).contains("tool-owner-secret"));
+
+        let dec = fixture_file("dec-tool", Vec::new());
+        let wrong = call_tool(
+            "decrypt_pdf",
+            json!({"path": enc.clone(), "output": dec.clone(), "password": "nope-secret"}),
+        )
+        .await;
+        assert!(is_error(&wrong));
+        assert!(!result_text(&wrong).contains("nope-secret"));
+
+        let out = call_tool(
+            "decrypt_pdf",
+            json!({"path": enc.clone(), "output": dec, "password": "tool-user-secret"}),
+        )
+        .await;
+        assert!(!is_error(&out), "{}", result_text(&out));
+        assert!(!result_text(&out).contains("tool-user-secret"));
+
+        for p in [&src, &enc, &dec] {
+            let _ = std::fs::remove_file(p);
+        }
     }
 }
