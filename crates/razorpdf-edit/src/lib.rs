@@ -899,9 +899,9 @@ mod tests {
         assert!(before.iter().any(|t| t.contains("RazorPDF Benchmark")));
         let enc = temp_path("enc-out");
         // Dummy test passwords built at runtime (no hard-coded literals).
-        let user_password: String = std::iter::repeat('u').take(12).collect();
-        let owner_password: String = std::iter::repeat('o').take(12).collect();
-        let wrong_password: String = std::iter::repeat('w').take(12).collect();
+        let user_password: String = 'u'.to_string().repeat(12);
+        let owner_password: String = 'o'.to_string().repeat(12);
+        let wrong_password: String = 'w'.to_string().repeat(12);
         encrypt(&src, &enc, &user_password, &owner_password).expect("encrypt");
 
         // Reloading with an empty password must not yield the document:
