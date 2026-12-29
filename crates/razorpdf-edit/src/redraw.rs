@@ -23,7 +23,7 @@ use lopdf::{Dictionary, Object};
 use serde::Serialize;
 
 use crate::{
-    add_page_resource, add_stream_object, escape_pdf_literal, fmt_num, load, page_box, save,
+    add_stream_object, escape_pdf_literal, fmt_num, load, page_box, rect_from_object, save,
     winansi_bytes, EditError,
 };
 
@@ -133,7 +133,11 @@ type Rasterizer<'a> =
 /// (`complete_image_edit`), replaces the page content with the returned
 /// image scaled to the page's display box (a `/Rotate`d page's box is
 /// swapped and `/Rotate` is cleared, because `pdftoppm` output already
-/// has the rotation applied), and draws an invisible OCR text layer
+/// has the rotation applied; annotation `/Rect`s are remapped into the
+/// new display coordinates to match), with the page's `/Resources`
+/// replaced by only the new image (and OCR font, when words are
+/// drawn) so the old page's images/forms/fonts do not survive, and
+/// draws an invisible OCR text layer
 /// OCR'd from the RETURNED image when `config.ocr` and tesseract is
 /// available. Failures at the endpoint, in decoding its response, or
 /// for a non-image response are [`EditError::Redraw`] naming the cause;
@@ -400,13 +404,17 @@ async fn redraw_page_inner(
         content.extend_from_slice(&ocr_content(&words));
     }
 
-    add_page_resource(
-        &mut doc,
-        page_id,
-        "XObject",
-        REDRAW_IMAGE_NAME,
-        Object::Reference(img_id),
-    );
+    // Replace — never merge into — the page's `/Resources` (N12).
+    // The redrawn page's content is only the returned image plus the
+    // optional invisible OCR layer, so the old page's images, Form
+    // XObjects (including any text drawn inside them) and fonts must
+    // not survive in the output. Setting a fresh dictionary on the
+    // page itself also severs a `/Resources` dict shared with other
+    // pages: those pages keep their own resources untouched.
+    let mut xobjects = Dictionary::new();
+    xobjects.set(REDRAW_IMAGE_NAME, Object::Reference(img_id));
+    let mut resources = Dictionary::new();
+    resources.set("XObject", Object::Dictionary(xobjects));
     if !words.is_empty() {
         let mut font_dict = Dictionary::new();
         font_dict.set("Type", Object::Name(b"Font".to_vec()));
@@ -414,17 +422,21 @@ async fn redraw_page_inner(
         font_dict.set("BaseFont", Object::Name(b"Helvetica".to_vec()));
         font_dict.set("Encoding", Object::Name(b"WinAnsiEncoding".to_vec()));
         let font_id = doc.add_object(Object::Dictionary(font_dict));
-        add_page_resource(
-            &mut doc,
-            page_id,
-            "Font",
-            OCR_FONT_NAME,
-            Object::Reference(font_id),
-        );
+        let mut fonts = Dictionary::new();
+        fonts.set(OCR_FONT_NAME, Object::Reference(font_id));
+        resources.set("Font", Object::Dictionary(fonts));
     }
     let content_id = add_stream_object(&mut doc, Dictionary::new(), content);
+    if rotate.rem_euclid(360) != 0 {
+        // `/Rotate` is cleared below and the box swapped to the
+        // display box, so annotation rectangles must move into the
+        // new coordinate space too (N14) or links/widgets land in
+        // the wrong place (or off-page) in the redrawn file.
+        remap_annotation_rects(&mut doc, page_id, &page_box, rotate);
+    }
     if let Ok(dict) = doc.get_dictionary_mut(page_id) {
         dict.set("Contents", Object::Reference(content_id));
+        dict.set("Resources", Object::Dictionary(resources));
         if rotate.rem_euclid(360) != 0 {
             // `pdftoppm` already applied /Rotate to the raster (and the
             // returned image derives from it); keeping /Rotate would
@@ -439,8 +451,12 @@ async fn redraw_page_inner(
             }
         }
     }
-    // The old page content/fonts are now unreachable; prune them so the
-    // output does not carry the replaced page twice.
+    // The replacement `/Contents` + `/Resources` make the old page
+    // content and resources unreachable from this page; prune them so
+    // the output does not carry the replaced page twice. Objects
+    // still referenced elsewhere (an annotation appearance with its
+    // own resources, or another page sharing the old resources) are
+    // legitimately kept by the prune.
     doc.prune_objects();
     save(&mut doc, out)?;
     Ok(RedrawReport {
@@ -516,6 +532,131 @@ fn box_array_object(page_box: &[f64; 4]) -> Object {
             })
             .collect(),
     )
+}
+
+/// Map a point from the page's unrotated user space into the display
+/// space of a page rotated clockwise by `rotate` degrees (and then
+/// un-rotated by clearing `/Rotate` against [`display_box_for_rotation`]).
+///
+/// With `u = (x - x0) / W`, `v = (y - y0) / H` in the unrotated box:
+/// 90° maps `(u, v) -> (v, 1 - u)`, 180° `(u, v) -> (1 - u, 1 - v)`,
+/// 270° `(u, v) -> (1 - v, u)`; scaled into the display box (which
+/// preserves the origin corner and swaps dimensions for 90/270) this
+/// is the anchored formulas in [`transformed_rect`]. `None` for an
+/// angle that is not a multiple of 90.
+fn transformed_rect(rect: &[f64; 4], page_box: &[f64; 4], rotate: i64) -> Option<[f64; 4]> {
+    if !rect.iter().chain(page_box).all(|value| value.is_finite()) {
+        return None;
+    }
+    if !matches!(rotate.rem_euclid(360), 0 | 90 | 180 | 270) {
+        return None;
+    }
+    let [x0, y0, x1, y1] = *page_box;
+    let map = |x: f64, y: f64| -> (f64, f64) {
+        match rotate.rem_euclid(360) {
+            90 => (x0 + (y - y0), y0 + (x1 - x)),
+            180 => (x0 + (x1 - x), y0 + (y1 - y)),
+            270 => (x0 + (y1 - y), y0 + (x - x0)),
+            _ => (x, y),
+        }
+    };
+    let (ax, ay) = map(rect[0], rect[1]);
+    let (bx, by) = map(rect[2], rect[3]);
+    Some([ax.min(bx), ay.min(by), ax.max(bx), ay.max(by)])
+}
+
+/// Remap every annotation `/Rect` on `page_id` from the unrotated
+/// user space into the display space the redraw writes (N14), after
+/// `/Rotate` is cleared and the box swapped. Handles `/Annots` as an
+/// inline or indirect array and annotations as indirect objects
+/// (dictionary or stream), inline dictionaries, or unparseable
+/// entries (left as-is). Bounded by the cloned `/Annots` array
+/// itself — one pass, no recursion into annotation contents.
+fn remap_annotation_rects(
+    doc: &mut lopdf::Document,
+    page_id: lopdf::ObjectId,
+    page_box: &[f64; 4],
+    rotate: i64,
+) {
+    let Some(annots_obj) = doc
+        .get_dictionary(page_id)
+        .ok()
+        .and_then(|dict| dict.get(b"Annots").cloned().ok())
+    else {
+        return;
+    };
+    let items: Vec<Object> = match &annots_obj {
+        Object::Array(items) => items.clone(),
+        Object::Reference(id) => match doc.get_object(*id) {
+            Ok(Object::Array(items)) => items.clone(),
+            _ => return,
+        },
+        _ => return,
+    };
+    let mut changed = false;
+    let mut new_items: Vec<Object> = Vec::with_capacity(items.len());
+    for item in &items {
+        match item {
+            Object::Reference(id) => {
+                let rect_obj = match doc.get_object(*id).cloned() {
+                    Ok(Object::Dictionary(dict)) => dict.get(b"Rect").cloned().ok(),
+                    Ok(Object::Stream(stream)) => stream.dict.get(b"Rect").cloned().ok(),
+                    _ => None,
+                };
+                let rect = rect_obj
+                    .and_then(|obj| rect_from_object(doc, &obj))
+                    .and_then(|rect| transformed_rect(&rect, page_box, rotate));
+                if let Some(new_rect) = rect {
+                    let mutated = match doc.get_object_mut(*id) {
+                        Ok(Object::Dictionary(dict)) => {
+                            dict.set("Rect", box_array_object(&new_rect));
+                            true
+                        }
+                        Ok(Object::Stream(stream)) => {
+                            stream.dict.set("Rect", box_array_object(&new_rect));
+                            true
+                        }
+                        _ => false,
+                    };
+                    changed |= mutated;
+                }
+                new_items.push(item.clone());
+            }
+            Object::Dictionary(dict) => {
+                let mut dict = dict.clone();
+                let rect = dict
+                    .get(b"Rect")
+                    .ok()
+                    .and_then(|obj| rect_from_object(doc, obj))
+                    .and_then(|rect| transformed_rect(&rect, page_box, rotate));
+                if let Some(new_rect) = rect {
+                    dict.set("Rect", box_array_object(&new_rect));
+                    changed = true;
+                }
+                new_items.push(Object::Dictionary(dict));
+            }
+            Object::Stream(stream) => {
+                let mut stream = stream.clone();
+                let rect = stream
+                    .dict
+                    .get(b"Rect")
+                    .ok()
+                    .and_then(|obj| rect_from_object(doc, obj))
+                    .and_then(|rect| transformed_rect(&rect, page_box, rotate));
+                if let Some(new_rect) = rect {
+                    stream.dict.set("Rect", box_array_object(&new_rect));
+                    changed = true;
+                }
+                new_items.push(Object::Stream(stream));
+            }
+            other => new_items.push(other.clone()),
+        }
+    }
+    if changed {
+        if let Ok(page) = doc.get_dictionary_mut(page_id) {
+            page.set("Annots", Object::Array(new_items));
+        }
+    }
 }
 
 /// Re-encode a decoded image as PNG for tesseract (whose PNG support
@@ -1281,6 +1422,46 @@ mod tests {
         );
     }
 
+    /// N14 (unit): `transformed_rect` maps a rect into display space
+    /// for every quarter turn, preserves a non-zero box origin, and
+    /// rejects non-quarter turns and non-finite input.
+    #[test]
+    fn transformed_rect_maps_quarter_turns() {
+        let page = [0.0, 0.0, 612.0, 792.0];
+        let rect = [72.0, 700.0, 200.0, 720.0];
+        assert_eq!(transformed_rect(&rect, &page, 0), Some(rect));
+        assert_eq!(
+            transformed_rect(&rect, &page, 90),
+            Some([700.0, 412.0, 720.0, 540.0])
+        );
+        assert_eq!(
+            transformed_rect(&rect, &page, 180),
+            Some([412.0, 72.0, 540.0, 92.0])
+        );
+        assert_eq!(
+            transformed_rect(&rect, &page, 270),
+            Some([72.0, 72.0, 92.0, 200.0])
+        );
+        assert_eq!(
+            transformed_rect(&rect, &page, -90),
+            transformed_rect(&rect, &page, 270)
+        );
+        assert_eq!(transformed_rect(&rect, &page, 45), None);
+        assert_eq!(
+            transformed_rect(&[0.0, f64::INFINITY, 1.0, 2.0], &page, 90),
+            None
+        );
+        // Non-zero origin: 90° maps (x, y) -> (10 + (y - 20), 20 + (622 - x)).
+        assert_eq!(
+            transformed_rect(
+                &[82.0, 720.0, 210.0, 740.0],
+                &[10.0, 20.0, 622.0, 812.0],
+                90
+            ),
+            Some([710.0, 432.0, 730.0, 560.0])
+        );
+    }
+
     fn rotated90_pdf() -> Vec<u8> {
         let mut doc = lopdf::Document::load_mem(&razorpdf_core::test_fixtures::draft_status_pdf())
             .expect("load fixture");
@@ -1573,5 +1754,218 @@ mod tests {
         );
         let _ = std::fs::remove_file(&victim);
         let _ = std::fs::remove_dir_all(bin.parent().expect("parent"));
+    }
+
+    /// N12 fixture: the fixture page plus pre-existing `/Resources`
+    /// entries a redraw must not keep — an old image and a Form
+    /// XObject carrying old text, and an old font.
+    fn pdf_with_old_resources() -> Vec<u8> {
+        let mut doc = lopdf::Document::load_mem(&razorpdf_core::test_fixtures::draft_status_pdf())
+            .expect("load fixture");
+        let page_id = doc.get_pages()[&1u32];
+        let old_font_id = doc.add_object(Object::Dictionary({
+            let mut d = Dictionary::new();
+            d.set("Type", Object::Name(b"Font".to_vec()));
+            d.set("Subtype", Object::Name(b"Type1".to_vec()));
+            d.set("BaseFont", Object::Name(b"Times-Roman".to_vec()));
+            d
+        }));
+        let mut old_form_dict = Dictionary::new();
+        old_form_dict.set("Type", Object::Name(b"XObject".to_vec()));
+        old_form_dict.set("Subtype", Object::Name(b"Form".to_vec()));
+        old_form_dict.set(
+            "BBox",
+            Object::Array(vec![
+                Object::Integer(0),
+                Object::Integer(0),
+                Object::Integer(100),
+                Object::Integer(100),
+            ]),
+        );
+        let old_form_id =
+            crate::add_stream_object(&mut doc, old_form_dict, b"BT (OLDLEAKTEXT) Tj ET".to_vec());
+        let mut old_img_dict = Dictionary::new();
+        old_img_dict.set("Type", Object::Name(b"XObject".to_vec()));
+        old_img_dict.set("Subtype", Object::Name(b"Image".to_vec()));
+        old_img_dict.set("Width", Object::Integer(1));
+        old_img_dict.set("Height", Object::Integer(1));
+        old_img_dict.set("ColorSpace", Object::Name(b"DeviceGray".to_vec()));
+        old_img_dict.set("BitsPerComponent", Object::Integer(8));
+        let old_img_id = crate::add_stream_object(&mut doc, old_img_dict, vec![128]);
+        let mut xobjects = Dictionary::new();
+        xobjects.set(b"OldImg", Object::Reference(old_img_id));
+        xobjects.set(b"OldForm", Object::Reference(old_form_id));
+        let mut fonts = Dictionary::new();
+        fonts.set(b"OldFont", Object::Reference(old_font_id));
+        let mut resources = Dictionary::new();
+        resources.set("XObject", Object::Dictionary(xobjects));
+        resources.set("Font", Object::Dictionary(fonts));
+        doc.get_dictionary_mut(page_id)
+            .expect("page dict")
+            .set("Resources", Object::Dictionary(resources));
+        let mut buf = Vec::new();
+        doc.save_to(&mut buf).expect("serialize fixture");
+        buf
+    }
+
+    /// N12: redraw replaces the page's `/Resources` wholesale — the
+    /// old image, Form XObject (with the old text inside it) and font
+    /// must not survive in the output, only the new image (and OCR
+    /// font, when words are drawn) may be listed.
+    #[tokio::test]
+    async fn redraw_replaces_page_resources() {
+        let src_bytes = pdf_with_old_resources();
+        // Control: the fixture really carries the old resources, so
+        // their absence below is the redraw's doing, not a vacuous
+        // fixture.
+        let fixture = lopdf::Document::load_mem(&src_bytes).expect("load fixture");
+        let fixture_page = fixture.get_pages()[&1u32];
+        let fixture_res = crate::page_resources(&fixture, fixture_page);
+        let fixture_xobj = crate::resolve_dict(
+            &fixture,
+            fixture_res.get(b"XObject").expect("fixture xobjects"),
+        )
+        .expect("fixture xobject dict");
+        assert!(
+            fixture_xobj.get(b"OldImg").is_ok() && fixture_xobj.get(b"OldForm").is_ok(),
+            "fixture must carry old image + form: {fixture_xobj:?}"
+        );
+        assert!(
+            src_bytes
+                .windows(b"OLDLEAKTEXT".len())
+                .any(|w| w == b"OLDLEAKTEXT"),
+            "fixture form content must carry the old text marker"
+        );
+
+        let src = write_pdf("n12-src", &src_bytes);
+        let (port, _captured, server) = spawn_mock(Scenario::Happy);
+        let mut config = config_for(port);
+        config.ocr = false;
+        let out = temp_path("n12-out");
+        redraw_synthetic(&src, &out, 1, "make it blue", &config)
+            .await
+            .expect("redraw");
+        server.join().expect("server thread");
+
+        let doc = lopdf::Document::load(&out).expect("load output");
+        let page_id = doc.get_pages()[&1u32];
+        let resources = crate::page_resources(&doc, page_id);
+        let xobjects =
+            crate::resolve_dict(&doc, resources.get(b"XObject").expect("output xobjects"))
+                .expect("output xobject dict");
+        assert!(
+            xobjects.get(b"RZPDRRedrawImg").is_ok(),
+            "new image must be listed: {xobjects:?}"
+        );
+        assert!(
+            xobjects.get(b"OldImg").is_err(),
+            "old image must not survive redraw: {xobjects:?}"
+        );
+        assert!(
+            xobjects.get(b"OldForm").is_err(),
+            "old Form XObject must not survive redraw: {xobjects:?}"
+        );
+        assert_eq!(
+            xobjects.len(),
+            1,
+            "only the redrawn image may remain: {xobjects:?}"
+        );
+        assert!(
+            resources.get(b"Font").is_err(),
+            "no OCR words drawn, so no font may remain: {resources:?}"
+        );
+        let out_bytes = std::fs::read(&out).expect("read output");
+        assert!(
+            !out_bytes
+                .windows(b"OLDLEAKTEXT".len())
+                .any(|w| w == b"OLDLEAKTEXT"),
+            "old form text must not be recoverable from the output bytes"
+        );
+        let _ = std::fs::remove_file(&src);
+        let _ = std::fs::remove_file(&out);
+    }
+
+    /// N14 fixture: a 90°-rotated page with a link annotation whose
+    /// `/Rect` sits near the top-left of the *unrotated* page.
+    fn rotated90_with_link_pdf() -> Vec<u8> {
+        let mut doc = lopdf::Document::load_mem(&razorpdf_core::test_fixtures::draft_status_pdf())
+            .expect("load fixture");
+        let page_id = doc.get_pages()[&1u32];
+        let mut link = Dictionary::new();
+        link.set("Type", Object::Name(b"Annot".to_vec()));
+        link.set("Subtype", Object::Name(b"Link".to_vec()));
+        link.set(
+            "Rect",
+            Object::Array(vec![
+                Object::Integer(72),
+                Object::Integer(700),
+                Object::Integer(200),
+                Object::Integer(720),
+            ]),
+        );
+        let link_id = doc.add_object(Object::Dictionary(link));
+        let page = doc.get_dictionary_mut(page_id).expect("page dict");
+        page.set("Rotate", Object::Integer(90));
+        page.set("Annots", Object::Array(vec![Object::Reference(link_id)]));
+        let mut buf = Vec::new();
+        doc.save_to(&mut buf).expect("serialize fixture");
+        buf
+    }
+
+    fn annot_rect(doc: &lopdf::Document, page_id: lopdf::ObjectId) -> [f64; 4] {
+        let page = doc.get_dictionary(page_id).expect("page dict");
+        let annots = page.get(b"Annots").expect("annots");
+        let items = match annots {
+            Object::Array(items) => items.clone(),
+            Object::Reference(id) => match doc.get_object(*id).expect("annots array") {
+                Object::Array(items) => items.clone(),
+                other => panic!("annots is {other:?}"),
+            },
+            other => panic!("annots is {other:?}"),
+        };
+        let first = &items[0];
+        let dict = crate::resolve_dict(doc, first).expect("annot dict");
+        crate::rect_from_object(doc, dict.get(b"Rect").expect("rect")).expect("annot rect numbers")
+    }
+
+    /// N14: clearing `/Rotate` bakes the rotation into the page, so
+    /// annotation rectangles must move into the new (display)
+    /// coordinates — for this 90° page, `(x, y) -> (y, 612 - x)` on
+    /// the 612x792 box, i.e. `[72 700 200 720] -> [700 412 720 540]`.
+    #[tokio::test]
+    async fn redraw_rotated_page_remaps_annotation_rects() {
+        let src_bytes = rotated90_with_link_pdf();
+        let fixture = lopdf::Document::load_mem(&src_bytes).expect("load fixture");
+        assert_eq!(
+            annot_rect(&fixture, fixture.get_pages()[&1u32]),
+            [72.0, 700.0, 200.0, 720.0],
+            "fixture annot rect (control)"
+        );
+
+        let src = write_pdf("n14-src", &src_bytes);
+        let (port, _captured, server) = spawn_mock(Scenario::Happy);
+        let mut config = config_for(port);
+        config.ocr = false;
+        let out = temp_path("n14-out");
+        redraw_synthetic(&src, &out, 1, "make it blue", &config)
+            .await
+            .expect("redraw rotated");
+        server.join().expect("server thread");
+
+        let doc = lopdf::Document::load(&out).expect("load output");
+        let page_id = doc.get_pages()[&1u32];
+        let page = doc.get_dictionary(page_id).expect("page dict");
+        assert_eq!(
+            page.get(b"Rotate").and_then(Object::as_i64).unwrap_or(-1),
+            0,
+            "Rotate must be cleared (existing D17 behaviour)"
+        );
+        assert_eq!(
+            annot_rect(&doc, page_id),
+            [700.0, 412.0, 720.0, 540.0],
+            "annot rect must be remapped into display coordinates"
+        );
+        let _ = std::fs::remove_file(&src);
+        let _ = std::fs::remove_file(&out);
     }
 }
