@@ -264,7 +264,8 @@ fn tools_list() -> Value {
                         "path": {"type": "string", "description": "Absolute path to the input PDF."},
                         "output": {"type": "string", "description": "Absolute path of the output PDF (created or overwritten)."},
                         "degrees": {"type": "integer", "description": "Rotation to add: 90, 180 or 270."},
-                        "pages": {"anyOf": [{"type": "integer"}, {"type": "string"}], "description": "Page number (integer) or 1-based page ranges to rotate, e.g. 2 or \"1-3,7\" (optional; default all pages)."}
+                        "pages": {"anyOf": [{"type": "integer"}, {"type": "string"}], "description": "Page number (integer) or 1-based page ranges to rotate, e.g. 2 or \"1-3,7\" (optional; default all pages)."},
+                        "page": {"anyOf": [{"type": "integer"}, {"type": "string"}], "description": "Alias for `pages`: page number (integer) or 1-based page ranges to rotate, e.g. 2 or \"1-3,7\" (optional; default all pages)."}
                     }
                 }
             },
@@ -1290,7 +1291,7 @@ async fn tool_rotate_pdf_pages(args: &Value) -> Result<String, String> {
         .and_then(Value::as_i64)
         .ok_or_else(|| "missing required argument: degrees (90, 180 or 270)".to_string())?
         .clamp(i32::MIN as i64, i32::MAX as i64) as i32;
-    let pages = arg_page_range(args, "pages")?;
+    let pages = arg_page_range_from(args, &["pages", "page"])?;
     let report = razorpdf_edit::rotate(&path, pages.as_deref(), degrees, &output)
         .map_err(|e| e.to_string())?;
     serde_json::to_string_pretty(&report).map_err(|e| e.to_string())
