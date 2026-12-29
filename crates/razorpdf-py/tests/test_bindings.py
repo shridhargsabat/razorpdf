@@ -109,6 +109,15 @@ def _with_ocr_env(value, fn):
             os.environ["RAZORPDF_OCR"] = previous
 
 
+def _without_ocr_env(fn):
+    previous = os.environ.pop("RAZORPDF_OCR", None)
+    try:
+        return fn()
+    finally:
+        if previous is not None:
+            os.environ["RAZORPDF_OCR"] = previous
+
+
 def test_neighbours_invalid_ocr_env_raises():
     import razorpdf
 
@@ -127,17 +136,6 @@ def test_neighbours_invalid_ocr_env_raises():
 
         _with_ocr_env("tessearct", check)
 
-    # Empty is invalid too and must not be silently treated as unset.
-    def check_empty():
-        razorpdf.to_jsonl(path)
-
-    try:
-        _with_ocr_env("", check_empty)
-    except (ValueError, RuntimeError) as exc:
-        assert "RAZORPDF_OCR" in str(exc) and "'tesseract'" in str(exc), exc
-    else:
-        raise AssertionError("to_jsonl: expected error for empty RAZORPDF_OCR")
-
 
 def test_neighbours_valid_or_explicit_ocr_env_ok():
     import razorpdf
@@ -147,6 +145,14 @@ def test_neighbours_valid_or_explicit_ocr_env_ok():
     jsonl = _with_ocr_env("none", lambda: razorpdf.to_jsonl(path))
     assert isinstance(jsonl, str)
     assert _with_ocr_env(" NONE ", lambda: razorpdf.to_jsonl(path)) == jsonl
+    # An empty/whitespace-only env value resolves like unset: Compose
+    # files commonly template RAZORPDF_OCR to "". Non-empty invalid and
+    # non-UTF8 values stay fatal (see the tests above/below).
+    unset = _without_ocr_env(lambda: razorpdf.to_jsonl(path))
+    assert isinstance(unset, str) and unset.strip(), "unset baseline produced no output"
+    assert jsonl == unset, "'none' must match the unset default"
+    assert _with_ocr_env("", lambda: razorpdf.to_jsonl(path)) == unset
+    assert _with_ocr_env("  \t ", lambda: razorpdf.to_jsonl(path)) == unset
     # An explicit ocr= still wins over an invalid env value.
     doc = _with_ocr_env(
         "tessearct",
