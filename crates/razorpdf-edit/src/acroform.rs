@@ -669,8 +669,14 @@ fn apply_value(doc: &mut Document, info: &FieldInfo, value: &FieldValue) -> Resu
             let state = match value {
                 FieldValue::Bool(true) => {
                     // A boolean cannot choose among several real radio
-                    // options — the caller must name the export.
-                    if matches!(info.field_type, FieldType::Radio) && distinct_on.len() > 1 {
+                    // options — the caller must name the export. Widgets
+                    // with no /AP all default to the "Yes" on-state, so
+                    // distinct_on collapses to one name even though a
+                    // multi-widget group has several options to choose
+                    // between; widget count catches that case too.
+                    if matches!(info.field_type, FieldType::Radio)
+                        && (distinct_on.len() > 1 || info.widgets.len() > 1)
+                    {
                         return Err(invalid(format!(
                             "boolean true is ambiguous for a multi-option radio field: accepted values are {accepted_list}; specify the export name to select"
                         )));
@@ -685,6 +691,14 @@ fn apply_value(doc: &mut Document, info: &FieldInfo, value: &FieldValue) -> Resu
                     // the option named 0 — neither is a synonym here.
                     if per_widget_on.iter().any(|on| on == trimmed) {
                         trimmed.to_string()
+                    } else if let Some(on) = per_widget_on
+                        .iter()
+                        .find(|on| on.eq_ignore_ascii_case(trimmed))
+                    {
+                        // Case-insensitive exact export match (e.g. an
+                        // export named `True` for the value `true`) still
+                        // wins over the synonyms below.
+                        on.clone()
                     } else if trimmed == "Off" {
                         "Off".to_string()
                     } else if trimmed.eq_ignore_ascii_case("true")
@@ -965,12 +979,12 @@ fn flatten_widget(doc: &mut Document, widget_id: ObjectId, page_id: ObjectId, co
     // Spec placement: the form's own /Matrix is applied by the renderer
     // on Do, so the cm supplied here maps the Matrix-transformed /BBox
     // onto the widget /Rect (scale to fit, BBox origin onto Rect origin).
-    let bbox = ap_dict
+    let parsed_bbox = ap_dict
         .get(b"BBox")
         .ok()
         .and_then(|obj| rect_from_object(doc, obj))
-        .filter(|b| b[2] > b[0] && b[3] > b[1])
-        .unwrap_or([0.0, 0.0, rect_w, rect_h]);
+        .filter(|b| b[2] > b[0] && b[3] > b[1] && b.iter().all(|v| v.is_finite()));
+    let bbox = parsed_bbox.unwrap_or([0.0, 0.0, rect_w, rect_h]);
     let m = appearance_matrix(doc, &ap_dict);
     let corners = [
         (bbox[0], bbox[1]),
@@ -1004,6 +1018,34 @@ fn flatten_widget(doc: &mut Document, widget_id: ObjectId, page_id: ObjectId, co
     }
     let tx = rect[0] - bx0 * sx;
     let ty = rect[1] - by0 * sy;
+
+    // Normalize the appearance stream dict before `Do` references it as
+    // a Form XObject: a bare-dict AP stream (no /Subtype, no /BBox) is
+    // dropped by real renderers ("XObject subtype is missing" / "Bad
+    // form bounding box") and by razorpdf's own parser. /Resources may
+    // stay absent — renderers inherit the page resources then.
+    let subtype_is_form = matches!(
+        ap_dict.get(b"Subtype"),
+        Ok(Object::Name(name)) if name == b"Form"
+    );
+    if !subtype_is_form || parsed_bbox.is_none() {
+        if let Ok(Object::Stream(stream)) = doc.get_object_mut(ap_id) {
+            if !subtype_is_form {
+                stream.dict.set("Subtype", Object::Name(b"Form".to_vec()));
+            }
+            if parsed_bbox.is_none() {
+                stream.dict.set(
+                    "BBox",
+                    Object::Array(vec![
+                        Object::Integer(0),
+                        Object::Integer(0),
+                        Object::Real(rect_w as f32),
+                        Object::Real(rect_h as f32),
+                    ]),
+                );
+            }
+        }
+    }
 
     // Allocate a page XObject name that does not collide with an
     // existing (different) resource on this page.
@@ -2073,6 +2115,263 @@ mod tests {
             list_fields(&out).expect("list flattened").is_empty(),
             "fields must be removed"
         );
+        for p in [&src, &out] {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+
+    #[test]
+    fn fill_no_ap_two_widget_radio_rejects_boolean_true() {
+        // Round-2 blocker 2: two widgets with no /AP default every
+        // widget's on-state to "Yes" (widget_on_state), so distinct_on
+        // collapses to one name — but Bool(true) would select both
+        // widgets. A boolean must be rejected and the caller must name
+        // the export.
+        let mut doc = Document::with_version("1.7");
+        let content_id = crate::add_stream_object(
+            &mut doc,
+            Dictionary::new(),
+            b"BT /F1 11 Tf 72 700 Td (NoAP radio) Tj ET\n".to_vec(),
+        );
+        let mut widgets = Vec::new();
+        for i in 0..2 {
+            let mut dict = Dictionary::new();
+            dict.set("Type", Object::Name(b"Annot".to_vec()));
+            dict.set("Subtype", Object::Name(b"Widget".to_vec()));
+            dict.set(
+                "Rect",
+                rect(72.0 + 30.0 * i as f32, 590.0, 92.0 + 30.0 * i as f32, 610.0),
+            );
+            dict.set("AS", Object::Name(b"Off".to_vec()));
+            widgets.push(doc.add_object(Object::Dictionary(dict)));
+        }
+        let mut field = Dictionary::new();
+        field.set("FT", Object::Name(b"Btn".to_vec()));
+        field.set("Ff", Object::Integer(1 << 15));
+        field.set("T", Object::string_literal("NoAPChoice"));
+        field.set("V", Object::Name(b"Off".to_vec()));
+        field.set(
+            "Kids",
+            Object::Array(
+                widgets
+                    .iter()
+                    .map(|id| Object::Reference(*id))
+                    .collect::<Vec<_>>(),
+            ),
+        );
+        let field_id = doc.add_object(Object::Dictionary(field));
+        for w in &widgets {
+            if let Ok(Object::Dictionary(d)) = doc.get_object_mut(*w) {
+                d.set("Parent", Object::Reference(field_id));
+            }
+        }
+        let src = finish_doc(
+            &mut doc,
+            "noapradiobool",
+            widgets,
+            vec![field_id],
+            content_id,
+            None,
+        );
+        let out = temp_path("noapradiobool-out");
+        let mut values = BTreeMap::new();
+        values.insert("NoAPChoice".to_string(), FieldValue::Bool(true));
+        let err = fill_form(&src, &out, &values, false)
+            .expect_err("boolean true on a 2-widget no-AP radio must fail");
+        assert!(
+            matches!(err, EditError::InvalidFieldValue { .. }),
+            "{err:?}"
+        );
+        let msg = err.to_string();
+        assert!(msg.contains("NoAPChoice"), "{msg}");
+        assert!(msg.contains("boolean"), "{msg}");
+        assert!(!out.exists(), "no output on ambiguous boolean");
+        // Boolean false (Off) stays unambiguous and is accepted.
+        let mut values = BTreeMap::new();
+        values.insert("NoAPChoice".to_string(), FieldValue::Bool(false));
+        fill_form(&src, &out, &values, false).expect("boolean false clears radio");
+        let fields = list_fields(&out).expect("list");
+        assert_eq!(fields[0].value.as_deref(), Some("Off"), "{fields:?}");
+        for p in [&src, &out] {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+
+    #[test]
+    fn flatten_bare_ap_stream_is_normalized_to_form_xobject() {
+        // Round-2 blocker 1: an AP stream with a bare dict (no /Subtype,
+        // no /BBox) must be normalized before the Do references it, or
+        // real renderers (poppler) and razorpdf's own parser drop it.
+        let mut doc = Document::with_version("1.7");
+        let mut font = Dictionary::new();
+        font.set("Type", Object::Name(b"Font".to_vec()));
+        font.set("Subtype", Object::Name(b"Type1".to_vec()));
+        font.set("BaseFont", Object::Name(b"Helvetica".to_vec()));
+        let font_id = doc.add_object(Object::Dictionary(font));
+        let content_id = crate::add_stream_object(
+            &mut doc,
+            Dictionary::new(),
+            b"BT /F1 11 Tf 72 700 Td (PageHead) Tj ET\n".to_vec(),
+        );
+        // Bare stream: empty dict — no /Subtype /Form, no /BBox.
+        let ap_id = crate::add_stream_object(
+            &mut doc,
+            Dictionary::new(),
+            b"BT /F1 12 Tf 4 6 Td (BareAP42) Tj ET\n".to_vec(),
+        );
+        let mut ap = Dictionary::new();
+        ap.set("N", Object::Reference(ap_id));
+        let widget_id = merged_widget(
+            &mut doc,
+            "Tx",
+            "BareField",
+            Object::string_literal("BareAP42"),
+            (72.0, 620.0, 272.0, 640.0),
+            &[("AP", Object::Dictionary(ap))],
+        );
+        let src = finish_doc(
+            &mut doc,
+            "flatbareap",
+            vec![widget_id],
+            vec![widget_id],
+            content_id,
+            Some((b"F1", font_id)),
+        );
+        let before_bytes = std::fs::read(&src).expect("read input");
+        let out = temp_path("flatbareap-out");
+        fill_form(&src, &out, &BTreeMap::new(), true).expect("flatten bare AP");
+        assert_eq!(std::fs::read(&src).expect("reread input"), before_bytes);
+        // The baked XObject is the AP stream, now normalized.
+        let flat = Document::load(&out).expect("reload flattened");
+        let page_id = *flat.get_pages().get(&1).expect("page 1");
+        let resources = crate::page_resources(&flat, page_id);
+        let xobjects = resolve_dict(&flat, resources.get(b"XObject").expect("page XObjects"))
+            .expect("XObject dict");
+        let mut normalized = None;
+        for (_, value) in xobjects.iter() {
+            let Ok(xid) = value.as_reference() else {
+                continue;
+            };
+            if let Ok(Object::Stream(stream)) = flat.get_object(xid) {
+                let content = stream.decompressed_content().unwrap_or_default();
+                if content.windows(8).any(|w| w == b"BareAP42") {
+                    normalized = Some(stream.dict.clone());
+                }
+            }
+        }
+        let dict = normalized.expect("bare AP stream must be baked as an XObject");
+        assert_eq!(
+            dict.get(b"Subtype").ok(),
+            Some(&Object::Name(b"Form".to_vec())),
+            "/Subtype must be normalized to /Form: {dict:?}"
+        );
+        let bbox = rect_from_object(&flat, dict.get(b"BBox").expect("BBox"))
+            .expect("BBox must be a valid rect");
+        assert_eq!(
+            bbox,
+            [0.0, 0.0, 200.0, 20.0],
+            "/BBox must default to [0 0 rect_w rect_h]"
+        );
+        // And it must still render/extract as page text.
+        let page_content = page_content_bytes(&out);
+        assert!(
+            String::from_utf8_lossy(&page_content).contains(" Do"),
+            "no Do invocation: {}",
+            String::from_utf8_lossy(&page_content)
+        );
+        let bytes = std::fs::read(&out).expect("read flattened");
+        let pages = razorpdf_core::extractor::extract_document(&bytes, "flattened-bare.pdf")
+            .expect("extract flattened");
+        let joined = pages
+            .iter()
+            .flat_map(|p| p.spans.iter().map(|s| s.text.as_str()))
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(joined.contains("BareAP42"), "extracted: {joined}");
+        for p in [&src, &out] {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+
+    #[test]
+    fn fill_radio_case_insensitive_export_match_beats_synonym() {
+        // Minor: exports [Other, True]; value "true" must select the
+        // export named True (case-insensitive exact match), not fall
+        // through to the boolean synonym selecting the first option.
+        let mut doc = Document::with_version("1.7");
+        let content_id = crate::add_stream_object(
+            &mut doc,
+            Dictionary::new(),
+            b"BT /F1 11 Tf 72 700 Td (Case radio) Tj ET\n".to_vec(),
+        );
+        let off_id = crate::add_stream_object(&mut doc, Dictionary::new(), Vec::new());
+        let mut widgets = Vec::new();
+        for (i, export) in ["Other", "True"].iter().enumerate() {
+            let on_id = crate::add_stream_object(
+                &mut doc,
+                Dictionary::new(),
+                format!("mark{i}\n").into_bytes(),
+            );
+            let mut dict = Dictionary::new();
+            dict.set("Type", Object::Name(b"Annot".to_vec()));
+            dict.set("Subtype", Object::Name(b"Widget".to_vec()));
+            dict.set(
+                "Rect",
+                rect(72.0 + 30.0 * i as f32, 590.0, 92.0 + 30.0 * i as f32, 610.0),
+            );
+            dict.set("AS", Object::Name(b"Off".to_vec()));
+            let mut normal = Dictionary::new();
+            normal.set(export.as_bytes(), Object::Reference(on_id));
+            normal.set(b"Off", Object::Reference(off_id));
+            let mut ap = Dictionary::new();
+            ap.set("N", Object::Dictionary(normal));
+            dict.set("AP", Object::Dictionary(ap));
+            widgets.push(doc.add_object(Object::Dictionary(dict)));
+        }
+        let mut field = Dictionary::new();
+        field.set("FT", Object::Name(b"Btn".to_vec()));
+        field.set("Ff", Object::Integer(1 << 15));
+        field.set("T", Object::string_literal("CaseChoice"));
+        field.set("V", Object::Name(b"Off".to_vec()));
+        field.set(
+            "Kids",
+            Object::Array(
+                widgets
+                    .iter()
+                    .map(|id| Object::Reference(*id))
+                    .collect::<Vec<_>>(),
+            ),
+        );
+        let field_id = doc.add_object(Object::Dictionary(field));
+        for w in &widgets {
+            if let Ok(Object::Dictionary(d)) = doc.get_object_mut(*w) {
+                d.set("Parent", Object::Reference(field_id));
+            }
+        }
+        let src = finish_doc(
+            &mut doc,
+            "caseradio",
+            widgets.clone(),
+            vec![field_id],
+            content_id,
+            None,
+        );
+        let out = temp_path("caseradio-out");
+        let mut values = BTreeMap::new();
+        values.insert(
+            "CaseChoice".to_string(),
+            FieldValue::Text("true".to_string()),
+        );
+        fill_form(&src, &out, &values, false).expect("fill case-variant radio");
+        let doc = Document::load(&out).expect("reload");
+        let field = doc.get_dictionary(field_id).expect("field dict");
+        assert_eq!(
+            dict_get_name(field, b"V").as_deref(),
+            Some(b"True".as_slice()),
+            "/V must be the export named True"
+        );
+        assert_eq!(widget_as(&doc, widgets[0]), "Off", "Other widget");
+        assert_eq!(widget_as(&doc, widgets[1]), "True", "True widget selected");
         for p in [&src, &out] {
             let _ = std::fs::remove_file(p);
         }
