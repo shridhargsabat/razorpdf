@@ -11,10 +11,14 @@
 //!   streams are out of scope: filling regenerates a simple appearance
 //!   (base-14 Helvetica unless an existing `/DA` names a usable font),
 //!   so custom widget artwork is replaced.
-//! - Flatten fidelity is verified for simple widgets only: the generated
-//!   appearance operators are inlined into page content (when resource
-//!   names do not collide); otherwise the appearance stream is referenced
-//!   as a Form XObject. Multi-line text fields are drawn on one line.
+//! - Flatten fidelity is verified for simple widgets only: widget
+//!   appearances are baked into page content as Form XObjects (the
+//!   stream's own `/BBox`/`/Matrix` mapping onto the widget `/Rect`,
+//!   with the appearance's real `/Resources` travelling with it, so a
+//!   name collision with page resources cannot restyle either side).
+//!   A field with a value but no `/AP` gets a generated appearance
+//!   rather than being dropped; hidden widgets are never baked.
+//!   Multi-line text fields are drawn on one line.
 //! - Signature fields cannot be filled (no signing key material here);
 //!   attempting to fill one is an [`EditError::UnsupportedField`].
 
@@ -26,8 +30,8 @@ use serde::{Serialize, Serializer};
 
 use crate::{
     add_page_content, add_page_resource, add_stream_object, decode_pdf_text, encode_pdf_text,
-    escape_pdf_literal, fmt_num, get_page_resource, load, page_resources, rect_from_object,
-    resolve_dict, save, winansi_bytes, EditError, MAX_OBJECT_DEPTH,
+    escape_pdf_literal, fmt_num, get_page_resource, load, rect_from_object, resolve_dict, save,
+    winansi_bytes, EditError, MAX_OBJECT_DEPTH,
 };
 
 /// Kind of an AcroForm field, as reported by [`list_fields`].
@@ -644,6 +648,13 @@ fn apply_value(doc: &mut Document, info: &FieldInfo, value: &FieldValue) -> Resu
             if !accepted.iter().any(|n| n == "Off") {
                 accepted.push("Off".to_string());
             }
+            // Distinct real options offered by this button field.
+            let mut distinct_on: Vec<String> = Vec::new();
+            for name in &per_widget_on {
+                if !distinct_on.contains(name) {
+                    distinct_on.push(name.clone());
+                }
+            }
             let accepted_list = accepted.join(", ");
             let invalid_export = |given: &str| {
                 invalid(format!(
@@ -656,15 +667,33 @@ fn apply_value(doc: &mut Document, info: &FieldInfo, value: &FieldValue) -> Resu
                 ))
             };
             let state = match value {
-                FieldValue::Bool(true) => first_on.clone(),
+                FieldValue::Bool(true) => {
+                    // A boolean cannot choose among several real radio
+                    // options — the caller must name the export.
+                    if matches!(info.field_type, FieldType::Radio) && distinct_on.len() > 1 {
+                        return Err(invalid(format!(
+                            "boolean true is ambiguous for a multi-option radio field: accepted values are {accepted_list}; specify the export name to select"
+                        )));
+                    }
+                    first_on.clone()
+                }
                 FieldValue::Bool(false) => "Off".to_string(),
                 FieldValue::Text(text) => {
                     let trimmed = text.trim();
-                    if trimmed.eq_ignore_ascii_case("true")
+                    // Real per-widget export names win first: with exports
+                    // `0`/`1`/`2`, "1" selects the option named 1 and "0"
+                    // the option named 0 — neither is a synonym here.
+                    if per_widget_on.iter().any(|on| on == trimmed) {
+                        trimmed.to_string()
+                    } else if trimmed == "Off" {
+                        "Off".to_string()
+                    } else if trimmed.eq_ignore_ascii_case("true")
                         || trimmed.eq_ignore_ascii_case("yes")
                         || trimmed.eq_ignore_ascii_case("on")
                         || trimmed == "1"
                     {
+                        // Synonyms apply only when they are not actual
+                        // export names (checked above).
                         first_on.clone()
                     } else if trimmed.eq_ignore_ascii_case("false")
                         || trimmed.eq_ignore_ascii_case("off")
@@ -672,8 +701,6 @@ fn apply_value(doc: &mut Document, info: &FieldInfo, value: &FieldValue) -> Resu
                         || trimmed.is_empty()
                     {
                         "Off".to_string()
-                    } else if per_widget_on.iter().any(|on| on == trimmed) {
-                        trimmed.to_string()
                     } else {
                         return Err(invalid_export(trimmed));
                     }
@@ -760,11 +787,130 @@ fn widget_appearance_stream(doc: &Document, widget_id: ObjectId) -> Option<Objec
     }
 }
 
+/// Whether a widget annotation is hidden (`/F` Invisible/Hidden/NoView
+/// bits) and so must never become visible page content on flatten.
+fn widget_is_hidden(doc: &Document, widget_id: ObjectId) -> bool {
+    let flags = doc
+        .get_dictionary(widget_id)
+        .ok()
+        .and_then(|dict| dict_get_i64(doc, dict, b"F"))
+        .unwrap_or(0);
+    // Bit 1 Invisible (1), bit 2 Hidden (2), bit 6 NoView (32).
+    flags & (1 | 2 | 32) != 0
+}
+
+/// Parse an appearance stream `/Matrix` (default identity).
+fn appearance_matrix(doc: &Document, dict: &Dictionary) -> [f64; 6] {
+    let identity = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+    let Some(obj) = dict.get(b"Matrix").ok().cloned() else {
+        return identity;
+    };
+    let resolved;
+    let items: &[Object] = match &obj {
+        Object::Array(items) => items,
+        Object::Reference(id) => match doc.get_object(*id) {
+            Ok(Object::Array(items)) => {
+                resolved = items.clone();
+                &resolved
+            }
+            _ => return identity,
+        },
+        _ => return identity,
+    };
+    if items.len() != 6 {
+        return identity;
+    }
+    let mut out = [0.0f64; 6];
+    for (slot, item) in out.iter_mut().zip(items.iter()) {
+        match item.as_float() {
+            Ok(value) if value.is_finite() => *slot = f64::from(value),
+            _ => return identity,
+        }
+    }
+    out
+}
+
+/// Generate a missing appearance for a widget that carries a field
+/// value, so flattening never silently drops the value with the widget.
+/// Widgets that already resolve an appearance stream (including an
+/// empty `/Off` state) are left untouched.
+fn ensure_widget_appearance(doc: &mut Document, info: &FieldInfo, widget_id: ObjectId) {
+    if widget_is_hidden(doc, widget_id) {
+        return;
+    }
+    if widget_appearance_stream(doc, widget_id).is_some() {
+        return;
+    }
+    match &info.field_type {
+        FieldType::Text | FieldType::Dropdown => {
+            let Some(value) = field_value(doc, info.field_id) else {
+                return;
+            };
+            if value.is_empty() {
+                return;
+            }
+            let display = value.replace(['\n', '\r'], " ");
+            let rect = widget_rect(doc, widget_id);
+            let page_id = widget_page(doc, widget_id);
+            let ap_id =
+                text_appearance(doc, page_id, widget_id, info.da.as_deref(), rect, &display);
+            if let Ok(dict) = doc.get_dictionary_mut(widget_id) {
+                let mut ap = Dictionary::new();
+                ap.set("N", Object::Reference(ap_id));
+                dict.set("AP", Object::Dictionary(ap));
+            }
+        }
+        FieldType::Checkbox | FieldType::Radio => {
+            let as_name = doc
+                .get_dictionary(widget_id)
+                .ok()
+                .and_then(|dict| dict_get_name(dict, b"AS"))
+                .map(|name| String::from_utf8_lossy(&name).into_owned());
+            // The selected state is knowable from the widget's own /AS,
+            // or — for a single-widget button — from the field /V. A
+            // multi-widget group without /AP exposes no per-widget
+            // export mapping, so nothing is shown rather than guessing.
+            let selected = as_name.or_else(|| {
+                if info.widgets.len() == 1 {
+                    field_value(doc, info.field_id)
+                } else {
+                    None
+                }
+            });
+            let (on_name, show_on) = match selected.as_deref() {
+                Some(name) if name != "Off" && !name.is_empty() => (name.to_string(), true),
+                _ => (widget_on_state(doc, widget_id), false),
+            };
+            let rect = widget_rect(doc, widget_id);
+            let on_id = button_state_stream(doc, rect, true);
+            let off_id = button_state_stream(doc, rect, false);
+            let mut normal = Dictionary::new();
+            normal.set(on_name.as_bytes(), Object::Reference(on_id));
+            normal.set(b"Off", Object::Reference(off_id));
+            let widget_as = if show_on {
+                on_name.clone()
+            } else {
+                "Off".to_string()
+            };
+            if let Ok(dict) = doc.get_dictionary_mut(widget_id) {
+                let mut ap = Dictionary::new();
+                ap.set("N", Object::Dictionary(normal));
+                dict.set("AP", Object::Dictionary(ap));
+                dict.set("AS", Object::Name(widget_as.as_bytes().to_vec()));
+            }
+        }
+        FieldType::Other(_) => {}
+    }
+}
+
 /// Bake one widget's appearance into its page content and detach the
-/// widget annotation. Inline baking is used when the appearance's
-/// resources can be merged into the page without a name collision with
-/// a different object; otherwise the appearance stream is referenced
-/// as a Form XObject (its own resources travel with it).
+/// widget annotation. The appearance is always placed as a Form XObject:
+/// the stream keeps its own real `/Resources` (read from its `/Resources`
+/// entry, never merged into the page), so an AP resource name that
+/// collides with a different page resource cannot restyle either side.
+/// The placement honours the spec mapping — the appearance's
+/// `/Matrix`-transformed `/BBox` is scaled/translated onto the widget
+/// `/Rect`. Hidden widgets are detached without being baked.
 fn flatten_widget(doc: &mut Document, widget_id: ObjectId, page_id: ObjectId, counter: &mut u32) {
     // Detach from /Annots first (bake may re-read the dict).
     if let Ok(page) = doc.get_dictionary(page_id).cloned() {
@@ -791,16 +937,24 @@ fn flatten_widget(doc: &mut Document, widget_id: ObjectId, page_id: ObjectId, co
         }
     }
 
+    if widget_is_hidden(doc, widget_id) {
+        return;
+    }
     let Some(ap_id) = widget_appearance_stream(doc, widget_id) else {
         return;
     };
     let rect = widget_rect(doc, widget_id);
-    let (ap_content, ap_resources) = match doc.get_object(ap_id) {
+    let rect_w = rect[2] - rect[0];
+    let rect_h = rect[3] - rect[1];
+    if rect_w <= 0.0 || rect_h <= 0.0 {
+        return;
+    }
+    let (ap_content, ap_dict) = match doc.get_object(ap_id) {
         Ok(Object::Stream(stream)) => (
             stream
                 .decompressed_content()
                 .unwrap_or_else(|_| stream.content.clone()),
-            resolve_dict(doc, &Object::Dictionary(stream.dict.clone())).unwrap_or_default(),
+            stream.dict.clone(),
         ),
         _ => return,
     };
@@ -808,71 +962,76 @@ fn flatten_widget(doc: &mut Document, widget_id: ObjectId, page_id: ObjectId, co
         return;
     }
 
-    // Collect the appearance's resource categories for merging.
-    let categories = [
-        "Font",
-        "XObject",
-        "ExtGState",
-        "ColorSpace",
-        "Pattern",
-        "Shading",
-    ];
-    let mut collision = false;
-    for category in categories {
-        if let Ok(sub_obj) = ap_resources.get(category.as_bytes()) {
-            let Some(sub) = resolve_dict(doc, sub_obj) else {
-                continue;
-            };
-            for (name, value) in sub.iter() {
-                if let Some(existing) = get_page_resource(doc, page_id, category, name) {
-                    if existing != *value {
-                        collision = true;
-                    }
-                }
-            }
-        }
-    }
-
-    *counter += 1;
-    if collision {
-        // Form XObject fallback: the stream keeps its own resources.
-        let name = format!("RZPDELFlat{}", *counter);
-        add_page_resource(
-            doc,
-            page_id,
-            "XObject",
-            name.as_bytes(),
-            Object::Reference(ap_id),
-        );
-        let content = format!(
-            "q 1 0 0 1 {} {} cm /{} Do Q\n",
-            fmt_num(rect[0]),
-            fmt_num(rect[1]),
-            name
-        );
-        add_page_content(doc, page_id, content.into_bytes(), false);
+    // Spec placement: the form's own /Matrix is applied by the renderer
+    // on Do, so the cm supplied here maps the Matrix-transformed /BBox
+    // onto the widget /Rect (scale to fit, BBox origin onto Rect origin).
+    let bbox = ap_dict
+        .get(b"BBox")
+        .ok()
+        .and_then(|obj| rect_from_object(doc, obj))
+        .filter(|b| b[2] > b[0] && b[3] > b[1])
+        .unwrap_or([0.0, 0.0, rect_w, rect_h]);
+    let m = appearance_matrix(doc, &ap_dict);
+    let corners = [
+        (bbox[0], bbox[1]),
+        (bbox[2], bbox[1]),
+        (bbox[0], bbox[3]),
+        (bbox[2], bbox[3]),
+    ]
+    .map(|(x, y)| (m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5]));
+    let bx0 = corners.iter().map(|c| c.0).fold(f64::INFINITY, f64::min);
+    let bx1 = corners
+        .iter()
+        .map(|c| c.0)
+        .fold(f64::NEG_INFINITY, f64::max);
+    let by0 = corners.iter().map(|c| c.1).fold(f64::INFINITY, f64::min);
+    let by1 = corners
+        .iter()
+        .map(|c| c.1)
+        .fold(f64::NEG_INFINITY, f64::max);
+    let sx = if bx1 > bx0 && (bx1 - bx0).is_finite() {
+        rect_w / (bx1 - bx0)
+    } else {
+        1.0
+    };
+    let sy = if by1 > by0 && (by1 - by0).is_finite() {
+        rect_h / (by1 - by0)
+    } else {
+        1.0
+    };
+    if !sx.is_finite() || !sy.is_finite() || sx <= 0.0 || sy <= 0.0 {
         return;
     }
+    let tx = rect[0] - bx0 * sx;
+    let ty = rect[1] - by0 * sy;
 
-    // Merge appearance resources into the page, then inline the ops.
-    for category in categories {
-        if let Ok(sub_obj) = ap_resources.get(category.as_bytes()).cloned() {
-            if let Some(sub) = resolve_dict(doc, &sub_obj) {
-                for (name, value) in sub.iter() {
-                    add_page_resource(doc, page_id, category, name, value.clone());
-                }
-            }
+    // Allocate a page XObject name that does not collide with an
+    // existing (different) resource on this page.
+    let name = loop {
+        *counter += 1;
+        let candidate = format!("RZPDELFlat{}", *counter);
+        match get_page_resource(doc, page_id, "XObject", candidate.as_bytes()) {
+            None => break candidate,
+            Some(Object::Reference(existing)) if existing == ap_id => break candidate,
+            Some(_) => continue,
         }
-    }
-    let mut content =
-        format!("q 1 0 0 1 {} {} cm\n", fmt_num(rect[0]), fmt_num(rect[1]),).into_bytes();
-    content.extend_from_slice(&ap_content);
-    if !ap_content.ends_with(b"\n") {
-        content.push(b'\n');
-    }
-    content.extend_from_slice(b"Q\n");
-    add_page_content(doc, page_id, content, false);
-    let _ = page_resources(doc, page_id);
+    };
+    add_page_resource(
+        doc,
+        page_id,
+        "XObject",
+        name.as_bytes(),
+        Object::Reference(ap_id),
+    );
+    let content = format!(
+        "q {} 0 0 {} {} {} cm /{} Do Q\n",
+        fmt_num(sx),
+        fmt_num(sy),
+        fmt_num(tx),
+        fmt_num(ty),
+        name
+    );
+    add_page_content(doc, page_id, content.into_bytes(), false);
 }
 
 /// Fill AcroForm fields in `input`, writing `out`.
@@ -923,15 +1082,19 @@ pub fn fill_form(
         // then drop the whole AcroForm: remaining widget objects
         // become unreachable and are pruned below.
         let mut counter = 0u32;
-        let mut widgets: Vec<(ObjectId, ObjectId)> = Vec::new();
-        for info in &fields {
+        let mut widgets: Vec<(ObjectId, ObjectId, usize)> = Vec::new();
+        for (idx, info) in fields.iter().enumerate() {
             for widget_id in &info.widgets {
                 if let Some(page_id) = widget_page(&doc, *widget_id) {
-                    widgets.push((*widget_id, page_id));
+                    widgets.push((*widget_id, page_id, idx));
                 }
             }
         }
-        for (widget_id, page_id) in widgets {
+        for (widget_id, page_id, idx) in widgets {
+            // Generate a missing appearance first (never drop a valued
+            // field), then bake it — hidden widgets are skipped inside
+            // both steps.
+            ensure_widget_appearance(&mut doc, &fields[idx], widget_id);
             flatten_widget(&mut doc, widget_id, page_id, &mut counter);
         }
         if let Ok(catalog_id) = doc.trailer.get(b"Root").and_then(Object::as_reference) {
@@ -1197,6 +1360,138 @@ mod tests {
         (path, field_id, w1, w2)
     }
 
+    /// Assemble pages/catalog around pre-created widget/field objects and
+    /// save. `page_font` optionally registers a page `/Font` entry.
+    fn finish_doc(
+        doc: &mut Document,
+        tag: &str,
+        annots: Vec<ObjectId>,
+        fields: Vec<ObjectId>,
+        content_id: ObjectId,
+        page_font: Option<(&[u8], ObjectId)>,
+    ) -> PathBuf {
+        let mut pages = Dictionary::new();
+        pages.set("Type", Object::Name(b"Pages".to_vec()));
+        pages.set("Count", Object::Integer(1));
+        let pages_id = doc.add_object(Object::Dictionary(pages));
+        let mut page = Dictionary::new();
+        page.set("Type", Object::Name(b"Page".to_vec()));
+        page.set("Parent", Object::Reference(pages_id));
+        page.set(
+            "MediaBox",
+            Object::Array(vec![
+                Object::Integer(0),
+                Object::Integer(0),
+                Object::Integer(612),
+                Object::Integer(792),
+            ]),
+        );
+        page.set("Contents", Object::Reference(content_id));
+        if let Some((name, font_id)) = page_font {
+            let mut fonts = Dictionary::new();
+            fonts.set(name, Object::Reference(font_id));
+            let mut resources = Dictionary::new();
+            resources.set("Font", Object::Dictionary(fonts));
+            page.set("Resources", Object::Dictionary(resources));
+        }
+        page.set(
+            "Annots",
+            Object::Array(
+                annots
+                    .iter()
+                    .map(|id| Object::Reference(*id))
+                    .collect::<Vec<_>>(),
+            ),
+        );
+        let page_id = doc.add_object(Object::Dictionary(page));
+        if let Ok(Object::Dictionary(pages_dict)) = doc.get_object_mut(pages_id) {
+            pages_dict.set("Kids", Object::Array(vec![Object::Reference(page_id)]));
+        }
+        let mut acro = Dictionary::new();
+        acro.set(
+            "Fields",
+            Object::Array(
+                fields
+                    .iter()
+                    .map(|id| Object::Reference(*id))
+                    .collect::<Vec<_>>(),
+            ),
+        );
+        let mut catalog = Dictionary::new();
+        catalog.set("Type", Object::Name(b"Catalog".to_vec()));
+        catalog.set("Pages", Object::Reference(pages_id));
+        catalog.set("AcroForm", Object::Dictionary(acro));
+        let catalog_id = doc.add_object(Object::Dictionary(catalog));
+        doc.trailer.set("Root", Object::Reference(catalog_id));
+        let path = temp_path(tag);
+        doc.save(&path).expect("write custom fixture");
+        path
+    }
+
+    /// Radio group whose real export names are `0`, `1`, `2`.
+    /// Returns (path, field_id, widget ids in export order).
+    fn numeric_radio_fixture(tag: &str) -> (PathBuf, ObjectId, Vec<ObjectId>) {
+        let mut doc = Document::with_version("1.7");
+        let content_id = crate::add_stream_object(
+            &mut doc,
+            Dictionary::new(),
+            b"BT /F1 11 Tf 72 700 Td (Numeric radio) Tj ET\n".to_vec(),
+        );
+        let off_id = crate::add_stream_object(&mut doc, Dictionary::new(), Vec::new());
+        let mut widgets = Vec::new();
+        for (i, export) in ["0", "1", "2"].iter().enumerate() {
+            let on_id = crate::add_stream_object(
+                &mut doc,
+                Dictionary::new(),
+                format!("mark{i}\n").into_bytes(),
+            );
+            let mut dict = Dictionary::new();
+            dict.set("Type", Object::Name(b"Annot".to_vec()));
+            dict.set("Subtype", Object::Name(b"Widget".to_vec()));
+            dict.set(
+                "Rect",
+                rect(72.0 + 30.0 * i as f32, 590.0, 92.0 + 30.0 * i as f32, 610.0),
+            );
+            dict.set("AS", Object::Name(b"Off".to_vec()));
+            let mut normal = Dictionary::new();
+            normal.set(export.as_bytes(), Object::Reference(on_id));
+            normal.set(b"Off", Object::Reference(off_id));
+            let mut ap = Dictionary::new();
+            ap.set("N", Object::Dictionary(normal));
+            dict.set("AP", Object::Dictionary(ap));
+            widgets.push(doc.add_object(Object::Dictionary(dict)));
+        }
+        let mut field = Dictionary::new();
+        field.set("FT", Object::Name(b"Btn".to_vec()));
+        field.set("Ff", Object::Integer(1 << 15));
+        field.set("T", Object::string_literal("NumChoice"));
+        field.set("V", Object::Name(b"Off".to_vec()));
+        field.set(
+            "Kids",
+            Object::Array(
+                widgets
+                    .iter()
+                    .map(|id| Object::Reference(*id))
+                    .collect::<Vec<_>>(),
+            ),
+        );
+        let field_id = doc.add_object(Object::Dictionary(field));
+        for w in &widgets {
+            if let Ok(Object::Dictionary(d)) = doc.get_object_mut(*w) {
+                d.set("Parent", Object::Reference(field_id));
+            }
+        }
+        let path = finish_doc(
+            &mut doc,
+            tag,
+            widgets.clone(),
+            vec![field_id],
+            content_id,
+            None,
+        );
+        (path, field_id, widgets)
+    }
+
     fn page_content_bytes(path: &Path) -> Vec<u8> {
         let doc = Document::load(path).expect("reload");
         let page_id = *doc.get_pages().get(&1).expect("page 1");
@@ -1220,6 +1515,24 @@ mod tests {
                 }
             }
             _ => {}
+        }
+        // Flattened appearances are baked as Form XObjects: include their
+        // streams so callers assert on the rendered page, not just the
+        // page-level operators.
+        let resources = crate::page_resources(&doc, page_id);
+        if let Ok(xobjects) = resources.get(b"XObject") {
+            if let Some(xobjects) = resolve_dict(&doc, xobjects) {
+                for (_, value) in xobjects.iter() {
+                    if let Ok(id) = value.as_reference() {
+                        if let Ok(Object::Stream(s)) = doc.get_object(id) {
+                            if let Ok(bytes) = s.decompressed_content() {
+                                out.extend_from_slice(&bytes);
+                                out.push(b'\n');
+                            }
+                        }
+                    }
+                }
+            }
         }
         out
     }
@@ -1431,6 +1744,335 @@ mod tests {
             .join(" ");
         assert!(joined.contains("FlattenMe77"), "extracted: {joined}");
         assert_eq!(std::fs::read(&src).expect("reread input"), before_bytes);
+        for p in [&src, &out] {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+
+    fn widget_as(doc: &Document, widget_id: ObjectId) -> String {
+        let dict = doc.get_dictionary(widget_id).expect("widget dict");
+        String::from_utf8_lossy(&dict_get_name(dict, b"AS").expect("AS")).into_owned()
+    }
+
+    #[test]
+    fn fill_numeric_radio_export_names_match_before_synonyms() {
+        // D7: "1" is a real export name here, not the boolean synonym for
+        // "first option" — it must select the widget exporting `1`.
+        let (src, field_id, widgets) = numeric_radio_fixture("numradio1");
+        let out = temp_path("numradio1-out");
+        let mut values = BTreeMap::new();
+        values.insert("NumChoice".to_string(), FieldValue::Text("1".to_string()));
+        fill_form(&src, &out, &values, false).expect("fill numeric radio 1");
+        let doc = Document::load(&out).expect("reload");
+        let field = doc.get_dictionary(field_id).expect("field dict");
+        assert_eq!(
+            dict_get_name(field, b"V").as_deref(),
+            Some(b"1".as_slice()),
+            "/V must be the export named 1"
+        );
+        assert_eq!(widget_as(&doc, widgets[0]), "Off", "export 0 widget");
+        assert_eq!(widget_as(&doc, widgets[1]), "1", "export 1 widget selected");
+        assert_eq!(widget_as(&doc, widgets[2]), "Off", "export 2 widget");
+        for p in [&src, &out] {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+
+    #[test]
+    fn fill_numeric_radio_zero_selects_option_named_zero_not_off() {
+        // D7: "0" is a real export name here, not the boolean synonym for
+        // Off — it must select the widget exporting `0`.
+        let (src, field_id, widgets) = numeric_radio_fixture("numradio0");
+        let out = temp_path("numradio0-out");
+        let mut values = BTreeMap::new();
+        values.insert("NumChoice".to_string(), FieldValue::Text("0".to_string()));
+        fill_form(&src, &out, &values, false).expect("fill numeric radio 0");
+        let doc = Document::load(&out).expect("reload");
+        let field = doc.get_dictionary(field_id).expect("field dict");
+        assert_eq!(
+            dict_get_name(field, b"V").as_deref(),
+            Some(b"0".as_slice()),
+            "/V must be the export named 0, not Off"
+        );
+        assert_eq!(widget_as(&doc, widgets[0]), "0", "export 0 widget selected");
+        assert_eq!(widget_as(&doc, widgets[1]), "Off", "export 1 widget");
+        assert_eq!(widget_as(&doc, widgets[2]), "Off", "export 2 widget");
+        for p in [&src, &out] {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+
+    #[test]
+    fn fill_multi_option_radio_rejects_boolean_true() {
+        // D7: `true` cannot pick among several real options.
+        let (src, _field_id, _widgets) = numeric_radio_fixture("numradiobool");
+        let out = temp_path("numradiobool-out");
+        let mut values = BTreeMap::new();
+        values.insert("NumChoice".to_string(), FieldValue::Bool(true));
+        let err = fill_form(&src, &out, &values, false)
+            .expect_err("boolean true on a multi-option radio must fail");
+        assert!(
+            matches!(err, EditError::InvalidFieldValue { .. }),
+            "{err:?}"
+        );
+        let msg = err.to_string();
+        assert!(msg.contains("NumChoice"), "{msg}");
+        assert!(msg.contains("boolean"), "{msg}");
+        assert!(msg.contains('1'), "{msg}");
+        assert!(!out.exists(), "no output on ambiguous boolean");
+        // Boolean false (Off) stays unambiguous and is accepted.
+        let mut values = BTreeMap::new();
+        values.insert("NumChoice".to_string(), FieldValue::Bool(false));
+        fill_form(&src, &out, &values, false).expect("boolean false clears radio");
+        let fields = list_fields(&out).expect("list");
+        assert_eq!(fields[0].value.as_deref(), Some("Off"), "{fields:?}");
+        for p in [&src, &out] {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+
+    #[test]
+    fn flatten_value_without_ap_keeps_visible_content() {
+        // D8(a): a field carrying a value but no /AP must not lose its
+        // value when flattened — an appearance is generated and baked.
+        let mut doc = Document::with_version("1.7");
+        let content_id = crate::add_stream_object(
+            &mut doc,
+            Dictionary::new(),
+            b"BT /F1 11 Tf 72 700 Td (PageHead) Tj ET\n".to_vec(),
+        );
+        let widget_id = merged_widget(
+            &mut doc,
+            "Tx",
+            "Untouched",
+            Object::string_literal("KeepMe99"),
+            (72.0, 620.0, 300.0, 640.0),
+            &[("DA", Object::string_literal("/Helv 12 Tf 0 g"))],
+        );
+        let src = finish_doc(
+            &mut doc,
+            "flatnoap",
+            vec![widget_id],
+            vec![widget_id],
+            content_id,
+            None,
+        );
+        let out = temp_path("flatnoap-out");
+        fill_form(&src, &out, &BTreeMap::new(), true).expect("flatten no-AP field");
+        assert!(
+            list_fields(&out).expect("list flattened").is_empty(),
+            "fields must be removed"
+        );
+        let content = page_content_bytes(&out);
+        assert!(
+            content.windows(8).any(|w| w == b"KeepMe99"),
+            "value without /AP vanished on flatten: {}",
+            String::from_utf8_lossy(&content)
+        );
+        for p in [&src, &out] {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+
+    #[test]
+    fn flatten_colliding_ap_font_keeps_page_and_ap_fonts_usable() {
+        // D8(b): the AP uses /F1 (Times) while the page defines /F1 as a
+        // different font (Helvetica). Baked as a Form XObject, each keeps
+        // its own /F1 binding.
+        let mut doc = Document::with_version("1.7");
+        let make_font = |doc: &mut Document, base: &[u8]| {
+            let mut font = Dictionary::new();
+            font.set("Type", Object::Name(b"Font".to_vec()));
+            font.set("Subtype", Object::Name(b"Type1".to_vec()));
+            font.set("BaseFont", Object::Name(base.to_vec()));
+            doc.add_object(Object::Dictionary(font))
+        };
+        let page_font_id = make_font(&mut doc, b"Helvetica");
+        let ap_font_id = make_font(&mut doc, b"Times-Roman");
+        let content_id = crate::add_stream_object(
+            &mut doc,
+            Dictionary::new(),
+            b"BT /F1 11 Tf 72 700 Td (PageHead) Tj ET\n".to_vec(),
+        );
+        let mut ap_dict = Dictionary::new();
+        ap_dict.set("Type", Object::Name(b"XObject".to_vec()));
+        ap_dict.set("Subtype", Object::Name(b"Form".to_vec()));
+        ap_dict.set(
+            "BBox",
+            Object::Array(vec![
+                Object::Integer(0),
+                Object::Integer(0),
+                Object::Integer(200),
+                Object::Integer(20),
+            ]),
+        );
+        let mut ap_fonts = Dictionary::new();
+        ap_fonts.set("F1", Object::Reference(ap_font_id));
+        let mut ap_resources = Dictionary::new();
+        ap_resources.set("Font", Object::Dictionary(ap_fonts));
+        ap_dict.set("Resources", Object::Dictionary(ap_resources));
+        let ap_id = crate::add_stream_object(
+            &mut doc,
+            ap_dict,
+            b"BT /F1 12 Tf 4 6 Td (FieldInAP) Tj ET\n".to_vec(),
+        );
+        let mut ap = Dictionary::new();
+        ap.set("N", Object::Reference(ap_id));
+        let widget_id = merged_widget(
+            &mut doc,
+            "Tx",
+            "Colliding",
+            Object::string_literal("FieldInAP"),
+            (72.0, 620.0, 272.0, 640.0),
+            &[("AP", Object::Dictionary(ap))],
+        );
+        let src = finish_doc(
+            &mut doc,
+            "flatcollide",
+            vec![widget_id],
+            vec![widget_id],
+            content_id,
+            Some((b"F1", page_font_id)),
+        );
+        let out = temp_path("flatcollide-out");
+        fill_form(&src, &out, &BTreeMap::new(), true).expect("flatten colliding AP");
+        let flat = Document::load(&out).expect("reload flattened");
+        let page_id = *flat.get_pages().get(&1).expect("page 1");
+        // The page's own /F1 binding is untouched.
+        let page_font = get_page_resource(&flat, page_id, "Font", b"F1").expect("page /F1");
+        assert_eq!(
+            page_font,
+            Object::Reference(page_font_id),
+            "page /F1 must stay the page font"
+        );
+        // The appearance is baked as a Form XObject whose own /F1 is the
+        // AP font, and the page content invokes it with Do.
+        let page_content = page_content_bytes(&out);
+        let as_text = String::from_utf8_lossy(&page_content).into_owned();
+        assert!(
+            as_text.contains(" Do"),
+            "no Form XObject invocation: {as_text}"
+        );
+        assert!(as_text.contains("FieldInAP"), "AP text lost: {as_text}");
+        assert!(as_text.contains("PageHead"), "page text lost: {as_text}");
+        let resources = crate::page_resources(&flat, page_id);
+        let xobjects = resolve_dict(&flat, resources.get(b"XObject").expect("page XObjects"))
+            .expect("XObject dict");
+        let mut found_ap_font = false;
+        for (_, value) in xobjects.iter() {
+            let Ok(xid) = value.as_reference() else {
+                continue;
+            };
+            if let Ok(Object::Stream(stream)) = flat.get_object(xid) {
+                if let Some(res) = stream
+                    .dict
+                    .get(b"Resources")
+                    .ok()
+                    .and_then(|obj| resolve_dict(&flat, obj))
+                {
+                    if let Some(fonts) = res
+                        .get(b"Font")
+                        .ok()
+                        .and_then(|obj| resolve_dict(&flat, obj))
+                    {
+                        if fonts.get(b"F1").ok() == Some(&Object::Reference(ap_font_id)) {
+                            found_ap_font = true;
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            found_ap_font,
+            "baked XObject must keep the AP's own /F1 (Times) binding"
+        );
+        assert!(
+            list_fields(&out).expect("list flattened").is_empty(),
+            "fields must be removed"
+        );
+        for p in [&src, &out] {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+
+    #[test]
+    fn flatten_hidden_widget_stays_invisible() {
+        // D8(c): a hidden widget (annotation /F Hidden bit) must not
+        // become visible page content, while a visible sibling is baked.
+        let mut doc = Document::with_version("1.7");
+        let content_id = crate::add_stream_object(
+            &mut doc,
+            Dictionary::new(),
+            b"BT /F1 11 Tf 72 700 Td (PageHead) Tj ET\n".to_vec(),
+        );
+        let make_ap = |doc: &mut Document, text: &str| {
+            let mut ap_dict = Dictionary::new();
+            ap_dict.set("Type", Object::Name(b"XObject".to_vec()));
+            ap_dict.set("Subtype", Object::Name(b"Form".to_vec()));
+            ap_dict.set(
+                "BBox",
+                Object::Array(vec![
+                    Object::Integer(0),
+                    Object::Integer(0),
+                    Object::Integer(200),
+                    Object::Integer(20),
+                ]),
+            );
+            let ap_id = crate::add_stream_object(
+                doc,
+                ap_dict,
+                format!("BT /Helv 12 Tf 4 6 Td ({text}) Tj ET\n").into_bytes(),
+            );
+            let mut ap = Dictionary::new();
+            ap.set("N", Object::Reference(ap_id));
+            Object::Dictionary(ap)
+        };
+        let hidden_ap = make_ap(&mut doc, "HiddenSecret");
+        let hidden_id = merged_widget(
+            &mut doc,
+            "Tx",
+            "HiddenField",
+            Object::string_literal("HiddenSecret"),
+            (72.0, 620.0, 272.0, 640.0),
+            &[
+                ("AP", hidden_ap),
+                // Annotation Hidden flag (bit 2, value 2).
+                ("F", Object::Integer(2)),
+            ],
+        );
+        let visible_ap = make_ap(&mut doc, "VisibleControl");
+        let visible_id = merged_widget(
+            &mut doc,
+            "Tx",
+            "VisibleField",
+            Object::string_literal("VisibleControl"),
+            (72.0, 580.0, 272.0, 600.0),
+            &[("AP", visible_ap)],
+        );
+        let src = finish_doc(
+            &mut doc,
+            "flathidden",
+            vec![hidden_id, visible_id],
+            vec![hidden_id, visible_id],
+            content_id,
+            None,
+        );
+        let out = temp_path("flathidden-out");
+        fill_form(&src, &out, &BTreeMap::new(), true).expect("flatten hidden");
+        let content = page_content_bytes(&out);
+        let as_text = String::from_utf8_lossy(&content).into_owned();
+        assert!(
+            as_text.contains("VisibleControl"),
+            "visible control field was not baked: {as_text}"
+        );
+        assert!(
+            !as_text.contains("HiddenSecret"),
+            "hidden widget became visible on flatten: {as_text}"
+        );
+        assert!(
+            list_fields(&out).expect("list flattened").is_empty(),
+            "fields must be removed"
+        );
         for p in [&src, &out] {
             let _ = std::fs::remove_file(p);
         }
