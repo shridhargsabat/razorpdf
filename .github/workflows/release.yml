@@ -205,16 +205,51 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: rust-lang/crates-io-auth-action@v1.0.6
         id: auth
-      # Core first: the CLI crate depends on the same-version core, and the
-      # index needs a beat to serve it.
+      # Dependency order: razorpdf-edit depends on razorpdf-core, and the
+      # razorpdf CLI depends on both (same version), so publish core ->
+      # edit -> razorpdf, letting the index propagate between each. Each
+      # step is idempotent: a version already on crates.io (e.g.
+      # razorpdf-core 0.4.0 left by a failed earlier tag run; published
+      # versions are immutable) is skipped instead of failing the re-run
+      # with "already exists".
       - name: publish razorpdf-core
-        run: cargo publish -p razorpdf-core
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+        run: |
+          VER=$(grep '^version = ' Cargo.toml | head -1 | cut -d'"' -f2)
+          CODE=$(curl -s -o /dev/null -w '%{http_code}' -A hermes-agent "https://crates.io/api/v1/crates/razorpdf-core/$VER")
+          if [ "$CODE" = "200" ]; then
+            echo "razorpdf-core $VER already on crates.io; skipping"
+          else
+            echo "crates.io returned HTTP $CODE for razorpdf-core $VER; publishing"
+            cargo publish -p razorpdf-core
+          fi
+      - name: publish razorpdf-edit
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+        run: |
+          sleep 60
+          VER=$(grep '^version = ' Cargo.toml | head -1 | cut -d'"' -f2)
+          CODE=$(curl -s -o /dev/null -w '%{http_code}' -A hermes-agent "https://crates.io/api/v1/crates/razorpdf-edit/$VER")
+          if [ "$CODE" = "200" ]; then
+            echo "razorpdf-edit $VER already on crates.io; skipping"
+          else
+            echo "crates.io returned HTTP $CODE for razorpdf-edit $VER; publishing"
+            cargo publish -p razorpdf-edit
+          fi
       - name: publish razorpdf
-        run: sleep 60 && cargo publish -p razorpdf
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+        run: |
+          sleep 60
+          VER=$(grep '^version = ' Cargo.toml | head -1 | cut -d'"' -f2)
+          CODE=$(curl -s -o /dev/null -w '%{http_code}' -A hermes-agent "https://crates.io/api/v1/crates/razorpdf/$VER")
+          if [ "$CODE" = "200" ]; then
+            echo "razorpdf $VER already on crates.io; skipping"
+          else
+            echo "crates.io returned HTTP $CODE for razorpdf $VER; publishing"
+            cargo publish -p razorpdf
+          fi
 
   docker:
     name: push GHCR image
