@@ -12,9 +12,13 @@
 //! `isError` results per MCP convention; malformed traffic gets JSON-RPC
 //! protocol errors.
 
+use std::future::Future;
 use std::num::NonZeroUsize;
+use std::panic::AssertUnwindSafe;
 use std::path::PathBuf;
+use std::pin::Pin;
 use std::sync::{Arc, OnceLock};
+use std::task::{Context, Poll};
 use std::time::SystemTime;
 
 use anyhow::Result;
@@ -260,7 +264,7 @@ fn tools_list() -> Value {
                         "path": {"type": "string", "description": "Absolute path to the input PDF."},
                         "output": {"type": "string", "description": "Absolute path of the output PDF (created or overwritten)."},
                         "degrees": {"type": "integer", "description": "Rotation to add: 90, 180 or 270."},
-                        "pages": {"type": "string", "description": "1-based page ranges to rotate, e.g. \"1-3,7\" (optional; default all pages)."}
+                        "pages": {"anyOf": [{"type": "integer"}, {"type": "string"}], "description": "Page number (integer) or 1-based page ranges to rotate, e.g. 2 or \"1-3,7\" (optional; default all pages)."}
                     }
                 }
             },
@@ -302,7 +306,7 @@ fn tools_list() -> Value {
                         "output": {"type": "string", "description": "Absolute path of the stamped output PDF (created or overwritten)."},
                         "text": {"type": "string", "description": "Text to stamp (alternative to `image`)."},
                         "image": {"type": "string", "description": "Absolute path to a PNG/JPEG image to stamp (alternative to `text`)."},
-                        "page": {"type": "string", "description": "1-based page ranges to stamp, e.g. \"1-3,7\" (optional; default all pages)."},
+                        "page": {"anyOf": [{"type": "integer"}, {"type": "string"}], "description": "Page number (integer) or 1-based page ranges to stamp, e.g. 2 or \"1-3,7\" (optional; default all pages)."},
                         "x": {"type": "number", "description": "X coordinate in PDF points (default 72)."},
                         "y": {"type": "number", "description": "Y coordinate in PDF points (default 72)."},
                         "font_size": {"type": "number", "description": "Font size in points for text stamps (default 24)."},
@@ -364,7 +368,8 @@ fn tools_list() -> Value {
                         "path": {"type": "string", "description": "Absolute path to the input PDF."},
                         "output": {"type": "string", "description": "Absolute path of the output PDF (created or overwritten)."},
                         "rules": {"type": "array", "description": "Rules: \\\"find=>replace\\\" strings or {find, replace} objects.", "items": {"type": "string"}},
-                        "page": {"type": "string", "description": "1-based page ranges to search, e.g. \\\"1-3,7\\\" (optional; default all pages)."},
+                        "page": {"anyOf": [{"type": "integer"}, {"type": "string"}], "description": "Page number (integer) or 1-based page ranges to search, e.g. 2 or \"1-3,7\" (optional; default all pages)."},
+                        "pages": {"anyOf": [{"type": "integer"}, {"type": "string"}], "description": "Alias for `page`."},
                         "font_size": {"type": "number", "description": "Explicit replacement font size in points (optional; default fits the bbox)."},
                         "fill": {"description": "Redaction rectangle fill: [r,g,b] floats in 0..=1 or \\\"#RRGGBB\\\" string (default white)."},
                         "text_color": {"description": "Replacement text colour: [r,g,b] or \\\"#RRGGBB\\\" (default black)."}
@@ -400,8 +405,10 @@ fn tools_list() -> Value {
     // alone are open-world. (`parse_pdf` with `ocr: "tesseract"` never dials
     // out, but the tool-level hint stays true because the vlm_url path
     // remains.) The editing tools write files: not read-only,
-    // destructive (they create/overwrite the output); rotate/encrypt are
-    // not idempotent (re-running rotates further / re-keys), the rest are.
+    // destructive (they create/overwrite the output). `rotate_pdf_pages`
+    // is idempotent (same input and arguments write the same bytes to the
+    // output path); `encrypt_pdf` (fresh keys per call) and
+    // `redraw_pdf_page` (model-generated output) are not.
     if let Some(tools) = list.get_mut("tools").and_then(Value::as_array_mut) {
         for tool in tools {
             let name = tool.get("name").and_then(Value::as_str).unwrap_or("");
@@ -418,7 +425,7 @@ fn tools_list() -> Value {
                     | "replace_pdf_text"
                     | "redraw_pdf_page"
             );
-            let idempotent = !matches!(name, "rotate_pdf_pages" | "encrypt_pdf");
+            let idempotent = !matches!(name, "encrypt_pdf" | "redraw_pdf_page");
             tool["annotations"] = json!({
                 "readOnlyHint": !editing,
                 "destructiveHint": editing,
@@ -430,50 +437,121 @@ fn tools_list() -> Value {
     list
 }
 
+/// Outcome of one dispatched tool call (before JSON-RPC wrapping).
+enum ToolOutcome {
+    Text(Result<String, String>),
+    Image(Result<String, String>),
+    UnknownTool,
+}
+
+async fn run_tool_call(name: &str, args: &Value) -> ToolOutcome {
+    match name {
+        "render_pdf_region" => ToolOutcome::Image(tool_render_pdf_region(args).await),
+        "parse_pdf" => ToolOutcome::Text(tool_parse_pdf(args).await),
+        "inspect_pdf_layout" => ToolOutcome::Text(tool_inspect_pdf_layout(args).await),
+        "extract_pdf_tables" => ToolOutcome::Text(tool_extract_pdf_tables(args).await),
+        "get_pdf_toc" => ToolOutcome::Text(tool_get_pdf_toc(args).await),
+        "search_pdf_chunks" => ToolOutcome::Text(tool_search_pdf_chunks(args).await),
+        "read_pdf_page_range" => ToolOutcome::Text(tool_read_pdf_page_range(args).await),
+        "extract_pdf_schema" => ToolOutcome::Text(tool_extract_pdf_schema(args).await),
+        "diff_pdfs" => ToolOutcome::Text(tool_diff_pdfs(args).await),
+        "extract_pdf_annotations_and_forms" => {
+            ToolOutcome::Text(tool_extract_pdf_annotations_and_forms(args).await)
+        }
+        "merge_pdfs" => ToolOutcome::Text(tool_merge_pdfs(args).await),
+        "split_pdf" => ToolOutcome::Text(tool_split_pdf(args).await),
+        "rotate_pdf_pages" => ToolOutcome::Text(tool_rotate_pdf_pages(args).await),
+        "encrypt_pdf" => ToolOutcome::Text(tool_encrypt_pdf(args).await),
+        "decrypt_pdf" => ToolOutcome::Text(tool_decrypt_pdf(args).await),
+        "stamp_pdf" => ToolOutcome::Text(tool_stamp_pdf(args).await),
+        "add_pdf_watermark" => ToolOutcome::Text(tool_add_pdf_watermark(args).await),
+        "list_pdf_form_fields" => ToolOutcome::Text(tool_list_pdf_form_fields(args).await),
+        "fill_pdf_form" => ToolOutcome::Text(tool_fill_pdf_form(args).await),
+        "replace_pdf_text" => ToolOutcome::Text(tool_replace_pdf_text(args).await),
+        "redraw_pdf_page" => ToolOutcome::Text(tool_redraw_pdf_page(args).await),
+        _ => ToolOutcome::UnknownTool,
+    }
+}
+
+/// Extract a human-readable message from a panic payload.
+fn panic_payload_message(payload: Box<dyn std::any::Any + Send>) -> String {
+    if let Some(text) = payload.downcast_ref::<&str>() {
+        (*text).to_string()
+    } else if let Some(text) = payload.downcast_ref::<String>() {
+        text.clone()
+    } else {
+        "unknown panic".to_string()
+    }
+}
+
+/// Future wrapper that converts a panic raised while polling the inner
+/// future into a normal `Err` carrying the panic payload. (A plain
+/// `tokio::spawn` cannot be used here: some tool futures are not `Send`
+/// under workspace feature unification, e.g. `redraw_pdf_page` captures a
+/// canvas closure that is not `Sync`.) The inner future is dropped after
+/// the panic, never polled again.
+struct PanicIsolated<F> {
+    inner: Pin<Box<F>>,
+}
+
+impl<F> PanicIsolated<F> {
+    fn new(future: F) -> Self {
+        Self {
+            inner: Box::pin(future),
+        }
+    }
+}
+
+impl<F: Future> Future for PanicIsolated<F> {
+    type Output = Result<F::Output, Box<dyn std::any::Any + Send>>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let inner = self.as_mut().get_mut().inner.as_mut();
+        match std::panic::catch_unwind(AssertUnwindSafe(|| inner.poll(cx))) {
+            Ok(poll) => poll.map(Ok),
+            Err(payload) => Poll::Ready(Err(payload)),
+        }
+    }
+}
+
 async fn tools_call(id: Value, params: Option<&Value>) -> Value {
     let name = params
         .and_then(|p| p.get("name"))
         .and_then(Value::as_str)
-        .unwrap_or("");
+        .unwrap_or("")
+        .to_string();
     let args = params
         .and_then(|p| p.get("arguments"))
         .cloned()
         .unwrap_or(Value::Null);
-    if name == "render_pdf_region" {
-        return match tool_render_pdf_region(&args).await {
-            Ok(b64) => success_response(
-                id,
-                json!({"content": [{"type": "image", "data": b64, "mimeType": "image/webp"}]}),
-            ),
-            Err(text) => success_response(id, text_content(text, true)),
-        };
-    }
-    let outcome = match name {
-        "parse_pdf" => tool_parse_pdf(&args).await,
-        "inspect_pdf_layout" => tool_inspect_pdf_layout(&args).await,
-        "extract_pdf_tables" => tool_extract_pdf_tables(&args).await,
-        "get_pdf_toc" => tool_get_pdf_toc(&args).await,
-        "search_pdf_chunks" => tool_search_pdf_chunks(&args).await,
-        "read_pdf_page_range" => tool_read_pdf_page_range(&args).await,
-        "extract_pdf_schema" => tool_extract_pdf_schema(&args).await,
-        "diff_pdfs" => tool_diff_pdfs(&args).await,
-        "extract_pdf_annotations_and_forms" => tool_extract_pdf_annotations_and_forms(&args).await,
-        "merge_pdfs" => tool_merge_pdfs(&args).await,
-        "split_pdf" => tool_split_pdf(&args).await,
-        "rotate_pdf_pages" => tool_rotate_pdf_pages(&args).await,
-        "encrypt_pdf" => tool_encrypt_pdf(&args).await,
-        "decrypt_pdf" => tool_decrypt_pdf(&args).await,
-        "stamp_pdf" => tool_stamp_pdf(&args).await,
-        "add_pdf_watermark" => tool_add_pdf_watermark(&args).await,
-        "list_pdf_form_fields" => tool_list_pdf_form_fields(&args).await,
-        "fill_pdf_form" => tool_fill_pdf_form(&args).await,
-        "replace_pdf_text" => tool_replace_pdf_text(&args).await,
-        "redraw_pdf_page" => tool_redraw_pdf_page(&args).await,
-        _ => return error_response(id, -32602, "Unknown tool"),
-    };
+    // Isolate every tool call: downstream parsers (lopdf) can panic on
+    // crafted PDFs (e.g. an inline image with no colour space unwraps in
+    // its content decoder). A panic must become a normal tool error,
+    // never a dead stdio server with no JSON-RPC reply.
+    let outcome = PanicIsolated::new(run_tool_call(&name, &args)).await;
     match outcome {
-        Ok(text) => success_response(id, text_content(text, false)),
-        Err(text) => success_response(id, text_content(text, true)),
+        Ok(ToolOutcome::Text(Ok(text))) => success_response(id, text_content(text, false)),
+        Ok(ToolOutcome::Text(Err(text))) | Ok(ToolOutcome::Image(Err(text))) => {
+            success_response(id, text_content(text, true))
+        }
+        Ok(ToolOutcome::Image(Ok(b64))) => success_response(
+            id,
+            json!({"content": [{"type": "image", "data": b64, "mimeType": "image/webp"}]}),
+        ),
+        Ok(ToolOutcome::UnknownTool) => error_response(id, -32602, "Unknown tool"),
+        Err(payload) => {
+            let message = panic_payload_message(payload);
+            success_response(
+                id,
+                text_content(
+                    format!(
+                        "tool '{name}' panicked while processing its input: {message} \
+                         (the server remains alive)"
+                    ),
+                    true,
+                ),
+            )
+        }
     }
 }
 
@@ -486,6 +564,73 @@ fn arg_path(args: &Value) -> Result<String, String> {
 
 fn arg_bool(args: &Value, key: &str) -> bool {
     args.get(key).and_then(Value::as_bool).unwrap_or(false)
+}
+
+/// JSON kind name for error messages (`"object"`, `"array"`, ...).
+fn json_kind(value: &Value) -> &'static str {
+    match value {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    }
+}
+
+/// Optional page-selection argument (`page`/`pages`): accepts an integer
+/// page number or a 1-based range string (`"1-3,7"`); absent/`null` means
+/// "all pages" (`None`). Any other JSON type (object, array, boolean,
+/// non-integer number) is an error naming the argument — never a silent
+/// fallback to all pages.
+fn arg_page_range(args: &Value, key: &str) -> Result<Option<String>, String> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(spec)) => Ok(Some(spec.clone())),
+        Some(value) if value.as_u64().is_some() => Ok(value.as_u64().map(|n| n.to_string())),
+        Some(value) if value.as_i64().is_some() => Ok(value.as_i64().map(|n| n.to_string())),
+        Some(value) => Err(format!(
+            "argument {key} must be a page number (integer) or a page-range \
+             string such as \"1-3,7\", got {}",
+            json_kind(value)
+        )),
+    }
+}
+
+/// First present (non-`null`) of `keys` parsed via [`arg_page_range`].
+fn arg_page_range_from(args: &Value, keys: &[&str]) -> Result<Option<String>, String> {
+    for key in keys {
+        if args.get(key).is_some_and(|value| !value.is_null()) {
+            return arg_page_range(args, key);
+        }
+    }
+    Ok(None)
+}
+
+/// A single page-number value: an integer or an integer string.
+fn page_number_value(value: &Value, key: &str) -> Result<usize, String> {
+    if let Some(page) = value.as_u64() {
+        usize::try_from(page)
+            .map_err(|_| format!("argument {key} must be a positive integer page number"))
+    } else if let Some(text) = value.as_str() {
+        text.trim()
+            .parse::<usize>()
+            .map_err(|_| format!("argument {key} must be a positive integer page number"))
+    } else {
+        Err(format!(
+            "argument {key} must be a positive integer page number, got {}",
+            json_kind(value)
+        ))
+    }
+}
+
+/// Optional single-page argument with a default when absent/`null`;
+/// a present value of any other type errors instead of defaulting.
+fn arg_page_number(args: &Value, key: &str, default: usize) -> Result<usize, String> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(default),
+        Some(value) => page_number_value(value, key),
+    }
 }
 
 fn read_pdf(path: &str) -> Result<Vec<u8>, String> {
@@ -906,16 +1051,8 @@ async fn tool_read_pdf_page_range(args: &Value) -> Result<String, String> {
     let path = arg_path(args)?;
     let doc = cached_document(&path).await?;
     let total = doc.total_pages;
-    let start = args
-        .get("start_page")
-        .and_then(Value::as_u64)
-        .unwrap_or(1)
-        .max(1) as usize;
-    let end = args
-        .get("end_page")
-        .and_then(Value::as_u64)
-        .unwrap_or(total as u64)
-        .max(1) as usize;
+    let start = arg_page_number(args, "start_page", 1)?.max(1);
+    let end = arg_page_number(args, "end_page", total)?.max(1);
     if start > end {
         return Err(format!("start_page {start} exceeds end_page {end}"));
     }
@@ -972,7 +1109,10 @@ async fn tool_render_pdf_region(args: &Value) -> Result<String, String> {
     use razorpdf_core::vlm::cropper;
 
     let path = arg_path(args)?;
-    let page_no = args.get("page").and_then(Value::as_u64).unwrap_or(1).max(1) as usize;
+    let page_no = arg_page_number(args, "page", 1)?;
+    if page_no == 0 {
+        return Err("page must be a positive integer".to_string());
+    }
     let bbox = parse_bbox_arg(args.get("bbox"))?;
     let highlight = args
         .get("highlight")
@@ -1150,24 +1290,40 @@ async fn tool_rotate_pdf_pages(args: &Value) -> Result<String, String> {
         .and_then(Value::as_i64)
         .ok_or_else(|| "missing required argument: degrees (90, 180 or 270)".to_string())?
         .clamp(i32::MIN as i64, i32::MAX as i64) as i32;
-    let pages = args.get("pages").and_then(Value::as_str);
-    let report =
-        razorpdf_edit::rotate(&path, pages, degrees, &output).map_err(|e| e.to_string())?;
+    let pages = arg_page_range(args, "pages")?;
+    let report = razorpdf_edit::rotate(&path, pages.as_deref(), degrees, &output)
+        .map_err(|e| e.to_string())?;
     serde_json::to_string_pretty(&report).map_err(|e| e.to_string())
 }
 
 async fn tool_encrypt_pdf(args: &Value) -> Result<String, String> {
     let path = PathBuf::from(arg_path(args)?);
     let output = arg_output(args)?;
-    let user_password = args
-        .get("user_password")
-        .and_then(Value::as_str)
-        .ok_or_else(|| "missing required argument: user_password".to_string())?;
-    let owner_password = args
-        .get("owner_password")
-        .and_then(Value::as_str)
-        .unwrap_or(user_password);
-    razorpdf_edit::encrypt(&path, &output, user_password, owner_password)
+    let user_password = match args.get("user_password") {
+        None | Some(Value::Null) => {
+            return Err("missing required argument: user_password".to_string());
+        }
+        Some(Value::String(password)) => password.as_str(),
+        Some(value) => {
+            return Err(format!(
+                "argument user_password must be a string password, got {}",
+                json_kind(value)
+            ));
+        }
+    };
+    // A present but non-string owner_password is an error, never a silent
+    // fallback to the user password.
+    let owner_password = match args.get("owner_password") {
+        None | Some(Value::Null) => user_password.to_string(),
+        Some(Value::String(password)) => password.clone(),
+        Some(value) => {
+            return Err(format!(
+                "argument owner_password must be a string password, got {}",
+                json_kind(value)
+            ));
+        }
+    };
+    razorpdf_edit::encrypt(&path, &output, user_password, &owner_password)
         .map_err(|e| e.to_string())?;
     serde_json::to_string_pretty(&json!({"output": output})).map_err(|e| e.to_string())
 }
@@ -1224,10 +1380,7 @@ fn arg_color_keyed(args: &Value, key: &str) -> Result<[f32; 3], String> {
 async fn tool_stamp_pdf(args: &Value) -> Result<String, String> {
     let path = PathBuf::from(arg_path(args)?);
     let output = arg_output(args)?;
-    let page = args
-        .get("page")
-        .or_else(|| args.get("pages"))
-        .and_then(Value::as_str);
+    let page = arg_page_range_from(args, &["page", "pages"])?;
     let x = arg_f64(args, "x", 72.0)?;
     let y = arg_f64(args, "y", 72.0)?;
     let opacity = arg_f64(args, "opacity", 1.0)?;
@@ -1243,7 +1396,7 @@ async fn tool_stamp_pdf(args: &Value) -> Result<String, String> {
         (Some(text), None) => razorpdf_edit::stamp_text(
             &path,
             &output,
-            page,
+            page.as_deref(),
             text,
             x,
             y,
@@ -1259,7 +1412,7 @@ async fn tool_stamp_pdf(args: &Value) -> Result<String, String> {
         (None, Some(image)) => razorpdf_edit::stamp_image(
             &path,
             &output,
-            page,
+            page.as_deref(),
             &PathBuf::from(image),
             x,
             y,
@@ -1363,7 +1516,7 @@ async fn tool_replace_pdf_text(args: &Value) -> Result<String, String> {
         };
         rules.push(rule);
     }
-    let page = args.get("page").and_then(Value::as_str);
+    let page = arg_page_range_from(args, &["page", "pages"])?;
     let font_size = match args.get("font_size") {
         None | Some(Value::Null) => None,
         Some(value) => Some(
@@ -1386,8 +1539,9 @@ async fn tool_replace_pdf_text(args: &Value) -> Result<String, String> {
         text_color,
         font_size,
     };
-    let report = razorpdf_edit::replace_text_with_options(&path, &output, &rules, page, &options)
-        .map_err(|e| e.to_string())?;
+    let report =
+        razorpdf_edit::replace_text_with_options(&path, &output, &rules, page.as_deref(), &options)
+            .map_err(|e| e.to_string())?;
     serde_json::to_string_pretty(&report).map_err(|e| e.to_string())
 }
 
@@ -1396,10 +1550,12 @@ async fn tool_redraw_pdf_page(args: &Value) -> Result<String, String> {
     let output = arg_output(args)?;
     let page_value = args
         .get("page")
+        .filter(|value| !value.is_null())
         .ok_or_else(|| "missing required argument: page".to_string())?;
-    let page = page_value
-        .as_u64()
-        .ok_or_else(|| "page must be a positive integer".to_string())? as usize;
+    let page = page_number_value(page_value, "page")?;
+    if page == 0 {
+        return Err("page must be a positive integer".to_string());
+    }
     let instruction = arg_string(args, "instruction")?;
     let dpi = match args.get("dpi") {
         None | Some(Value::Null) => 150,
@@ -1540,7 +1696,7 @@ mod tests {
             );
             assert_eq!(ann["readOnlyHint"], !editing, "{name} readOnlyHint");
             assert_eq!(ann["destructiveHint"], editing, "{name} destructiveHint");
-            let idempotent = !matches!(name, "rotate_pdf_pages" | "encrypt_pdf");
+            let idempotent = !matches!(name, "encrypt_pdf" | "redraw_pdf_page");
             assert_eq!(ann["idempotentHint"], idempotent, "{name} idempotentHint");
             // parse_pdf and redraw_pdf_page alone can dial out
             // (caller-supplied vlm_url / env).
@@ -1549,6 +1705,59 @@ mod tests {
                 matches!(name, "parse_pdf" | "redraw_pdf_page"),
                 "{name}"
             );
+        }
+    }
+
+    #[test]
+    fn page_range_arg_accepts_integer_and_string_only() {
+        let cases: Vec<(Value, Option<&str>)> = vec![
+            (json!({}), None),
+            (json!({"page": null}), None),
+            (json!({"page": 2}), Some("2")),
+            (json!({"page": "2"}), Some("2")),
+            (json!({"page": "1-3,7"}), Some("1-3,7")),
+        ];
+        for (args, expected) in cases {
+            assert_eq!(
+                arg_page_range(&args, "page").expect("page range"),
+                expected.map(str::to_string),
+                "args: {args}"
+            );
+        }
+        // The `pages` alias resolves when `page` is absent.
+        assert_eq!(
+            arg_page_range_from(&json!({"pages": 3}), &["page", "pages"]).expect("alias"),
+            Some("3".to_string())
+        );
+        for bad in [
+            json!({"page": {}}),
+            json!({"page": []}),
+            json!({"page": true}),
+            json!({"page": 2.5}),
+        ] {
+            let err = arg_page_range(&bad, "page").expect_err("wrong-typed page must error");
+            assert!(err.contains("page"), "{err}");
+        }
+    }
+
+    #[test]
+    fn page_number_arg_accepts_integer_and_integer_string_only() {
+        assert_eq!(arg_page_number(&json!({}), "page", 1).expect("default"), 1);
+        assert_eq!(
+            arg_page_number(&json!({"page": 2}), "page", 1).expect("integer"),
+            2
+        );
+        assert_eq!(
+            arg_page_number(&json!({"page": "2"}), "page", 1).expect("string"),
+            2
+        );
+        for bad in [
+            json!({"page": {}}),
+            json!({"page": []}),
+            json!({"page": 1.5}),
+            json!({"page": "two"}),
+        ] {
+            assert!(arg_page_number(&bad, "page", 1).is_err(), "{bad}");
         }
     }
 

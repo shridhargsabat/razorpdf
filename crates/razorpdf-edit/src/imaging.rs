@@ -13,8 +13,8 @@ use serde::Serialize;
 
 use crate::{
     add_page_content, add_page_resource, add_stream_object, escape_pdf_literal, fmt_num, load,
-    materialise_inherited_page_attrs, page_box, parse_page_range, remap_object, resolve_dict, save,
-    validate_opacity, winansi_bytes, EditError, MAX_OBJECT_DEPTH,
+    materialise_inherited_page_attrs, page_box, page_resources, parse_page_range, remap_object,
+    resolve_dict, save, validate_opacity, winansi_bytes, EditError, MAX_OBJECT_DEPTH,
 };
 
 /// Report returned by [`stamp_text`] and [`stamp_image`].
@@ -59,14 +59,55 @@ const BASE14_FONTS: [&str; 14] = [
     "ZapfDingbats",
 ];
 
-/// Resource name under which the stamp font is registered on each page.
+/// Base resource name for the stamp font. When a page already has an entry
+/// under this name (an earlier stamp), a numeric suffix is appended until
+/// the name is free — registering under a taken name would silently
+/// restamp the earlier stamp with this operation's font. See
+/// [`unique_resource_name`].
 const STAMP_FONT_NAME: &[u8] = b"RZPDELStampFont";
-/// Resource name for the stamp opacity graphics state.
+/// Base resource name for the stamp opacity graphics state (see
+/// [`STAMP_FONT_NAME`] for the suffix rule).
 const STAMP_GS_NAME: &[u8] = b"RZPDELStampGS";
-/// Resource name for a stamped image XObject.
+/// Base resource name for a stamped image XObject.
 const STAMP_IMAGE_NAME: &[u8] = b"RZPDELStampImg";
-/// Resource name for the watermark form XObject.
+/// Base resource name for the watermark form XObject.
 const WATERMARK_NAME: &[u8] = b"RZPDELWatermark";
+
+/// Allocate a resource name unused on `page_id` in `category`.
+///
+/// Returns `base` itself when free; otherwise `base` with a numeric suffix
+/// (`RZPDELStampImg1`, `RZPDELStampImg2`, …) until free. Inherited page
+/// attributes are materialised first so names inherited from the page tree
+/// count as taken. The taken set is finite (one page's existing entries)
+/// and the candidates are distinct, so the search terminates within
+/// `taken.len() + 1` probes.
+fn unique_resource_name(
+    doc: &mut Document,
+    page_id: ObjectId,
+    category: &str,
+    base: &[u8],
+) -> Vec<u8> {
+    materialise_inherited_page_attrs(doc, page_id);
+    let resources = page_resources(doc, page_id);
+    let taken: Vec<Vec<u8>> = resources
+        .get(category.as_bytes())
+        .ok()
+        .and_then(|obj| resolve_dict(doc, obj))
+        .map(|dict| dict.iter().map(|(name, _)| name.clone()).collect())
+        .unwrap_or_default();
+    if !taken.iter().any(|name| name.as_slice() == base) {
+        return base.to_vec();
+    }
+    let base = String::from_utf8_lossy(base);
+    let mut suffix = 1u64;
+    loop {
+        let candidate = format!("{base}{suffix}").into_bytes();
+        if !taken.contains(&candidate) {
+            return candidate;
+        }
+        suffix += 1;
+    }
+}
 
 /// Validate a base-14 font name, returning the canonical BaseFont name.
 fn validate_font(font: &str) -> Result<String, EditError> {
@@ -95,21 +136,17 @@ fn validate_color(color: [f32; 3]) -> Result<[f32; 3], EditError> {
     Ok(color)
 }
 
-/// Register the opacity ExtGState on a page and return its resource name.
-fn register_opacity(doc: &mut Document, page_id: ObjectId, opacity: f64) -> &'static [u8] {
+/// Register the opacity ExtGState on a page under an unused name and
+/// return that name, so a later stamp cannot restamp an earlier one.
+fn register_opacity(doc: &mut Document, page_id: ObjectId, opacity: f64) -> Vec<u8> {
+    let name = unique_resource_name(doc, page_id, "ExtGState", STAMP_GS_NAME);
     let mut gs = Dictionary::new();
     gs.set("Type", Object::Name(b"ExtGState".to_vec()));
     gs.set("ca", Object::Real(opacity as f32));
     gs.set("CA", Object::Real(opacity as f32));
     let gs_id = doc.add_object(Object::Dictionary(gs));
-    add_page_resource(
-        doc,
-        page_id,
-        "ExtGState",
-        STAMP_GS_NAME,
-        Object::Reference(gs_id),
-    );
-    STAMP_GS_NAME
+    add_page_resource(doc, page_id, "ExtGState", &name, Object::Reference(gs_id));
+    name
 }
 
 /// Resolve the selected 1-based pages for `page_spec` (`None` = all pages).
@@ -205,36 +242,40 @@ pub fn stamp_text(
     literal.push(b'(');
     literal.extend_from_slice(&escape_pdf_literal(&winansi_bytes(text)));
     literal.push(b')');
-    let mut content = format!(
-        "q /{} gs {} {} {} rg BT /{} {} Tf {} {} {} {} {} {} Tm (",
-        String::from_utf8_lossy(STAMP_GS_NAME),
-        fmt_num(f64::from(color[0])),
-        fmt_num(f64::from(color[1])),
-        fmt_num(f64::from(color[2])),
-        String::from_utf8_lossy(STAMP_FONT_NAME),
-        fmt_num(font_size),
-        fmt_num(cos),
-        fmt_num(sin),
-        fmt_num(-sin),
-        fmt_num(cos),
-        fmt_num(x),
-        fmt_num(y),
-    )
-    .into_bytes();
-    content.extend_from_slice(&literal[1..literal.len() - 1]);
-    content.extend_from_slice(b") Tj ET Q\n");
 
+    // Resource names are allocated per page: pages may already carry
+    // earlier stamps under the base names, and content streams must
+    // reference the name actually registered on that page.
     for page_no in &pages {
         let page_id = page_id_for(&doc, input, *page_no)?;
-        register_opacity(&mut doc, page_id, validate_opacity(opacity)?);
+        let gs_name = register_opacity(&mut doc, page_id, validate_opacity(opacity)?);
+        let font_name = unique_resource_name(&mut doc, page_id, "Font", STAMP_FONT_NAME);
         add_page_resource(
             &mut doc,
             page_id,
             "Font",
-            STAMP_FONT_NAME,
+            &font_name,
             Object::Reference(font_id),
         );
-        add_page_content(&mut doc, page_id, content.clone(), false);
+        let mut content = format!(
+            "q /{} gs {} {} {} rg BT /{} {} Tf {} {} {} {} {} {} Tm (",
+            String::from_utf8_lossy(&gs_name),
+            fmt_num(f64::from(color[0])),
+            fmt_num(f64::from(color[1])),
+            fmt_num(f64::from(color[2])),
+            String::from_utf8_lossy(&font_name),
+            fmt_num(font_size),
+            fmt_num(cos),
+            fmt_num(sin),
+            fmt_num(-sin),
+            fmt_num(cos),
+            fmt_num(x),
+            fmt_num(y),
+        )
+        .into_bytes();
+        content.extend_from_slice(&literal[1..literal.len() - 1]);
+        content.extend_from_slice(b") Tj ET Q\n");
+        add_page_content(&mut doc, page_id, content, false);
     }
     save(&mut doc, out)?;
     Ok(StampReport {
@@ -334,27 +375,27 @@ pub fn stamp_image(
     }
     let img_id = add_stream_object(&mut doc, img_dict, rgb.into_raw());
 
-    let content = format!(
-        "q /{} gs {} 0 0 {} {} {} cm /{} Do Q\n",
-        String::from_utf8_lossy(STAMP_GS_NAME),
-        fmt_num(width),
-        fmt_num(height),
-        fmt_num(x),
-        fmt_num(y),
-        String::from_utf8_lossy(STAMP_IMAGE_NAME),
-    );
-
     for page_no in &pages {
         let page_id = page_id_for(&doc, input, *page_no)?;
-        register_opacity(&mut doc, page_id, opacity);
+        let gs_name = register_opacity(&mut doc, page_id, opacity);
+        let image_name = unique_resource_name(&mut doc, page_id, "XObject", STAMP_IMAGE_NAME);
         add_page_resource(
             &mut doc,
             page_id,
             "XObject",
-            STAMP_IMAGE_NAME,
+            &image_name,
             Object::Reference(img_id),
         );
-        add_page_content(&mut doc, page_id, content.as_bytes().to_vec(), false);
+        let content = format!(
+            "q /{} gs {} 0 0 {} {} {} cm /{} Do Q\n",
+            String::from_utf8_lossy(&gs_name),
+            fmt_num(width),
+            fmt_num(height),
+            fmt_num(x),
+            fmt_num(y),
+            String::from_utf8_lossy(&image_name),
+        );
+        add_page_content(&mut doc, page_id, content.into_bytes(), false);
     }
     save(&mut doc, out)?;
     Ok(StampReport {
@@ -585,11 +626,12 @@ pub fn watermark(
         let sy = (target_box[3] - target_box[1]) / stamp_h;
         let tx = target_box[0] - stamp_box[0] * sx;
         let ty = target_box[1] - stamp_box[1] * sy;
+        let watermark_name = unique_resource_name(&mut doc, page_id, "XObject", WATERMARK_NAME);
         add_page_resource(
             &mut doc,
             page_id,
             "XObject",
-            WATERMARK_NAME,
+            &watermark_name,
             Object::Reference(form_id),
         );
         let content = format!(
@@ -598,7 +640,7 @@ pub fn watermark(
             fmt_num(sy),
             fmt_num(tx),
             fmt_num(ty),
-            String::from_utf8_lossy(WATERMARK_NAME),
+            String::from_utf8_lossy(&watermark_name),
         );
         add_page_content(&mut doc, page_id, content.into_bytes(), under);
     }
@@ -1021,6 +1063,299 @@ mod tests {
             "unreachable stamp object copied: {rendered:?}"
         );
         for p in [&src, &stamp, &out] {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+
+    // --- D9: repeated stamps must not overwrite earlier resource entries ---
+
+    fn resource_category(doc: &Document, page_id: ObjectId, category: &str) -> Dictionary {
+        let resources = crate::page_resources(doc, page_id);
+        resources
+            .get(category.as_bytes())
+            .ok()
+            .and_then(|obj| resolve_dict(doc, obj))
+            .unwrap_or_default()
+    }
+
+    fn font_basefonts(doc: &Document, page_id: ObjectId) -> std::collections::BTreeSet<String> {
+        let fonts = resource_category(doc, page_id, "Font");
+        let mut out = std::collections::BTreeSet::new();
+        for (_, value) in fonts.iter() {
+            if let Some(dict) = resolve_dict(doc, value) {
+                if let Ok(Object::Name(name)) = dict.get(b"BaseFont") {
+                    out.insert(String::from_utf8_lossy(name).into_owned());
+                }
+            }
+        }
+        out
+    }
+
+    fn gstate_opacities(doc: &Document, page_id: ObjectId) -> std::collections::BTreeSet<String> {
+        let states = resource_category(doc, page_id, "ExtGState");
+        let mut out = std::collections::BTreeSet::new();
+        for (_, value) in states.iter() {
+            if let Some(dict) = resolve_dict(doc, value) {
+                match dict.get(b"ca") {
+                    Ok(Object::Real(v)) => {
+                        out.insert(format!("{v}"));
+                    }
+                    Ok(Object::Integer(v)) => {
+                        out.insert(format!("{v}"));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        out
+    }
+
+    fn image_xobject_dims(
+        doc: &Document,
+        page_id: ObjectId,
+    ) -> std::collections::BTreeSet<(i64, i64)> {
+        let xobjects = resource_category(doc, page_id, "XObject");
+        let mut out = std::collections::BTreeSet::new();
+        for (_, value) in xobjects.iter() {
+            let resolved = match value {
+                Object::Reference(id) => doc.get_object(*id).ok(),
+                other => Some(other),
+            };
+            if let Some(Object::Stream(stream)) = resolved {
+                if stream.dict.get(b"Subtype").and_then(Object::as_name).ok()
+                    == Some(b"Image".as_slice())
+                {
+                    let w = stream
+                        .dict
+                        .get(b"Width")
+                        .and_then(Object::as_i64)
+                        .expect("image width");
+                    let h = stream
+                        .dict
+                        .get(b"Height")
+                        .and_then(Object::as_i64)
+                        .expect("image height");
+                    out.insert((w, h));
+                }
+            }
+        }
+        out
+    }
+
+    fn form_xobject_contents(doc: &Document, page_id: ObjectId) -> Vec<Vec<u8>> {
+        let xobjects = resource_category(doc, page_id, "XObject");
+        let mut out = Vec::new();
+        for (_, value) in xobjects.iter() {
+            let resolved = match value {
+                Object::Reference(id) => doc.get_object(*id).ok(),
+                other => Some(other),
+            };
+            if let Some(Object::Stream(stream)) = resolved {
+                if stream.dict.get(b"Subtype").and_then(Object::as_name).ok()
+                    == Some(b"Form".as_slice())
+                {
+                    out.push(
+                        stream
+                            .decompressed_content()
+                            .expect("form content decompresses"),
+                    );
+                }
+            }
+        }
+        out.sort();
+        out
+    }
+
+    #[test]
+    fn second_text_stamp_does_not_overwrite_first() {
+        let src = write_pdf(
+            "d9-text-src",
+            &razorpdf_core::test_fixtures::single_col_clean_pdf(),
+        );
+        let src_before = std::fs::read(&src).expect("read input");
+        let out1 = temp_path("d9-text-out1", "pdf");
+        stamp_text(
+            &src,
+            &out1,
+            None,
+            "FIRST11",
+            72.0,
+            700.0,
+            18.0,
+            0.0,
+            0.25,
+            [1.0, 0.0, 0.0],
+            "Helvetica",
+        )
+        .expect("first stamp_text");
+        let out2 = temp_path("d9-text-out2", "pdf");
+        stamp_text(
+            &out1,
+            &out2,
+            None,
+            "SECOND22",
+            72.0,
+            600.0,
+            18.0,
+            0.0,
+            0.75,
+            [0.0, 0.0, 1.0],
+            "Times-Bold",
+        )
+        .expect("second stamp_text");
+
+        let doc = Document::load(&out2).expect("reload");
+        let page_id = *doc.get_pages().get(&1).expect("page 1");
+        // Both fonts and both opacities survive, under distinct names.
+        // (The fixture page already carries its own font, so assert on the
+        // stamp fonts being present rather than an exact entry count.)
+        let fonts = font_basefonts(&doc, page_id);
+        assert!(
+            fonts.contains("Helvetica") && fonts.contains("Times-Bold"),
+            "both stamp fonts remain registered: {fonts:?}"
+        );
+        assert_eq!(
+            resource_category(&doc, page_id, "ExtGState").len(),
+            2,
+            "two distinct ExtGState entries expected"
+        );
+        assert_eq!(
+            gstate_opacities(&doc, page_id),
+            std::collections::BTreeSet::from(["0.25".to_string(), "0.75".to_string()]),
+            "first stamp keeps opacity 0.25, second 0.75"
+        );
+        // Non-vacuous: both stamp texts are really on the page.
+        let texts = extracted_text(&out2);
+        assert!(texts[0].contains("FIRST11"), "page text: {}", texts[0]);
+        assert!(texts[0].contains("SECOND22"), "page text: {}", texts[0]);
+        assert_eq!(std::fs::read(&src).expect("reread input"), src_before);
+        for p in [&src, &out1, &out2] {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+
+    #[test]
+    fn image_watermark_and_text_stamps_all_coexist_on_one_page() {
+        let src = write_pdf(
+            "d9-combo-src",
+            &razorpdf_core::test_fixtures::single_col_clean_pdf(),
+        );
+
+        let make_png = |tag: &str, w: u32, h: u32, px: image::Rgba<u8>| {
+            let path = temp_path(tag, "png");
+            let mut img = image::RgbaImage::new(w, h);
+            for p in img.pixels_mut() {
+                *p = px;
+            }
+            image::DynamicImage::ImageRgba8(img)
+                .save(&path)
+                .expect("write png");
+            assert!(
+                std::fs::read(&path).expect("png bytes").len() > 20,
+                "png fixture non-trivial"
+            );
+            path
+        };
+        let img1 = make_png("d9-img1", 3, 2, image::Rgba([255, 0, 0, 255]));
+        let img2 = make_png("d9-img2", 5, 4, image::Rgba([0, 255, 0, 255]));
+
+        // Two image stamps: both XObject entries (and both opacities) survive.
+        let o1 = temp_path("d9-combo-o1", "pdf");
+        stamp_image(&src, &o1, None, &img1, 100.0, 600.0, 60.0, 40.0, 0.8).expect("stamp image 1");
+        let o2 = temp_path("d9-combo-o2", "pdf");
+        stamp_image(&o1, &o2, None, &img2, 200.0, 500.0, 80.0, 50.0, 0.4).expect("stamp image 2");
+        {
+            let doc = Document::load(&o2).expect("reload o2");
+            let page_id = *doc.get_pages().get(&1).expect("page 1");
+            assert_eq!(
+                image_xobject_dims(&doc, page_id),
+                std::collections::BTreeSet::from([(3, 2), (5, 4)]),
+                "both stamped images remain registered"
+            );
+            assert_eq!(
+                gstate_opacities(&doc, page_id),
+                std::collections::BTreeSet::from(["0.4".to_string(), "0.8".to_string()]),
+                "both image-stamp opacities remain registered"
+            );
+        }
+
+        // Two watermarks: both form XObjects survive, with distinct content.
+        let stamp_a = stamp_fixture_with_orphan("d9-wm-stamp-a");
+        let o3 = temp_path("d9-combo-o3", "pdf");
+        watermark(&o2, &o3, &stamp_a, false).expect("watermark A");
+        let stamp_b = write_pdf(
+            "d9-wm-stamp-b",
+            &razorpdf_core::test_fixtures::single_col_clean_pdf(),
+        );
+        let o4 = temp_path("d9-combo-o4", "pdf");
+        watermark(&o3, &o4, &stamp_b, false).expect("watermark B");
+        let forms_before_text;
+        {
+            let doc = Document::load(&o4).expect("reload o4");
+            let page_id = *doc.get_pages().get(&1).expect("page 1");
+            forms_before_text = form_xobject_contents(&doc, page_id);
+            assert_eq!(forms_before_text.len(), 2, "two watermark forms");
+            assert!(
+                forms_before_text
+                    .iter()
+                    .any(|c| c.windows(4).any(|w| w == b"(WM)")),
+                "first watermark form (WM) still present: {:?}",
+                forms_before_text
+                    .iter()
+                    .map(|c| String::from_utf8_lossy(c).into_owned())
+                    .collect::<Vec<_>>()
+            );
+            assert_eq!(
+                image_xobject_dims(&doc, page_id),
+                std::collections::BTreeSet::from([(3, 2), (5, 4)]),
+                "image stamps untouched by watermarks"
+            );
+        }
+
+        // A text stamp on top: font/GS added, images and forms untouched.
+        let o5 = temp_path("d9-combo-o5", "pdf");
+        stamp_text(
+            &o4, &o5, None, "COMBO99", 72.0, 650.0, 14.0, 0.0, 0.6, [0.0; 3], "Courier",
+        )
+        .expect("stamp text combo");
+        {
+            let doc = Document::load(&o5).expect("reload o5");
+            let page_id = *doc.get_pages().get(&1).expect("page 1");
+            assert!(
+                font_basefonts(&doc, page_id).contains("Courier"),
+                "text-stamp font registered: {:?}",
+                font_basefonts(&doc, page_id)
+            );
+            assert_eq!(
+                gstate_opacities(&doc, page_id),
+                std::collections::BTreeSet::from([
+                    "0.4".to_string(),
+                    "0.6".to_string(),
+                    "0.8".to_string()
+                ]),
+                "all three stamp opacities coexist"
+            );
+            assert_eq!(
+                image_xobject_dims(&doc, page_id),
+                std::collections::BTreeSet::from([(3, 2), (5, 4)])
+            );
+            assert_eq!(
+                form_xobject_contents(&doc, page_id),
+                forms_before_text,
+                "watermark forms untouched by the text stamp"
+            );
+            assert_eq!(
+                resource_category(&doc, page_id, "XObject").len(),
+                4,
+                "2 image + 2 form XObjects"
+            );
+        }
+        let texts = extracted_text(&o5);
+        assert!(texts[0].contains("COMBO99"), "page text: {}", texts[0]);
+
+        for p in [
+            &src, &img1, &img2, &o1, &o2, &o3, &o4, &o5, &stamp_a, &stamp_b,
+        ] {
             let _ = std::fs::remove_file(p);
         }
     }
