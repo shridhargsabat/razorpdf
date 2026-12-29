@@ -2272,6 +2272,7 @@ dependencies = [
  "clap",
  "lru",
  "razorpdf-core",
+ "razorpdf-edit",
  "serde",
  "serde_json",
  "thiserror",
@@ -2306,6 +2307,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "razorpdf-edit"
+version = "0.3.1"
+dependencies = [
+ "lopdf",
+ "razorpdf-core",
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
 name = "razorpdf-py"
 version = "0.3.1"
 dependencies = [
@@ -2313,6 +2325,7 @@ dependencies = [
  "pyo3",
  "pythonize",
  "razorpdf-core",
+ "razorpdf-edit",
  "serde",
  "serde_json",
  "tokio",

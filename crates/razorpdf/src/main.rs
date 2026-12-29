@@ -37,6 +37,16 @@ enum Commands {
     Jsonl(JsonlArgs),
     /// Start the MCP JSON-RPC server over stdin/stdout.
     Mcp,
+    /// Merge PDFs in order into one output PDF (prints a JSON report).
+    Merge(MergeArgs),
+    /// Extract 1-based page ranges from a PDF (prints a JSON report).
+    Split(SplitArgs),
+    /// Rotate pages by 90, 180 or 270 degrees (prints a JSON report).
+    Rotate(RotateArgs),
+    /// AES-256 encrypt a PDF (prints a JSON report; password never echoed).
+    Encrypt(EncryptArgs),
+    /// Decrypt an encrypted PDF (prints a JSON report; password never echoed).
+    Decrypt(DecryptArgs),
 }
 
 #[derive(clap::Args)]
@@ -117,6 +127,76 @@ struct JsonlArgs {
     output: Option<String>,
 }
 
+#[derive(clap::Args)]
+struct MergeArgs {
+    /// Input PDF paths, in merge order (at least one).
+    #[arg(required = true, num_args = 1..)]
+    inputs: Vec<std::path::PathBuf>,
+    /// Merged output PDF path.
+    #[arg(short, long)]
+    output: std::path::PathBuf,
+    /// Add one outline bookmark per input file.
+    #[arg(long)]
+    bookmarks: bool,
+}
+
+#[derive(clap::Args)]
+struct SplitArgs {
+    /// Input PDF path.
+    input: std::path::PathBuf,
+    /// 1-based page ranges to keep, e.g. "1-3,7,9-" (pages are 1-based).
+    #[arg(value_name = "RANGES")]
+    ranges: String,
+    /// Output PDF path.
+    #[arg(short, long)]
+    output: std::path::PathBuf,
+    /// Also rotate kept pages by this many degrees (90, 180 or 270).
+    #[arg(long)]
+    rotate: Option<i32>,
+}
+
+#[derive(clap::Args)]
+struct RotateArgs {
+    /// Input PDF path.
+    input: std::path::PathBuf,
+    /// Degrees to rotate by: 90, 180 or 270 (added to existing /Rotate).
+    degrees: i32,
+    /// Output PDF path.
+    #[arg(short, long)]
+    output: std::path::PathBuf,
+    /// 1-based page ranges to rotate, e.g. "1-3,7" (pages are 1-based;
+    /// default: all pages).
+    #[arg(long)]
+    pages: Option<String>,
+}
+
+#[derive(clap::Args)]
+struct EncryptArgs {
+    /// Input PDF path.
+    input: std::path::PathBuf,
+    /// Encrypted output PDF path.
+    #[arg(short, long)]
+    output: std::path::PathBuf,
+    /// User password for the encrypted PDF (never echoed).
+    #[arg(long, required = true)]
+    user_password: String,
+    /// Owner password (never echoed; defaults to the user password).
+    #[arg(long)]
+    owner_password: Option<String>,
+}
+
+#[derive(clap::Args)]
+struct DecryptArgs {
+    /// Input (encrypted) PDF path.
+    input: std::path::PathBuf,
+    /// Decrypted output PDF path.
+    #[arg(short, long)]
+    output: std::path::PathBuf,
+    /// User or owner password (never echoed).
+    #[arg(long, required = true)]
+    password: String,
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
@@ -148,6 +228,18 @@ async fn main() -> Result<()> {
             commands::diff(&a.old, &a.new, a.json, a.output.as_deref()).await
         }
         Some(Commands::Jsonl(a)) => commands::jsonl(&a.input, a.output.as_deref()).await,
+        Some(Commands::Merge(a)) => commands::merge(a.inputs, &a.output, a.bookmarks),
+        Some(Commands::Split(a)) => commands::split(&a.input, &a.ranges, &a.output, a.rotate),
+        Some(Commands::Rotate(a)) => {
+            commands::rotate(&a.input, a.pages.as_deref(), a.degrees, &a.output)
+        }
+        Some(Commands::Encrypt(a)) => commands::encrypt(
+            &a.input,
+            &a.output,
+            &a.user_password,
+            a.owner_password.as_deref().unwrap_or(&a.user_password),
+        ),
+        Some(Commands::Decrypt(a)) => commands::decrypt(&a.input, &a.output, &a.password),
         Some(Commands::Mcp) => mcp_server::run().await,
         None => {
             Cli::command().print_help()?;

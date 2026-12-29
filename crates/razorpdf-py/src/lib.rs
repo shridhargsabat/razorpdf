@@ -286,6 +286,140 @@ fn to_jsonl(py: Python<'_>, path: &str) -> PyResult<String> {
     .map_err(PyRuntimeError::new_err)
 }
 
+/// Merge PDFs in order into one output file.
+///
+/// `paths` are input PDFs in merge order; `bookmarks=True` adds one outline
+/// entry per input. Returns `{output, page_count, input_page_counts,
+/// bookmarks}`.
+#[pyfunction]
+#[pyo3(signature = (paths, output, bookmarks=false))]
+fn merge(py: Python<'_>, paths: Vec<String>, output: &str, bookmarks: bool) -> PyResult<Py<PyAny>> {
+    let inputs: Vec<std::path::PathBuf> = paths.iter().map(std::path::PathBuf::from).collect();
+    let output = output.to_string();
+    let report = py
+        .detach(|| {
+            razorpdf_edit::merge(&inputs, std::path::Path::new(&output), bookmarks)
+                .map_err(|e| e.to_string())
+        })
+        .map_err(PyRuntimeError::new_err)?;
+    Ok(pythonize::pythonize(py, &report)?.unbind())
+}
+
+/// Extract 1-based page ranges from a PDF into an output file.
+///
+/// `ranges` uses 1-based syntax such as `"1-3,7,9-"`; `rotate` optionally
+/// rotates kept pages by 90, 180 or 270 degrees. Returns `{output,
+/// page_count, pages}`.
+#[pyfunction]
+#[pyo3(signature = (path, ranges, output, rotate=None))]
+fn split(
+    py: Python<'_>,
+    path: &str,
+    ranges: &str,
+    output: &str,
+    rotate: Option<i32>,
+) -> PyResult<Py<PyAny>> {
+    let (path, ranges, output) = (path.to_string(), ranges.to_string(), output.to_string());
+    let report = py
+        .detach(|| {
+            razorpdf_edit::split(
+                std::path::Path::new(&path),
+                &ranges,
+                std::path::Path::new(&output),
+                rotate,
+            )
+            .map_err(|e| e.to_string())
+        })
+        .map_err(PyRuntimeError::new_err)?;
+    Ok(pythonize::pythonize(py, &report)?.unbind())
+}
+
+/// Rotate pages by 90, 180 or 270 degrees into an output file.
+///
+/// Rotation is added to any existing `/Rotate` modulo 360. `pages` is a
+/// 1-based range spec such as `"1-3,7"` (default: all pages). Returns
+/// `{output, page_count, pages, degrees}`.
+#[pyfunction]
+#[pyo3(signature = (path, output, degrees=90, pages=None))]
+fn rotate(
+    py: Python<'_>,
+    path: &str,
+    output: &str,
+    degrees: i32,
+    pages: Option<&str>,
+) -> PyResult<Py<PyAny>> {
+    let (path, output, pages) = (
+        path.to_string(),
+        output.to_string(),
+        pages.map(str::to_string),
+    );
+    let report = py
+        .detach(|| {
+            razorpdf_edit::rotate(
+                std::path::Path::new(&path),
+                pages.as_deref(),
+                degrees,
+                std::path::Path::new(&output),
+            )
+            .map_err(|e| e.to_string())
+        })
+        .map_err(PyRuntimeError::new_err)?;
+    Ok(pythonize::pythonize(py, &report)?.unbind())
+}
+
+/// AES-256 encrypt a PDF into an output file.
+///
+/// `owner_password` defaults to `user_password`. Passwords are never echoed
+/// in results or errors. Returns `{output}`.
+#[pyfunction]
+#[pyo3(signature = (path, output, user_password, owner_password=None))]
+fn encrypt(
+    py: Python<'_>,
+    path: &str,
+    output: &str,
+    user_password: &str,
+    owner_password: Option<&str>,
+) -> PyResult<Py<PyAny>> {
+    let (path, output, user_password, owner_password) = (
+        path.to_string(),
+        output.to_string(),
+        user_password.to_string(),
+        owner_password.map(str::to_string),
+    );
+    py.detach(|| {
+        razorpdf_edit::encrypt(
+            std::path::Path::new(&path),
+            std::path::Path::new(&output),
+            &user_password,
+            owner_password.as_deref().unwrap_or(&user_password),
+        )
+        .map_err(|e| e.to_string())
+    })
+    .map_err(PyRuntimeError::new_err)?;
+    let value = serde_json::json!({"output": output});
+    Ok(pythonize::pythonize(py, &value)?.unbind())
+}
+
+/// Decrypt an encrypted PDF into an output file.
+///
+/// A wrong password raises (it is never echoed). Returns `{output}`.
+#[pyfunction]
+#[pyo3(signature = (path, output, password))]
+fn decrypt(py: Python<'_>, path: &str, output: &str, password: &str) -> PyResult<Py<PyAny>> {
+    let (path, output, password) = (path.to_string(), output.to_string(), password.to_string());
+    py.detach(|| {
+        razorpdf_edit::decrypt(
+            std::path::Path::new(&path),
+            std::path::Path::new(&output),
+            &password,
+        )
+        .map_err(|e| e.to_string())
+    })
+    .map_err(PyRuntimeError::new_err)?;
+    let value = serde_json::json!({"output": output});
+    Ok(pythonize::pythonize(py, &value)?.unbind())
+}
+
 /// Python module definition.
 #[pymodule]
 fn razorpdf(m: &Bound<'_, PyModule>) -> PyResult<()> {
@@ -297,5 +431,10 @@ fn razorpdf(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(diff_pdfs, m)?)?;
     m.add_function(wrap_pyfunction!(to_columnar_dict, m)?)?;
     m.add_function(wrap_pyfunction!(to_jsonl, m)?)?;
+    m.add_function(wrap_pyfunction!(merge, m)?)?;
+    m.add_function(wrap_pyfunction!(split, m)?)?;
+    m.add_function(wrap_pyfunction!(rotate, m)?)?;
+    m.add_function(wrap_pyfunction!(encrypt, m)?)?;
+    m.add_function(wrap_pyfunction!(decrypt, m)?)?;
     Ok(())
 }

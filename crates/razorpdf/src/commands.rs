@@ -1,5 +1,6 @@
 //! CLI command implementations (hybrid assembler live; MCP lands in Phase 5).
 
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
@@ -260,5 +261,48 @@ pub async fn bench(pages: usize, as_json: bool) -> Result<()> {
             doc.fast_path_pages, doc.vlm_fallback_regions
         );
     }
+    Ok(())
+}
+
+/// Print one JSON report line to stdout.
+fn print_report<T: serde::Serialize>(report: &T) -> Result<()> {
+    println!("{}", serde_json::to_string(report)?);
+    Ok(())
+}
+
+/// Merge PDFs in order into one output (one JSON report on stdout).
+pub fn merge(inputs: Vec<PathBuf>, output: &Path, bookmarks: bool) -> Result<()> {
+    let report = razorpdf_edit::merge(&inputs, output, bookmarks)?;
+    print_report(&report)
+}
+
+/// Split 1-based page ranges out of a PDF (one JSON report on stdout).
+pub fn split(input: &Path, ranges: &str, output: &Path, rotate: Option<i32>) -> Result<()> {
+    let report = razorpdf_edit::split(input, ranges, output, rotate)?;
+    print_report(&report)
+}
+
+/// Rotate pages by 90/180/270 degrees (one JSON report on stdout).
+pub fn rotate(input: &Path, pages: Option<&str>, degrees: i32, output: &Path) -> Result<()> {
+    let report = razorpdf_edit::rotate(input, pages, degrees, output)?;
+    print_report(&report)
+}
+
+/// AES-256 encrypt a PDF (one JSON report on stdout; never echoes passwords).
+pub fn encrypt(
+    input: &Path,
+    output: &Path,
+    user_password: &str,
+    owner_password: &str,
+) -> Result<()> {
+    razorpdf_edit::encrypt(input, output, user_password, owner_password)?;
+    print_report(&serde_json::json!({"output": output}))?;
+    Ok(())
+}
+
+/// Decrypt a PDF (one JSON report on stdout; never echoes the password).
+pub fn decrypt(input: &Path, output: &Path, password: &str) -> Result<()> {
+    razorpdf_edit::decrypt(input, output, password)?;
+    print_report(&serde_json::json!({"output": output}))?;
     Ok(())
 }

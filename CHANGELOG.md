@@ -3,6 +3,25 @@
 All notable changes to razorpdf are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
+## Unreleased
+
+### Added
+
+- `razorpdf-edit` crate (`razorpdf_edit`): structural PDF editing —
+  `merge` (concatenation with optional per-input outline bookmarks and
+  page-tree rebuild + object renumbering), `split` (1-based page ranges
+  such as `1-3,7,9-`, optional rotation of kept pages), `rotate`
+  (90/180/270 degrees added to existing `/Rotate`), and AES-256
+  `encrypt`/`decrypt` (PDF V5, random file key, typed errors that never
+  echo passwords).
+- CLI subcommands `merge`, `split`, `rotate`, `encrypt`, `decrypt`
+  (one JSON report on stdout; page ranges are 1-based).
+- MCP tools `merge_pdfs`, `split_pdf`, `rotate_pdf_pages`, `encrypt_pdf`,
+  `decrypt_pdf` (15 tools total; editing tools annotated read-only=false,
+  destructive=true).
+- Python functions `merge`, `split`, `rotate`, `encrypt`, `decrypt`
+  (keyword arguments, PEP 561 stubs updated).
+
 ## [0.3.0] - 2026-11-03
 
 Six-phase flagship upgrade: spatial schema extraction, footnote graphs,
