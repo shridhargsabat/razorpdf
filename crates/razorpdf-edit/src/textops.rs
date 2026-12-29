@@ -33,9 +33,9 @@ use lopdf::{Dictionary, Object, ObjectId};
 use serde::Serialize;
 
 use crate::{
-    add_page_content, add_page_resource, escape_pdf_literal, fmt_num, load,
+    add_page_content, add_page_resource, escape_pdf_literal, expand_content_refs, fmt_num, load,
     materialise_inherited_page_attrs, page_box, parse_page_range, save, winansi_byte,
-    winansi_bytes, EditError,
+    winansi_bytes, EditError, MAX_EXPANDED_CONTENT_REFS,
 };
 
 /// One find/replace pair for [`replace_text`].
@@ -836,33 +836,54 @@ fn is_horizontal_linear(linear: &[f64; 4]) -> bool {
 }
 
 /// Content-stream ids of a page in order (inline streams materialised).
-fn page_stream_ids(doc: &mut lopdf::Document, page_id: ObjectId) -> Vec<ObjectId> {
+///
+/// The page's `/Contents` value is flattened with the shared bounded
+/// expander ([`expand_content_refs`]): indirect references to arrays
+/// — nested included — are spliced, so a page whose `/Contents` is
+/// `9 0 R` → `[10 0 R 11 0 R]` yields both stream ids instead of
+/// treating the array id as a stream (which made every match on such
+/// a page skip as "unsupported font encoding or layout"). Exceeding
+/// the expansion budget surfaces the typed
+/// [`EditError::ContentExpansionTooLarge`] instead of silently
+/// editing nothing.
+fn page_stream_ids(
+    doc: &mut lopdf::Document,
+    page_id: ObjectId,
+) -> Result<Vec<ObjectId>, EditError> {
     let contents = match doc.get_dictionary(page_id) {
         Ok(dict) => dict.get(b"Contents").ok().cloned(),
         Err(_) => None,
     };
-    let mut ids = Vec::new();
-    match contents {
-        Some(Object::Reference(id)) => ids.push(id),
-        Some(Object::Array(items)) => {
-            for item in items {
-                match item {
-                    Object::Reference(id) => ids.push(id),
-                    Object::Stream(stream) => ids.push(doc.add_object(Object::Stream(stream))),
-                    _ => {}
-                }
-            }
+    let Some(contents) = contents else {
+        return Ok(Vec::new());
+    };
+    // A lone inline stream object is materialised by the expander;
+    // keep the page dictionary pointing at the new object.
+    let inline_single = matches!(contents, Object::Stream(_));
+    let mut refs: Vec<Object> = Vec::new();
+    let mut remaining = MAX_EXPANDED_CONTENT_REFS;
+    expand_content_refs(
+        doc,
+        &contents,
+        &mut refs,
+        0,
+        &mut remaining,
+        MAX_EXPANDED_CONTENT_REFS,
+    )?;
+    let mut ids = Vec::with_capacity(refs.len());
+    for reference in refs {
+        if let Ok(id) = reference.as_reference() {
+            ids.push(id);
         }
-        Some(Object::Stream(stream)) => {
-            let id = doc.add_object(Object::Stream(stream));
+    }
+    if inline_single {
+        if let Some(id) = ids.first().copied() {
             if let Ok(dict) = doc.get_dictionary_mut(page_id) {
                 dict.set("Contents", Object::Reference(id));
             }
-            ids.push(id);
         }
-        _ => {}
     }
-    ids
+    Ok(ids)
 }
 
 /// Outcome of blanking one candidate against the content streams.
@@ -919,7 +940,7 @@ fn blank_candidates(
         };
         materialise_inherited_page_attrs(doc, page_id);
         let box_arr = page_box(doc, page_id);
-        let stream_ids = page_stream_ids(doc, page_id);
+        let stream_ids = page_stream_ids(doc, page_id)?;
         // Decode all streams STRICTLY (`Content::decode` silently
         // truncates at the first operator it cannot parse, so a
         // re-encoded stream would lose the rest of the page) and flag
@@ -1954,6 +1975,15 @@ fn scan_ops(
                 state.tm = state.tlm;
             }
             "'" | "\"" => {
+                if op.operator == "\"" && op.operands.len() >= 2 {
+                    // `"` sets word/char spacing from its operands
+                    // before showing its string: apply them first so
+                    // the recorded hit (widths/Tc/Tw for the removed
+                    // characters) and every later op see the spacing
+                    // actually in effect.
+                    state.word_space = num(&op.operands[0]);
+                    state.char_space = num(&op.operands[1]);
+                }
                 state.tlm = concat(&state.tlm, &translate(0.0, -state.leading));
                 state.tm = state.tlm;
                 record_shown(out, stream_idx, op_index, op, state, in_form, fonts);
@@ -3289,5 +3319,257 @@ mod tests {
             0,
             "good form after the budget is spent on bad attempts must not be scanned"
         );
+    }
+
+    /// TJ integer adjustments of the output op whose shown bytes
+    /// contain `needle` (empty when no such op exists).
+    fn tj_adjustments(path: &Path, needle: &[u8]) -> Vec<i64> {
+        let bytes = all_page_content(path);
+        let parsed = Content::decode_strict(&bytes).expect("decode output content");
+        for op in &parsed.operations {
+            if op.operator == "TJ" && shown_bytes(op).windows(needle.len()).any(|w| w == needle) {
+                if let Some(Object::Array(parts)) = op.operands.first() {
+                    return parts
+                        .iter()
+                        .filter_map(|p| match p {
+                            Object::Integer(v) => Some(*v),
+                            _ => None,
+                        })
+                        .collect();
+                }
+            }
+        }
+        Vec::new()
+    }
+
+    #[test]
+    fn n9_indirect_contents_array_is_edited() {
+        // N9: /Contents is an (indirect) array object whose id was
+        // treated as a stream id, so every match on such a page was
+        // skipped as "unsupported font encoding or layout". The
+        // one-level indirect array must be flattened and edited
+        // end-to-end; nested indirect arrays are pinned at the
+        // `page_stream_ids` level below (core's extractor, which
+        // locates spans, only resolves one level of indirection —
+        // a core-crate limitation outside this fix).
+        fn build_indirect_contents() -> Vec<u8> {
+            let mut doc = lopdf::Document::with_version("1.7");
+            let mut font = lopdf::Dictionary::new();
+            font.set("Type", Object::Name(b"Font".to_vec()));
+            font.set("Subtype", Object::Name(b"Type1".to_vec()));
+            font.set("BaseFont", Object::Name(b"Helvetica".to_vec()));
+            let font_id = doc.add_object(Object::Dictionary(font));
+            let mut font_map = lopdf::Dictionary::new();
+            font_map.set("F1", Object::Reference(font_id));
+            let mut resources = lopdf::Dictionary::new();
+            resources.set("Font", Object::Dictionary(font_map));
+            let stream_a = doc.add_object(Object::Stream(lopdf::Stream::new(
+                lopdf::Dictionary::new(),
+                b"q 1 1 1 rg 0 0 10 10 re f Q\n".to_vec(),
+            )));
+            let stream_b = doc.add_object(Object::Stream(lopdf::Stream::new(
+                lopdf::Dictionary::new(),
+                b"BT /F1 14 Tf 1 0 0 1 72 652 Tm (Status: DRAFT version 2) Tj ET\n".to_vec(),
+            )));
+            let inner_array = doc.add_object(Object::Array(vec![
+                Object::Reference(stream_a),
+                Object::Reference(stream_b),
+            ]));
+            let contents_id = inner_array;
+            let mut pages_node = lopdf::Dictionary::new();
+            pages_node.set("Type", Object::Name(b"Pages".to_vec()));
+            pages_node.set("Count", Object::Integer(1));
+            let pages_id = doc.add_object(Object::Dictionary(pages_node));
+            let mut page = lopdf::Dictionary::new();
+            page.set("Type", Object::Name(b"Page".to_vec()));
+            page.set("Parent", Object::Reference(pages_id));
+            page.set("Contents", Object::Reference(contents_id));
+            page.set("Resources", Object::Dictionary(resources));
+            page.set(
+                "MediaBox",
+                Object::Array(vec![
+                    Object::Integer(0),
+                    Object::Integer(0),
+                    Object::Integer(612),
+                    Object::Integer(792),
+                ]),
+            );
+            let page_id = doc.add_object(Object::Dictionary(page));
+            if let Ok(Object::Dictionary(node)) = doc.get_object_mut(pages_id) {
+                node.set("Kids", Object::Array(vec![Object::Reference(page_id)]));
+            }
+            let mut catalog = lopdf::Dictionary::new();
+            catalog.set("Type", Object::Name(b"Catalog".to_vec()));
+            catalog.set("Pages", Object::Reference(pages_id));
+            let catalog_id = doc.add_object(Object::Dictionary(catalog));
+            doc.trailer.set("Root", Object::Reference(catalog_id));
+            let mut buf = Vec::new();
+            doc.save_to(&mut buf).expect("build indirect-contents pdf");
+            buf
+        }
+
+        {
+            let src = write_pdf("n9flat-src", &build_indirect_contents());
+            let before = std::fs::read(&src).expect("reread src");
+            assert!(
+                extracted(&src).contains("DRAFT"),
+                "fixture must contain DRAFT: {}",
+                extracted(&src)
+            );
+            let out = temp_path("n9flat-out");
+            let report =
+                replace_text(&src, &out, &[rule("DRAFT", "FINAL")], None).expect("replace");
+            assert_eq!(
+                report.replaced.len(),
+                1,
+                "indirect /Contents array must be edited, got {report:?}"
+            );
+            assert!(
+                report.skipped.is_empty(),
+                "no skip expected: {:?}",
+                report.skipped
+            );
+            let text = extracted(&out);
+            assert!(text.contains("FINAL"), "output: {text}");
+            assert!(
+                !text.contains("DRAFT"),
+                "original must leave the text layer: {text}"
+            );
+            assert_eq!(
+                std::fs::read(&src).expect("reread src after"),
+                before,
+                "input file must be unchanged"
+            );
+            let _ = std::fs::remove_file(&src);
+            let _ = std::fs::remove_file(&out);
+        }
+
+        // Nested indirect arrays flatten at the stream-id level:
+        // /Contents -> [ref -> [ref -> [stream_a, stream_b]]] must
+        // yield exactly the two stream ids (pre-fix it yielded the
+        // outer array id). End-to-end editing of this shape is
+        // blocked upstream by core's span extractor, noted above.
+        let mut doc = lopdf::Document::with_version("1.7");
+        let stream_a = doc.add_object(Object::Stream(lopdf::Stream::new(
+            lopdf::Dictionary::new(),
+            b"q Q\n".to_vec(),
+        )));
+        let stream_b = doc.add_object(Object::Stream(lopdf::Stream::new(
+            lopdf::Dictionary::new(),
+            b"BT ET\n".to_vec(),
+        )));
+        let inner = doc.add_object(Object::Array(vec![
+            Object::Reference(stream_a),
+            Object::Reference(stream_b),
+        ]));
+        let outer = doc.add_object(Object::Array(vec![Object::Reference(inner)]));
+        let mut page = lopdf::Dictionary::new();
+        page.set("Contents", Object::Reference(outer));
+        let page_id = doc.add_object(Object::Dictionary(page));
+        let ids = page_stream_ids(&mut doc, page_id).expect("flatten nested contents");
+        assert_eq!(
+            ids,
+            vec![stream_a, stream_b],
+            "nested indirect /Contents arrays must flatten to the stream ids"
+        );
+    }
+
+    #[test]
+    fn n13_courier_custom_widths_and_tw_drive_tj_adjustment() {
+        // N13: the TJ adjustment must equal the REMOVED text's real
+        // advance: the span font's /Widths when present, else its
+        // base-14 family table, plus Tc/Tw on the removed
+        // characters. Helvetica-only math inserts 3333 for Courier
+        // "DRAFT" (real: 3000) and shifts following text.
+        // Courier (no /Widths): 5 glyphs * 600 = 3000 at any size.
+        let content = b"BT /F1 12 Tf 1 0 0 1 72 652 Tm (DRAFT version 2) Tj ET\n";
+        let src = write_pdf(
+            "n13courier-src",
+            &build_pdf_with_font(content, b"Courier", None),
+        );
+        assert!(extracted(&src).contains("DRAFT"));
+        let out = temp_path("n13courier-out");
+        let report = replace_text(&src, &out, &[rule("DRAFT", "FINAL")], None).expect("replace");
+        assert_eq!(report.replaced.len(), 1, "{report:?}");
+        let adjs = tj_adjustments(&out, b"version");
+        assert!(
+            adjs.contains(&-3000),
+            "Courier TJ adjustment must be -3000 (not Helvetica -3333), got {adjs:?}"
+        );
+        let _ = std::fs::remove_file(&src);
+        let _ = std::fs::remove_file(&out);
+
+        // Custom /Widths (300 per glyph): removed thousandths = 1500.
+        let widths: Vec<i64> = (32..=126).map(|_| 300).collect();
+        let src = write_pdf(
+            "n13widths-src",
+            &build_pdf_with_font(content, b"Helvetica", Some(widths)),
+        );
+        assert!(extracted(&src).contains("DRAFT"));
+        let out = temp_path("n13widths-out");
+        let report = replace_text(&src, &out, &[rule("DRAFT", "FINAL")], None).expect("replace");
+        assert_eq!(report.replaced.len(), 1, "{report:?}");
+        let adjs = tj_adjustments(&out, b"version");
+        assert!(
+            adjs.contains(&-1500),
+            "custom-/Widths TJ adjustment must be -1500, got {adjs:?}"
+        );
+        let _ = std::fs::remove_file(&src);
+        let _ = std::fs::remove_file(&out);
+
+        // Tw on a removed space: Helvetica glyphs of "A DRAFT" are
+        // 667+278+722+722+667+611+611 = 4278 thousandths; Tw=12pt at
+        // 12pt font adds 12*1000/12 = 1000 -> adjustment -5278.
+        let content_tw = b"BT /F1 12 Tf 12 Tw 1 0 0 1 72 652 Tm (A DRAFT B) Tj ET\n";
+        let src = write_pdf("n13tw-src", &build_custom_pdf(content_tw, None, false));
+        assert!(extracted(&src).contains("DRAFT"));
+        let out = temp_path("n13tw-out");
+        let report = replace_text(&src, &out, &[rule("A DRAFT", "X")], None).expect("replace");
+        assert_eq!(report.replaced.len(), 1, "{report:?}");
+        let adjs = tj_adjustments(&out, b"B");
+        assert!(
+            adjs.contains(&-5278),
+            "Tw-inclusive TJ adjustment must be -5278, got {adjs:?}"
+        );
+        let _ = std::fs::remove_file(&src);
+        let _ = std::fs::remove_file(&out);
+    }
+
+    #[test]
+    fn n13_quote_operator_tc_is_applied_to_removed_text() {
+        // N13 (residual): the `"` operator sets Tw/Tc from its own
+        // operands BEFORE showing its string. The scan recorded the
+        // stale (zero) spacing, so the paint rect and the TJ
+        // adjustment ignored the Tc on the removed characters:
+        // rect must be (135.474, 56.662) and adjustment -4047
+        // (same numbers as the Tc-via-`Tc`-op case), not
+        // (119.474, 46.662) / -3333.
+        let content = b"BT /F1 14 Tf 14 TL 1 0 0 1 72 666 Tm 0 2 (Status: DRAFT version 2) \" ET\n";
+        let src = write_pdf("n13quote-src", &build_custom_pdf(content, None, false));
+        assert!(
+            extracted(&src).contains("DRAFT"),
+            "fixture must contain DRAFT: {}",
+            extracted(&src)
+        );
+        let out = temp_path("n13quote-out");
+        let report = replace_text(&src, &out, &[rule("DRAFT", "FINAL")], None).expect("replace");
+        assert_eq!(report.replaced.len(), 1, "{report:?}");
+        let rects = paint_rects(&out);
+        assert_eq!(rects.len(), 1, "rects {rects:?}");
+        assert!(
+            (rects[0][0] - 135.474).abs() < 0.6 && (rects[0][2] - 56.662).abs() < 0.6,
+            "rect must include the `\\\"` Tc (135.474, 56.662), got {:?}",
+            rects[0]
+        );
+        let adjs = tj_adjustments(&out, b"version");
+        assert!(
+            adjs.contains(&-4047),
+            "TJ adjustment must include the `\\\"` Tc (-4047), got {adjs:?}"
+        );
+        let text = extracted(&out);
+        assert!(text.contains("FINAL"), "{text}");
+        assert!(!text.contains("DRAFT"), "{text}");
+        let _ = std::fs::remove_file(&src);
+        let _ = std::fs::remove_file(&out);
     }
 }
