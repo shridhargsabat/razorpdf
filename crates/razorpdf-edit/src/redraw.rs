@@ -38,6 +38,9 @@ const MAX_IMAGE_PIXELS: u64 = 67_108_864;
 const MAX_OCR_WORDS: usize = 10_000;
 /// Tesseract TSV stdout budget; larger output is skipped, not parsed.
 const MAX_OCR_OUTPUT_BYTES: usize = 32 * 1024 * 1024;
+/// Tesseract stderr budget for the temp-file redirect; a child that
+/// spews past this is killed/skipped instead of filling the disk.
+const MAX_OCR_STDERR_BYTES: u64 = 16 * 1024 * 1024;
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -554,15 +557,33 @@ fn ocr_page(
     img_h: u32,
 ) -> Result<Vec<OcrWord>, String> {
     use std::io::Write as _;
-    // Bounded create_new attempts: each consumes a fresh counter tag,
-    // so a planted file/symlink at a predicted name fails closed and
-    // the next tag is tried instead of following it.
-    let mut spill: Option<PathBuf> = None;
+    // Bounded create_new attempts (inside the helper): each consumes
+    // a fresh counter tag, so a planted file/symlink at a predicted
+    // name fails closed and the next tag is tried instead of
+    // following it.
+    let (path, mut file) = match create_new_temp_file("ocr", ".png") {
+        Ok(pair) => pair,
+        Err(e) => return Err(format!("cannot spill page PNG for OCR: {e}")),
+    };
+    if let Err(e) = file.write_all(png) {
+        let _ = std::fs::remove_file(&path);
+        return Err(format!("cannot spill page PNG for OCR: {e}"));
+    }
+    drop(file);
+    let result = run_tesseract(tesseract, &path, timeout, page_box, img_w, img_h);
+    let _ = std::fs::remove_file(&path);
+    result
+}
+
+/// Create a fresh temp file with `create_new`, trying a bounded
+/// number of unique pid+counter names so a planted file/symlink at
+/// a predicted name fails closed instead of being followed.
+fn create_new_temp_file(stem: &str, extension: &str) -> std::io::Result<(PathBuf, std::fs::File)> {
     let mut last_error: Option<std::io::Error> = None;
     for _ in 0..16 {
         let tag = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
         let path = std::env::temp_dir().join(format!(
-            "razorpdf-redraw-ocr-{}-{tag}.png",
+            "razorpdf-redraw-{stem}-{}-{tag}{extension}",
             std::process::id()
         ));
         match std::fs::OpenOptions::new()
@@ -570,50 +591,55 @@ fn ocr_page(
             .create_new(true)
             .open(&path)
         {
-            Ok(mut file) => {
-                if let Err(e) = file.write_all(png) {
-                    let _ = std::fs::remove_file(&path);
-                    return Err(format!("cannot spill page PNG for OCR: {e}"));
-                }
-                spill = Some(path);
-                break;
-            }
+            Ok(file) => return Ok((path, file)),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
                 last_error = Some(e);
             }
-            Err(e) => return Err(format!("cannot spill page PNG for OCR: {e}")),
+            Err(e) => return Err(e),
         }
     }
-    let Some(path) = spill else {
-        return Err(format!(
-            "cannot spill page PNG for OCR: \
-             {last_error:?} (unique temp name exhausted)"
-        ));
-    };
-    let result = run_tesseract(tesseract, &path, timeout, page_box, img_w, img_h);
-    let _ = std::fs::remove_file(&path);
-    result
+    Err(last_error.unwrap_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "unique temp name exhausted (16 create_new attempts)",
+        )
+    }))
 }
 
-/// Drain `reader` to EOF, keeping at most `cap` bytes (the rest is
-/// read and discarded so the writer never blocks on a full pipe).
-fn drain_capped<R: std::io::Read>(mut reader: R, cap: usize) -> Vec<u8> {
-    let mut kept: Vec<u8> = Vec::new();
-    let mut buf = [0u8; 8192];
-    loop {
-        match reader.read(&mut buf) {
-            Ok(0) | Err(_) => break,
-            Ok(n) => {
-                if kept.len() < cap {
-                    let room = cap - kept.len();
-                    kept.extend_from_slice(&buf[..n.min(room)]);
-                }
-            }
+/// Removes its temp files on drop, including on early returns.
+struct TempFiles(Vec<PathBuf>);
+
+impl Drop for TempFiles {
+    fn drop(&mut self) {
+        for path in &self.0 {
+            let _ = std::fs::remove_file(path);
         }
     }
-    kept
 }
 
+fn file_exceeds(path: &Path, cap: u64) -> bool {
+    std::fs::metadata(path).is_ok_and(|meta| meta.len() > cap)
+}
+
+/// Read at most `cap` bytes from `path` (regular-file reads never
+/// block on a pipe reader the way joining a drain thread could).
+fn read_capped(path: &Path, cap: u64) -> Result<Vec<u8>, String> {
+    use std::io::Read as _;
+    let mut buf = Vec::new();
+    std::fs::File::open(path)
+        .and_then(|file| file.take(cap).read_to_end(&mut buf))
+        .map_err(|e| format!("cannot read tesseract output: {e}"))?;
+    Ok(buf)
+}
+
+/// Run tesseract with stdout/stderr redirected to `create_new`
+/// temp files — NOT pipes. There are no pipe-drain threads to join,
+/// so a wrapper binary whose grandchild inherits the output fd
+/// cannot block the return on either the timeout path or the
+/// success path (a joined drain thread would wait for the
+/// grandchild to close the pipe). Output sizes are polled while
+/// waiting so a spewing child is killed at its budget instead of
+/// filling the temp filesystem.
 fn run_tesseract(
     tesseract: &str,
     png_path: &Path,
@@ -622,13 +648,26 @@ fn run_tesseract(
     img_w: u32,
     img_h: u32,
 ) -> Result<Vec<OcrWord>, String> {
+    let (stdout_path, stdout_file) = create_new_temp_file("ocr-stdout", ".txt")
+        .map_err(|e| format!("cannot spill tesseract stdout for OCR: {e}"))?;
+    let (stderr_path, stderr_file) = match create_new_temp_file("ocr-stderr", ".txt") {
+        Ok(pair) => pair,
+        Err(e) => {
+            let _ = std::fs::remove_file(&stdout_path);
+            return Err(format!("cannot spill tesseract stderr for OCR: {e}"));
+        }
+    };
+    // Removed on drop, including every early return below. A
+    // detached grandchild may still hold the unlinked file open;
+    // its writes then go nowhere and cannot block us.
+    let _cleanup = TempFiles(vec![stdout_path.clone(), stderr_path.clone()]);
     let mut child = match std::process::Command::new(tesseract)
         .arg(png_path)
         .arg("stdout")
         .arg("tsv")
         .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::from(stdout_file))
+        .stderr(std::process::Stdio::from(stderr_file))
         .spawn()
     {
         Ok(child) => child,
@@ -640,20 +679,13 @@ fn run_tesseract(
         }
         Err(e) => return Err(format!("tesseract failed to run: {e}")),
     };
-    // Drain both pipes on reader threads (capped storage) so a chatty
-    // child cannot deadlock on a full pipe buffer while we poll.
-    let stdout_thread = child
-        .stdout
-        .take()
-        .map(|pipe| std::thread::spawn(move || drain_capped(pipe, MAX_OCR_OUTPUT_BYTES + 1)));
-    let stderr_thread = child
-        .stderr
-        .take()
-        .map(|pipe| std::thread::spawn(move || drain_capped(pipe, 4096)));
     // Bounded wait mirroring core's pdftoppm runner: poll `try_wait`,
     // and on expiry kill + reap the child (the std equivalent of
     // core's `kill_on_drop`) so no hung tesseract is orphaned. Every
     // iteration either finishes, kills, or sleeps toward the deadline.
+    // On timeout we return right after kill+wait: with temp-file
+    // redirect there is nothing to join, so a grandchild still
+    // holding the inherited fd cannot extend the return.
     let deadline = std::time::Instant::now() + timeout;
     let status = loop {
         match child.try_wait() {
@@ -662,17 +694,21 @@ fn run_tesseract(
                 if std::time::Instant::now() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
-                    if let Some(handle) = stdout_thread {
-                        let _ = handle.join();
-                    }
-                    if let Some(handle) = stderr_thread {
-                        let _ = handle.join();
-                    }
                     return Err(format!(
                         "tesseract timed out after {}s and was killed; \
                          page replaced with image only",
                         timeout.as_secs()
                     ));
+                }
+                if file_exceeds(&stdout_path, MAX_OCR_OUTPUT_BYTES as u64) {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err("tesseract output exceeds size budget; OCR skipped".to_string());
+                }
+                if file_exceeds(&stderr_path, MAX_OCR_STDERR_BYTES) {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err("tesseract stderr exceeds size budget; OCR skipped".to_string());
                 }
                 std::thread::sleep(Duration::from_millis(10));
             }
@@ -683,19 +719,20 @@ fn run_tesseract(
             }
         }
     };
-    let stdout = stdout_thread
-        .and_then(|handle| handle.join().ok())
-        .unwrap_or_default();
-    let stderr = stderr_thread
-        .and_then(|handle| handle.join().ok())
-        .unwrap_or_default();
+    // Regular-file reads: bounded by the checks below and never
+    // blocked by a still-running grandchild holding the fd.
+    let stderr = read_capped(&stderr_path, 4096)?;
     if !status.success() {
         let clipped: String = String::from_utf8_lossy(&stderr).chars().take(200).collect();
         return Err(format!("tesseract exited with {status}: {clipped}"));
     }
-    if stdout.len() > MAX_OCR_OUTPUT_BYTES {
+    if file_exceeds(&stdout_path, MAX_OCR_OUTPUT_BYTES as u64) {
         return Err("tesseract output exceeds size budget; OCR skipped".to_string());
     }
+    if file_exceeds(&stderr_path, MAX_OCR_STDERR_BYTES) {
+        return Err("tesseract stderr exceeds size budget; OCR skipped".to_string());
+    }
+    let stdout = read_capped(&stdout_path, MAX_OCR_OUTPUT_BYTES as u64)?;
     let text = String::from_utf8_lossy(&stdout);
     Ok(parse_tsv(&text, img_w, img_h, page_box))
 }
@@ -1435,6 +1472,66 @@ mod tests {
         assert!(
             child_gone,
             "tesseract child pid {pid} must be dead after timeout"
+        );
+    }
+
+    /// D21 (round 2): a wrapper tesseract whose NON-exec grandchild
+    /// inherits stdout/stderr must not hang the timeout return. The
+    /// direct child (`sh` running `sleep 6 & wait`) is killed at the
+    /// 1s budget, but the grandchild keeps the inherited output fd
+    /// open for ~6s; joining a pipe-drain thread would block until
+    /// it exits (reviewer probe: 6.02s). The call must return in
+    /// <3s with the timed-out error.
+    #[cfg(unix)]
+    #[test]
+    fn tesseract_timeout_returns_despite_grandchild_holding_output() {
+        let bin = fake_tesseract("grandchild-timeout", "#!/bin/sh\nsleep 6 &\nwait\n");
+        let started = std::time::Instant::now();
+        let err = ocr_page(
+            &tiny_png_bytes(),
+            &bin.to_string_lossy(),
+            Duration::from_secs(1),
+            &[0.0, 0.0, 612.0, 792.0],
+            2,
+            2,
+        )
+        .expect_err("grandchild-backed tesseract must time out");
+        let elapsed = started.elapsed();
+        let _ = std::fs::remove_dir_all(bin.parent().expect("parent"));
+        assert!(err.contains("timed out"), "{err}");
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "timeout return must not wait for the grandchild's 6s sleep, took {elapsed:?}"
+        );
+    }
+
+    /// D21 (round 2): the success path has the same hazard — the
+    /// fake emits a confident TSV word, backgrounds a 6s grandchild
+    /// that inherits stdout/stderr, and exits. Joining pipe drains
+    /// would wait out the sleep; the call must return the word in
+    /// <3s.
+    #[cfg(unix)]
+    #[test]
+    fn tesseract_success_returns_despite_grandchild_holding_output() {
+        let body = "#!/bin/sh\nprintf '5\\t1\\t1\\t1\\t1\\t1\\t20\\t10\\t40\\t10\\t90\\tFINAL\\n'\nsleep 6 &\n";
+        let bin = fake_tesseract("grandchild-success", body);
+        let started = std::time::Instant::now();
+        let words = ocr_page(
+            &tiny_png_bytes(),
+            &bin.to_string_lossy(),
+            Duration::from_secs(1),
+            &[0.0, 0.0, 612.0, 792.0],
+            2,
+            2,
+        )
+        .expect("ocr must succeed despite background grandchild");
+        let elapsed = started.elapsed();
+        let _ = std::fs::remove_dir_all(bin.parent().expect("parent"));
+        assert_eq!(words.len(), 1, "{words:?}");
+        assert_eq!(words[0].text, "FINAL");
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "success return must not wait for the grandchild's 6s sleep, took {elapsed:?}"
         );
     }
 
