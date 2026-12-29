@@ -2,14 +2,20 @@
 //!
 //! Honest scope: this is NOT a layout rewrite. Occurrences are located
 //! with razorpdf-core span geometry (bbox + font size), the matching
-//! text-showing operators are blanked in the content stream (so the old
-//! string leaves the text layer), an opaque rectangle is painted over
-//! the occurrence bbox, and the replacement is drawn as real text
-//! (base-14 Helvetica, `Tj`) at the original baseline. Matches that span
-//! multiple spans, run rotated/vertical, overflow their bbox, or whose
-//! content-stream operator cannot be located (unsupported font
-//! encoding) are reported in [`ReplaceReport`] instead of being edited
-//! wrongly. The input file is never modified.
+//! text-showing operators are rewritten in the content stream (so the
+//! old string leaves the text layer) with a `TJ` adjustment equal to
+//! the removed advance width (base-14 Helvetica widths) so trailing
+//! text keeps its position, an opaque rectangle is painted over the
+//! occurrence bbox, and the replacement is drawn as real text
+//! (base-14 Helvetica, `Tj`) at the original baseline. Each located
+//! occurrence is claimed by exactly one candidate (nearest unclaimed
+//! hit; equidistant hits are skipped as ambiguous). Matches that span
+//! multiple spans, run rotated/vertical, overflow their bbox, live in
+//! a content stream that cannot be round-tripped safely (strict
+//! decode failure or an inline image `BI`), or whose content-stream
+//! operator cannot be located (unsupported font encoding) are reported
+//! in [`ReplaceReport`] instead of being edited wrongly. The input
+//! file is never modified.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -19,8 +25,9 @@ use lopdf::{Dictionary, Object, ObjectId};
 use serde::Serialize;
 
 use crate::{
-    add_page_content, add_page_resource, escape_pdf_literal, fmt_num, load, page_box,
-    parse_page_range, save, winansi_byte, winansi_bytes, EditError,
+    add_page_content, add_page_resource, escape_pdf_literal, fmt_num, load,
+    materialise_inherited_page_attrs, page_box, parse_page_range, save, winansi_byte,
+    winansi_bytes, EditError,
 };
 
 /// One find/replace pair for [`replace_text`].
@@ -141,6 +148,14 @@ struct Candidate {
     baseline_pdf_y: f64,
 }
 
+/// Accumulator for [`collect_page_candidates`] outputs.
+#[derive(Debug, Default)]
+struct CollectOut {
+    candidates: Vec<Candidate>,
+    overflowed: Vec<OverflowedReplacement>,
+    skipped: Vec<SkippedReplacement>,
+}
+
 /// Non-overlapping occurrences of `needle` in `haystack` (byte offsets).
 fn occurrences(haystack: &[u8], needle: &[u8]) -> Vec<usize> {
     if needle.is_empty() || needle.len() > haystack.len() {
@@ -258,36 +273,58 @@ pub fn replace_text_with_options(
             path: input.to_path_buf(),
         });
     }
-    let pages = razorpdf_core::extractor::extract_document(&bytes, &input.to_string_lossy())
-        .map_err(|e| EditError::Extract {
-            path: input.to_path_buf(),
-            reason: e.to_string(),
-        })?;
     let selected = match page_spec {
         Some(spec) => parse_page_range(spec, total)?,
         None => (1..=total).collect(),
     };
+    // Materialise inherited page attrs (MediaBox/CropBox/Resources) on
+    // the selected pages, then extract from the serialised document:
+    // core extraction reads the page's own MediaBox/Resources only, so
+    // an inherited box would otherwise flip spans against the Letter
+    // fallback while painting below used the true box (D18). Falling
+    // back to the original bytes keeps extraction working if the
+    // in-memory serialisation ever fails.
+    for &page_no in &selected {
+        if let Some(page_id) = doc.get_pages().get(&(page_no as u32)).copied() {
+            materialise_inherited_page_attrs(&mut doc, page_id);
+        }
+    }
+    let extraction_bytes = {
+        let mut buf = Vec::new();
+        match doc.save_to(&mut buf) {
+            Ok(()) if !buf.is_empty() => buf,
+            _ => bytes,
+        }
+    };
+    let pages =
+        razorpdf_core::extractor::extract_document(&extraction_bytes, &input.to_string_lossy())
+            .map_err(|e| EditError::Extract {
+                path: input.to_path_buf(),
+                reason: e.to_string(),
+            })?;
 
-    let mut overflowed: Vec<OverflowedReplacement> = Vec::new();
-    let mut skipped: Vec<SkippedReplacement> = Vec::new();
-    let mut candidates: Vec<Candidate> = Vec::new();
-
+    let mut collect_out = CollectOut::default();
     for &page_no in &selected {
         let Some(page) = pages.get(page_no - 1) else {
             continue;
         };
+        // Effective box [x0, y0, x1, y1] in PDF user space. Core spans
+        // are relative to (x0, top=y1): tl_x = pdf_x - x0 and
+        // tl_y = top - pdf_y, so converting back adds x0 / uses top.
+        let page_box_arr = doc
+            .get_pages()
+            .get(&(page_no as u32))
+            .map(|&page_id| page_box(&doc, page_id))
+            .unwrap_or([0.0, 0.0, f64::from(page.width), f64::from(page.height)]);
         for rule in rules {
-            collect_page_candidates(
-                page_no,
-                page,
-                rule,
-                options,
-                &mut candidates,
-                &mut overflowed,
-                &mut skipped,
-            );
+            collect_page_candidates(page_no, page, page_box_arr, rule, options, &mut collect_out);
         }
     }
+    let CollectOut {
+        candidates,
+        overflowed,
+        mut skipped,
+    } = collect_out;
 
     // Blank the originals in the content streams; candidates whose
     // operator cannot be located (or whose text matrix is not the
@@ -314,6 +351,15 @@ pub fn replace_text_with_options(
                 BlankOutcome::Rotated => {
                     "match is in a rotated or vertical text run \
                      (non-horizontal text matrix); bbox replacement would be wrong"
+                }
+                BlankOutcome::Ambiguous => {
+                    "ambiguous match: two or more unclaimed occurrences are \
+                     equally near the bbox; left untouched instead of guessing"
+                }
+                BlankOutcome::InlineImage => {
+                    "content stream contains an inline image (BI ... EI) that \
+                     cannot be round-tripped safely; replacement skipped and \
+                     the stream left untouched"
                 }
                 _ => {
                     "could not locate matching text-showing operator in the content \
@@ -349,11 +395,15 @@ pub fn replace_text_with_options(
                     page_count: total,
                 },
             )?;
-            let page_h = page_box(&doc, page_id)[3];
+            let page_box_arr = page_box(&doc, page_id);
+            let (box_x0, box_top) = (page_box_arr[0], page_box_arr[3]);
             let mut content: Vec<u8> = Vec::new();
             for candidate in page_candidates {
                 let [x0, y0, x1, y1] = candidate.bbox_tl;
-                let rect_y = page_h - y1;
+                // tl coords are relative to the box origin/top; PDF
+                // user space adds x0 and measures up from box_top.
+                let rect_x = box_x0 + x0;
+                let rect_y = box_top - y1;
                 let rect_h = y1 - y0;
                 content.extend_from_slice(
                     format!(
@@ -361,7 +411,7 @@ pub fn replace_text_with_options(
                         fmt_num(f64::from(fill[0])),
                         fmt_num(f64::from(fill[1])),
                         fmt_num(f64::from(fill[2])),
-                        fmt_num(x0),
+                        fmt_num(rect_x),
                         fmt_num(rect_y),
                         fmt_num(x1 - x0),
                         fmt_num(rect_h),
@@ -376,7 +426,7 @@ pub fn replace_text_with_options(
                         fmt_num(f64::from(text_color[2])),
                         String::from_utf8_lossy(REPLACE_FONT_NAME),
                         fmt_num(candidate.font_size),
-                        fmt_num(x0),
+                        fmt_num(rect_x),
                         fmt_num(candidate.baseline_pdf_y),
                     )
                     .into_bytes();
@@ -410,13 +460,17 @@ pub fn replace_text_with_options(
 fn collect_page_candidates(
     page_no: usize,
     page: &razorpdf_core::RawPageElements,
+    page_box_arr: [f64; 4],
     rule: &TextRule,
     options: &ReplaceTextOptions,
-    candidates: &mut Vec<Candidate>,
-    overflowed: &mut Vec<OverflowedReplacement>,
-    skipped: &mut Vec<SkippedReplacement>,
+    out: &mut CollectOut,
 ) {
-    let page_h = f64::from(page.height);
+    let CollectOut {
+        candidates,
+        overflowed,
+        skipped,
+    } = out;
+    let box_top = page_box_arr[3];
     for span in &page.spans {
         let hits = occurrences(span.text.as_bytes(), rule.find.as_bytes());
         for start in hits {
@@ -506,8 +560,11 @@ fn collect_page_candidates(
                 replace: rule.replace.clone(),
                 font_size: chosen,
                 // Core span bboxes start at the baseline: y1 (top-left
-                // origin) is exactly the baseline.
-                baseline_pdf_y: page_h - bbox[3],
+                // origin, relative to the box top) is exactly the
+                // baseline, so PDF baseline y = box_top - y1. Using the
+                // box height here instead would land ~box_y0 low on
+                // pages whose MediaBox origin is not (0, 0).
+                baseline_pdf_y: box_top - bbox[3],
             });
         }
     }
@@ -619,18 +676,24 @@ struct ShownText {
     origin: (f64, f64),
     font_size: f64,
     /// Linear part `[a b c d]` of the effective text matrix
-    /// (`CTM ∘ Tm`): identity exactly for ordinary horizontal text.
+    /// (`CTM ∘ Tm`): axis-aligned (possibly scaled) exactly for
+    /// ordinary horizontal text.
     linear: [f64; 4],
 }
 
-/// Whether an effective text-matrix linear part is the identity
-/// (ordinary horizontal text, translation aside). Any rotation,
-/// mirroring or scaling in the matched operator's matrix is not.
-fn is_identity_linear(linear: &[f64; 4]) -> bool {
-    (linear[0] - 1.0).abs() <= 1e-4
-        && linear[1].abs() <= 1e-4
-        && linear[2].abs() <= 1e-4
-        && (linear[3] - 1.0).abs() <= 1e-4
+/// Whether an effective text-matrix linear part is horizontal:
+/// axis-aligned with POSITIVE scales. Positive scaling (`12 0 0 12`
+/// with the font size baked into the matrix, a common producer idiom)
+/// is fine — glyphs still run left-to-right along the baseline and
+/// the bbox replacement maps correctly. Any rotation (45°/90°…),
+/// mirroring or 180° turn (negative scales) is not.
+fn is_horizontal_linear(linear: &[f64; 4]) -> bool {
+    let [a, b, c, d] = *linear;
+    if !(a.is_finite() && b.is_finite() && c.is_finite() && d.is_finite()) {
+        return false;
+    }
+    let scale = a.abs().max(d.abs()).max(1.0);
+    a > 0.0 && d > 0.0 && b.abs() <= 1e-4 * scale && c.abs() <= 1e-4 * scale
 }
 
 /// Content-stream ids of a page in order (inline streams materialised).
@@ -670,10 +733,22 @@ enum BlankOutcome {
     Blanked,
     /// No matching text-showing operator located; left untouched.
     NotLocated,
-    /// Located, but its effective text matrix is not the horizontal
-    /// identity (rotated/vertical/mirrored/scaled); left untouched.
+    /// Located, but its effective text matrix is rotated/vertical/
+    /// mirrored (non-horizontal); left untouched.
     Rotated,
+    /// Two or more unclaimed hits are equally near the bbox; left
+    /// untouched instead of guessing which occurrence was meant.
+    Ambiguous,
+    /// The hit's content stream cannot be round-tripped safely
+    /// (strict decode failed, or it contains an inline image `BI`
+    /// which lopdf cannot re-encode); left untouched.
+    InlineImage,
 }
+
+/// Two hits whose distances to the candidate baseline start differ by
+/// at most this many points are effectively equidistant: guessing
+/// between them would risk blanking the wrong occurrence.
+const AMBIGUITY_EPS_PT: f64 = 0.5;
 
 /// Blank every candidate in the content streams; returns a
 /// per-candidate [`BlankOutcome`] (same order as `candidates`).
@@ -695,70 +770,106 @@ fn blank_candidates(
         let Some(page_id) = doc.get_pages().get(&(*page_no as u32)).copied() else {
             continue;
         };
-        let page_h = page_box(doc, page_id)[3];
+        materialise_inherited_page_attrs(doc, page_id);
+        let box_arr = page_box(doc, page_id);
         let stream_ids = page_stream_ids(doc, page_id);
-        // Decode all streams; scan text-showing ops with graphics/text
-        // state carried across streams (PDF semantics).
+        // Decode all streams STRICTLY (`Content::decode` silently
+        // truncates at the first operator it cannot parse, so a
+        // re-encoded stream would lose the rest of the page) and flag
+        // streams that cannot round-trip: strict-decode failures and
+        // streams containing inline images. lopdf parses `BI` either
+        // as a bare operator (filtered/unknown data dropped) or with
+        // a stream operand (unfiltered), and `Content::encode`
+        // writes both forms corruptly. Such streams are never
+        // re-encoded; hits inside them are skipped.
         let mut contents: Vec<Content> = Vec::with_capacity(stream_ids.len());
+        let mut stream_unsafe: Vec<bool> = Vec::with_capacity(stream_ids.len());
         for id in &stream_ids {
-            let decoded = doc
-                .get_object(*id)
-                .ok()
-                .and_then(|o| {
-                    if let Object::Stream(s) = o {
-                        s.decompressed_content().ok()
-                    } else {
-                        None
-                    }
-                })
-                .and_then(|bytes| Content::decode(&bytes).ok())
-                .unwrap_or(Content {
-                    operations: Vec::new(),
-                });
-            contents.push(decoded);
+            let raw = doc.get_object(*id).ok().and_then(|o| {
+                if let Object::Stream(s) = o {
+                    s.decompressed_content().ok()
+                } else {
+                    None
+                }
+            });
+            let decoded = raw.and_then(|bytes| Content::decode_strict(&bytes).ok());
+            let unsafe_stream = match &decoded {
+                None => true,
+                Some(content) => content.operations.iter().any(|op| op.operator == "BI"),
+            };
+            stream_unsafe.push(unsafe_stream);
+            contents.push(decoded.unwrap_or(Content {
+                operations: Vec::new(),
+            }));
         }
         let shown = scan_shown_text(&contents);
-        // Ranges to blank per (stream, op_index).
+        // Ranges to blank per (stream, op_index), plus the claim list:
+        // (stream, op_index, byte range) already taken by an earlier
+        // candidate on this page. A hit range may be blanked by
+        // exactly one candidate — the nearest unclaimed one wins.
         let mut blanks: HashMap<(usize, usize), Vec<(usize, usize)>> = HashMap::new();
+        let mut claimed: Vec<(usize, usize, (usize, usize))> = Vec::new();
         for &idx in indices {
             let candidate = &candidates[idx];
-            if let Some((hit, range)) = locate(candidate, &shown, page_h) {
-                if is_identity_linear(&hit.linear) {
-                    blanks
-                        .entry((hit.stream, hit.op_index))
-                        .or_default()
-                        .push(range);
-                    outcomes[idx] = BlankOutcome::Blanked;
-                } else {
-                    // Rotated/vertical/mirrored/scaled run: blanking and
-                    // painting horizontally would corrupt it — skip.
-                    outcomes[idx] = BlankOutcome::Rotated;
-                }
+            let hits = locate_hits(candidate, &shown, &box_arr, &claimed);
+            let Some(first) = hits.first() else {
+                continue;
+            };
+            if hits.len() > 1 && hits[1].distance - first.distance <= AMBIGUITY_EPS_PT {
+                outcomes[idx] = BlankOutcome::Ambiguous;
+                continue;
+            }
+            let hit = &shown[first.shown_index];
+            if stream_unsafe[hit.stream] {
+                outcomes[idx] = BlankOutcome::InlineImage;
+                continue;
+            }
+            if is_horizontal_linear(&hit.linear) {
+                claimed.push((hit.stream, hit.op_index, first.range));
+                blanks
+                    .entry((hit.stream, hit.op_index))
+                    .or_default()
+                    .push(first.range);
+                outcomes[idx] = BlankOutcome::Blanked;
+            } else {
+                // Rotated/vertical/mirrored run: blanking and painting
+                // horizontally would corrupt it — skip.
+                outcomes[idx] = BlankOutcome::Rotated;
             }
         }
         if blanks.is_empty() {
             continue;
         }
         for (stream_idx, content) in contents.iter_mut().enumerate() {
+            if stream_unsafe[stream_idx] {
+                continue;
+            }
+            let mut new_ops: Vec<Operation> = Vec::with_capacity(content.operations.len());
             let mut touched = false;
-            for (op_index, operation) in content.operations.iter_mut().enumerate() {
-                let Some(ranges) = blanks.get(&(stream_idx, op_index)) else {
-                    continue;
-                };
-                apply_blanks(operation, ranges);
-                touched = true;
+            for (op_index, operation) in content.operations.iter().enumerate() {
+                match blanks.get(&(stream_idx, op_index)) {
+                    Some(ranges) => {
+                        new_ops.extend(transform_showing_op(operation, ranges));
+                        touched = true;
+                    }
+                    None => new_ops.push(operation.clone()),
+                }
             }
             if !touched {
                 continue;
             }
+            content.operations = new_ops;
             let encoded = content.encode().map_err(|source| EditError::Parse {
                 path: input.to_path_buf(),
                 source,
             })?;
             if let Ok(Object::Stream(stream)) = doc.get_object_mut(stream_ids[stream_idx]) {
-                stream.content = encoded;
-                let _ = stream.dict.remove(b"Filter");
-                let _ = stream.dict.remove(b"DecodeParms");
+                // set_plain_content drops Filter/DecodeParms AND sets
+                // Length from the new bytes. (Keeping the old Length
+                // was only safe while blanking preserved byte length;
+                // the TJ rewrite changes it, and compress() alone
+                // leaves Length stale on small streams.)
+                stream.set_plain_content(encoded);
                 let _ = stream.compress();
             }
         }
@@ -766,72 +877,280 @@ fn blank_candidates(
     Ok(outcomes)
 }
 
-/// Find the shown-text op + byte range matching a candidate.
-fn locate<'a>(
+/// One located occurrence: index into the scanned shown-text list,
+/// its concatenated byte range, and its distance (pt) from the
+/// candidate's expected baseline-start point.
+struct LocatedHit {
+    shown_index: usize,
+    range: (usize, usize),
+    distance: f64,
+}
+
+/// Find every shown-text occurrence matching a candidate that lies
+/// within tolerance of its bbox and is not yet claimed (no overlap
+/// with a claimed range in the same operator), nearest first.
+fn locate_hits(
     candidate: &Candidate,
-    shown: &'a [ShownText],
-    page_h: f64,
-) -> Option<(&'a ShownText, (usize, usize))> {
+    shown: &[ShownText],
+    box_arr: &[f64; 4],
+    claimed: &[(usize, usize, (usize, usize))],
+) -> Vec<LocatedHit> {
     let [x0, y0, x1, y1] = candidate.bbox_tl;
-    let ry_low = page_h - y1;
-    let ry_high = page_h - y0;
+    // Candidate bbox in PDF user space: add the box x-origin, measure
+    // y up from the box top.
+    let (px0, px1) = (box_arr[0] + x0, box_arr[0] + x1);
+    let (ry_low, ry_high) = (box_arr[3] - y1, box_arr[3] - y0);
     let tol = candidate.font_size.max(2.0) + 2.0;
-    for hit in shown {
+    let mut hits = Vec::new();
+    for (shown_index, hit) in shown.iter().enumerate() {
         for start in occurrences(&hit.bytes, &candidate.find_bytes) {
+            let range = (start, start + candidate.find_bytes.len());
+            let overlaps_claim = claimed.iter().any(|&(stream, op_index, (cs, ce))| {
+                stream == hit.stream && op_index == hit.op_index && range.0 < ce && cs < range.1
+            });
+            if overlaps_claim {
+                continue;
+            }
             // Advance along the run's own baseline direction so a
             // rotated hit is still located (then classified by its
             // text matrix) instead of missing the bbox test entirely.
             let advance = start as f64 * hit.font_size * ADVANCE_ESTIMATE;
             let approx_x = hit.origin.0 + hit.linear[0] * advance;
             let approx_y = hit.origin.1 + hit.linear[1] * advance;
-            if approx_x >= x0 - tol
-                && approx_x <= x1 + tol
+            if approx_x >= px0 - tol
+                && approx_x <= px1 + tol
                 && approx_y >= ry_low - tol
                 && approx_y <= ry_high + tol
             {
-                return Some((hit, (start, start + candidate.find_bytes.len())));
+                // Distance to the expected baseline-start point
+                // (bbox x0, baseline y): the correct occurrence sits
+                // ~0 away, a neighbouring line one leading away.
+                let distance = (approx_x - px0).hypot(approx_y - ry_low);
+                hits.push(LocatedHit {
+                    shown_index,
+                    range,
+                    distance,
+                });
             }
         }
     }
-    None
+    hits.sort_by(|a, b| {
+        a.distance
+            .partial_cmp(&b.distance)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    hits
 }
 
-/// Replace the given concatenated-byte ranges with spaces in the op's
-/// string operand(s), preserving every other byte (and thus layout).
-fn apply_blanks(op: &mut Operation, ranges: &[(usize, usize)]) {
-    let operand_index = blank_operand_index(op);
-    let Some(operand) = op.operands.get_mut(operand_index) else {
-        return;
-    };
-    match operand {
-        Object::String(bytes, _) => {
-            for &(start, end) in ranges {
-                for byte in bytes.iter_mut().take(end).skip(start) {
-                    *byte = b' ';
-                }
-            }
+/// Helvetica (base-14) advance width of one WinAnsi byte, in
+/// thousandths of an em (AFM widths for printable ASCII; other bytes
+/// fall back to 556, the average digit width, as an estimate).
+fn helvetica_width(byte: u8) -> u32 {
+    match byte {
+        b' ' => 278,
+        b'!' => 278,
+        b'"' => 355,
+        b'#' | b'$' => 556,
+        b'%' => 889,
+        b'&' => 667,
+        b'\'' => 180,
+        b'(' | b')' => 333,
+        b'*' => 389,
+        b'+' => 584,
+        b',' | b'.' | b'/' => 278,
+        b'0'..=b'9' => 556,
+        b':' | b';' => 278,
+        b'<' | b'=' | b'>' => 584,
+        b'?' => 556,
+        b'@' => 1015,
+        b'A' | b'B' => 667,
+        b'C' | b'D' => 722,
+        b'E' => 667,
+        b'F' => 611,
+        b'G' => 778,
+        b'H' => 722,
+        b'I' => 278,
+        b'J' => 500,
+        b'K' => 667,
+        b'L' => 556,
+        b'M' => 833,
+        b'N' => 722,
+        b'O' => 778,
+        b'P' => 667,
+        b'Q' => 778,
+        b'R' => 722,
+        b'S' => 667,
+        b'T' => 611,
+        b'U' => 722,
+        b'V' => 667,
+        b'W' => 944,
+        b'X' | b'Y' => 667,
+        b'Z' => 611,
+        b'[' | b'\\' | b']' => 278,
+        b'^' => 469,
+        b'_' => 556,
+        b'`' => 333,
+        b'a' | b'b' => 556,
+        b'c' => 500,
+        b'd' | b'e' => 556,
+        b'f' => 278,
+        b'g' | b'h' => 556,
+        b'i' | b'j' => 222,
+        b'k' => 500,
+        b'l' => 222,
+        b'm' => 833,
+        b'n' | b'o' | b'p' | b'q' => 556,
+        b'r' => 333,
+        b's' => 500,
+        b't' => 278,
+        b'u' => 556,
+        b'v' => 500,
+        b'w' => 722,
+        b'x' | b'y' | b'z' => 500,
+        b'{' | b'}' => 334,
+        b'|' => 260,
+        b'~' => 541,
+        _ => 556,
+    }
+}
+
+/// Advance width of `bytes` in thousandths of an em (Helvetica AFM).
+fn removed_width_thousandths(bytes: &[u8]) -> f64 {
+    bytes.iter().map(|&b| f64::from(helvetica_width(b))).sum()
+}
+
+/// Rewrite one text-showing op with the given concatenated-byte
+/// ranges removed, preserving the advance width of the removed text
+/// as `TJ` adjustments so following text keeps its position (in a
+/// proportional font, blanking to spaces would narrow the line and
+/// slide trailing text left under the paint rect).
+///
+/// Kept segments become `TJ` string parts; between segments across a
+/// removed range a single integer adjustment is emitted whose
+/// displacement (negative integer = advance, in thousandths of an
+/// em) equals the removed glyph widths plus any original `TJ`
+/// adjustments that fell inside the removed range. Original `TJ`
+/// numbers inside kept regions are preserved verbatim. `'` expands
+/// to `T*` + `TJ`; `"` expands to `Tw`/`Tc` + `T*` + `TJ`.
+fn transform_showing_op(op: &Operation, ranges_in: &[(usize, usize)]) -> Vec<Operation> {
+    // Sort and merge overlapping/adjacent ranges.
+    let mut ranges: Vec<(usize, usize)> = ranges_in.to_vec();
+    ranges.sort_unstable();
+    let mut merged: Vec<(usize, usize)> = Vec::with_capacity(ranges.len());
+    for range in ranges {
+        match merged.last_mut() {
+            Some(last) if range.0 <= last.1 => last.1 = last.1.max(range.1),
+            _ => merged.push(range),
         }
-        Object::Array(parts) => {
-            let mut offset = 0usize;
-            for part in parts.iter_mut() {
-                if let Object::String(bytes, _) = part {
-                    let part_start = offset;
-                    let part_end = offset + bytes.len();
-                    for &(start, end) in ranges {
-                        let lo = start.max(part_start);
-                        let hi = end.min(part_end);
-                        if lo < hi {
-                            for byte in bytes.iter_mut().take(hi - part_start).skip(lo - part_start)
-                            {
-                                *byte = b' ';
-                            }
-                        }
+    }
+
+    // Flatten the operand into items in show order: string runs
+    // (bytes + format) and TJ numbers (the whole object preserved).
+    enum Item {
+        Str(Vec<u8>, lopdf::StringFormat),
+        Num(Object),
+    }
+    let mut items: Vec<Item> = Vec::new();
+    if op.operator == "TJ" {
+        if let Some(Object::Array(parts)) = op.operands.first() {
+            for part in parts {
+                match part {
+                    Object::String(bytes, fmt) => {
+                        items.push(Item::Str(bytes.clone(), *fmt));
                     }
-                    offset = part_end;
+                    Object::Integer(_) | Object::Real(_) => {
+                        items.push(Item::Num(part.clone()));
+                    }
+                    _ => {}
                 }
             }
         }
-        _ => {}
+    } else if let Some(Object::String(bytes, fmt)) = op.operands.get(blank_operand_index(op)) {
+        items.push(Item::Str(bytes.clone(), *fmt));
+    }
+
+    let empty_string = || Object::String(Vec::new(), lopdf::StringFormat::Literal);
+    let mut parts: Vec<Object> = Vec::new();
+    // Advance (thousandths of an em) owed to the next kept segment
+    // because text was removed before it.
+    let mut pending: Option<f64> = None;
+    let mut offset = 0usize;
+    let flush_pending = |parts: &mut Vec<Object>, pending: &mut Option<f64>| {
+        if let Some(advance) = pending.take() {
+            if parts.is_empty() {
+                parts.push(empty_string());
+            }
+            parts.push(Object::Integer((-advance).round() as i64));
+        }
+    };
+    for item in &items {
+        match item {
+            Item::Num(obj) => {
+                // Displacement of a TJ number is -num thousandths.
+                let in_or_adjacent_blank = merged.iter().any(|&(s, e)| offset >= s && offset <= e);
+                if pending.is_some() || in_or_adjacent_blank {
+                    *pending.get_or_insert(0.0) += -num(obj);
+                } else {
+                    parts.push(obj.clone());
+                }
+            }
+            Item::Str(bytes, fmt) => {
+                let seg_start = offset;
+                let seg_end = offset + bytes.len();
+                let mut cursor = seg_start;
+                for &(rs, re) in &merged {
+                    if re <= seg_start || rs >= seg_end {
+                        continue;
+                    }
+                    if rs > cursor {
+                        flush_pending(&mut parts, &mut pending);
+                        parts.push(Object::String(
+                            bytes[cursor - seg_start..rs - seg_start].to_vec(),
+                            *fmt,
+                        ));
+                    }
+                    let blank_lo = rs.max(seg_start);
+                    let blank_hi = re.min(seg_end);
+                    if blank_lo < blank_hi {
+                        let removed = &bytes[blank_lo - seg_start..blank_hi - seg_start];
+                        *pending.get_or_insert(0.0) += removed_width_thousandths(removed);
+                    }
+                    cursor = cursor.max(re.min(seg_end));
+                }
+                if cursor < seg_end {
+                    flush_pending(&mut parts, &mut pending);
+                    parts.push(Object::String(bytes[cursor - seg_start..].to_vec(), *fmt));
+                }
+                offset = seg_end;
+            }
+        }
+    }
+    if pending.is_some() {
+        // Trailing removal (or whole-string removal): bracket the
+        // adjustment with empty strings so the advance still applies.
+        if parts.is_empty() {
+            parts.push(empty_string());
+        }
+        flush_pending(&mut parts, &mut pending);
+        parts.push(empty_string());
+    }
+
+    let tj_op = Operation::new("TJ", vec![Object::Array(parts)]);
+    match op.operator.as_str() {
+        "'" => vec![Operation::new("T*", Vec::new()), tj_op],
+        "\"" => {
+            let mut ops = Vec::with_capacity(4);
+            if let Some(aw) = op.operands.first() {
+                ops.push(Operation::new("Tw", vec![aw.clone()]));
+            }
+            if let Some(ac) = op.operands.get(1) {
+                ops.push(Operation::new("Tc", vec![ac.clone()]));
+            }
+            ops.push(Operation::new("T*", Vec::new()));
+            ops.push(tj_op);
+            ops
+        }
+        _ => vec![tj_op],
     }
 }
 
@@ -1276,6 +1595,362 @@ mod tests {
         let err =
             replace_text(&src, &out, &[rule("DRAFT", "FINAL")], Some("9")).expect_err("bad page");
         assert!(err.to_string().contains('9'), "{err}");
+        let _ = std::fs::remove_file(&src);
+        let _ = std::fs::remove_file(&out);
+    }
+
+    // --- 0.4.1 fix B reproduction fixtures (built inline, not via core) ---
+
+    fn span_texts(path: &Path) -> Vec<String> {
+        let bytes = std::fs::read(path).expect("read output");
+        let pages = razorpdf_core::extractor::extract_document(&bytes, &path.to_string_lossy())
+            .expect("extract output");
+        pages
+            .iter()
+            .flat_map(|p| p.spans.iter().map(|s| s.text.clone()))
+            .collect()
+    }
+
+    fn build_custom_pdf(
+        content: &[u8],
+        media_box: Option<[i64; 4]>,
+        inherited_box: bool,
+    ) -> Vec<u8> {
+        let mut doc = lopdf::Document::with_version("1.7");
+        let mut font = lopdf::Dictionary::new();
+        font.set("Type", Object::Name(b"Font".to_vec()));
+        font.set("Subtype", Object::Name(b"Type1".to_vec()));
+        font.set("BaseFont", Object::Name(b"Helvetica".to_vec()));
+        let font_id = doc.add_object(Object::Dictionary(font));
+        let mut font_map = lopdf::Dictionary::new();
+        font_map.set("F1", Object::Reference(font_id));
+        let mut resources = lopdf::Dictionary::new();
+        resources.set("Font", Object::Dictionary(font_map));
+
+        let content_id = doc.add_object(Object::Stream(lopdf::Stream::new(
+            lopdf::Dictionary::new(),
+            content.to_vec(),
+        )));
+
+        let mut pages_node = lopdf::Dictionary::new();
+        pages_node.set("Type", Object::Name(b"Pages".to_vec()));
+        pages_node.set("Count", Object::Integer(1));
+        if inherited_box {
+            if let Some(b) = media_box {
+                pages_node.set(
+                    "MediaBox",
+                    Object::Array(b.iter().map(|v| Object::Integer(*v)).collect()),
+                );
+            }
+        }
+        let pages_id = doc.add_object(Object::Dictionary(pages_node));
+
+        let mut page = lopdf::Dictionary::new();
+        page.set("Type", Object::Name(b"Page".to_vec()));
+        page.set("Parent", Object::Reference(pages_id));
+        page.set("Contents", Object::Reference(content_id));
+        page.set("Resources", Object::Dictionary(resources));
+        if !inherited_box {
+            let b = media_box.unwrap_or([0, 0, 612, 792]);
+            page.set(
+                "MediaBox",
+                Object::Array(b.iter().map(|v| Object::Integer(*v)).collect()),
+            );
+        }
+        let page_id = doc.add_object(Object::Dictionary(page));
+        if let Ok(Object::Dictionary(node)) = doc.get_object_mut(pages_id) {
+            node.set("Kids", Object::Array(vec![Object::Reference(page_id)]));
+        }
+        let mut catalog = lopdf::Dictionary::new();
+        catalog.set("Type", Object::Name(b"Catalog".to_vec()));
+        catalog.set("Pages", Object::Reference(pages_id));
+        let catalog_id = doc.add_object(Object::Dictionary(catalog));
+        doc.trailer.set("Root", Object::Reference(catalog_id));
+        let mut buf = Vec::new();
+        doc.save_to(&mut buf).expect("build custom pdf");
+        buf
+    }
+
+    fn all_page_content(path: &Path) -> Vec<u8> {
+        let doc = lopdf::Document::load(path).expect("reload output");
+        let page_id = *doc.get_pages().get(&1).expect("page 1");
+        let mut out = Vec::new();
+        let collect = |obj: &Object, out: &mut Vec<u8>| match obj {
+            Object::Reference(id) => {
+                if let Ok(Object::Stream(s)) = doc.get_object(*id) {
+                    out.extend_from_slice(&s.decompressed_content().expect("decompress"));
+                    out.push(b'\n');
+                }
+            }
+            Object::Stream(s) => {
+                out.extend_from_slice(&s.decompressed_content().expect("decompress"));
+                out.push(b'\n');
+            }
+            Object::Array(items) => {
+                for item in items {
+                    if let Object::Reference(id) = item {
+                        if let Ok(Object::Stream(s)) = doc.get_object(*id) {
+                            out.extend_from_slice(&s.decompressed_content().expect("decompress"));
+                            out.push(b'\n');
+                        }
+                    }
+                }
+            }
+            _ => {}
+        };
+        let contents = doc
+            .get_dictionary(page_id)
+            .expect("page dict")
+            .get(b"Contents")
+            .expect("contents")
+            .clone();
+        collect(&contents, &mut out);
+        out
+    }
+
+    fn tm_before_text(path: &Path, needle: &[u8]) -> (f64, f64) {
+        let bytes = all_page_content(path);
+        let content = Content::decode_strict(&bytes).expect("decode output content");
+        let mut tm = [0.0_f64; 6];
+        for op in &content.operations {
+            if op.operator == "Tm" && op.operands.len() >= 6 {
+                for (i, o) in op.operands.iter().enumerate() {
+                    tm[i] = num(o);
+                }
+            }
+            if (op.operator == "Tj" || op.operator == "TJ") && !shown_bytes(op).is_empty() {
+                let shown = shown_bytes(op);
+                if shown.windows(needle.len()).any(|w| w == needle) {
+                    return (tm[4], tm[5]);
+                }
+            }
+        }
+        panic!("no shown text containing {needle:?} in output content");
+    }
+
+    #[test]
+    fn five_identical_lines_each_claims_its_own_occurrence() {
+        // D3: same word at same x on 5 consecutive lines (12pt, 14.4pt
+        // leading). Each candidate must claim its NEAREST hit; a
+        // first-hit-within-tolerance locator blanks row 1 for row 2
+        // and leaves row 2's text extractable under the paint rect.
+        let mut content = String::new();
+        for i in 0..5 {
+            let y_top = 100.0 + f64::from(i) * 14.4;
+            let baseline = 792.0 - y_top - 12.0;
+            content.push_str(&format!(
+                "BT /F1 12 Tf 1 0 0 1 72 {baseline:.2} Tm (DRAFT line{i}) Tj ET\n"
+            ));
+        }
+        let src = write_pdf("d3-src", &build_custom_pdf(content.as_bytes(), None, false));
+        let before = span_texts(&src);
+        assert_eq!(before.len(), 5, "fixture spans: {before:?}");
+        assert!(before.iter().all(|s| s.contains("DRAFT")), "{before:?}");
+        let out = temp_path("d3-out");
+        let report = replace_text(&src, &out, &[rule("DRAFT", "FINAL")], None).expect("replace");
+        assert_eq!(report.replaced.len(), 5, "{report:?}");
+        assert!(report.skipped.is_empty(), "{report:?}");
+        let after = span_texts(&out);
+        assert!(
+            after.iter().all(|s| !s.contains("DRAFT")),
+            "no original DRAFT may remain extractable: {after:?}"
+        );
+        for i in 0..5 {
+            assert!(
+                after
+                    .iter()
+                    .filter(|s| s.contains(&format!("line{i}")))
+                    .count()
+                    == 1,
+                "line{i} suffix must survive exactly once: {after:?}"
+            );
+        }
+        assert!(
+            after.iter().filter(|s| s.contains("FINAL")).count() >= 5,
+            "drawn FINAL replacements missing: {after:?}"
+        );
+        let _ = std::fs::remove_file(&src);
+        let _ = std::fs::remove_file(&out);
+    }
+
+    #[test]
+    fn inline_image_streams_are_skipped_intact() {
+        // D4: both an unfiltered inline image (lopdf re-encodes it as a
+        // stream object) and a filtered one (lopdf drops it to a bare
+        // `BI`) must survive: the page is skipped with a reason and the
+        // original content is byte-preserved, not corrupted.
+        let text_op = b"BT /F1 14 Tf 1 0 0 1 72 652 Tm (Status: DRAFT) Tj ET\n";
+        let mut unfiltered: Vec<u8> = Vec::new();
+        unfiltered.extend_from_slice(b"q 100 0 0 100 72 500 cm BI /W 2 /H 2 /CS /RGB /BPC 8\nID\n");
+        unfiltered.extend_from_slice(&[1_u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
+        unfiltered.extend_from_slice(b"\nEI Q\n");
+        unfiltered.extend_from_slice(text_op);
+
+        let mut filtered: Vec<u8> = Vec::new();
+        filtered.extend_from_slice(
+            b"q 100 0 0 100 72 500 cm BI /W 2 /H 2 /CS /RGB /BPC 8 /F /AHx\nID\n0102030405060708090A0B0C>\nEI Q\n",
+        );
+        filtered.extend_from_slice(text_op);
+
+        for (tag, content) in [("unfiltered", unfiltered), ("filtered", filtered)] {
+            let src = write_pdf(
+                &format!("d4-{tag}-src"),
+                &build_custom_pdf(&content, None, false),
+            );
+            assert!(
+                extracted(&src).contains("DRAFT"),
+                "{tag} fixture must extract DRAFT: {}",
+                extracted(&src)
+            );
+            let out = temp_path(&format!("d4-{tag}-out"));
+            let report =
+                replace_text(&src, &out, &[rule("DRAFT", "FINAL")], None).expect("replace");
+            assert!(report.replaced.is_empty(), "{tag}: {report:?}");
+            assert_eq!(report.skipped.len(), 1, "{tag}: {report:?}");
+            assert!(
+                report.skipped[0].reason.contains("inline image"),
+                "{tag}: {}",
+                report.skipped[0].reason
+            );
+            let bytes = all_page_content(&out);
+            assert!(
+                bytes.windows(2).any(|w| w == b"BI") && bytes.windows(2).any(|w| w == b"EI"),
+                "{tag}: inline image operators lost in output content: {:?}",
+                String::from_utf8_lossy(&bytes)
+            );
+            assert!(
+                bytes.windows(3).any(|w| w == b"/W "),
+                "{tag}: inline image dict lost: {:?}",
+                String::from_utf8_lossy(&bytes)
+            );
+            let text = extracted(&out);
+            assert!(text.contains("DRAFT"), "{tag}: original untouched: {text}");
+            let _ = std::fs::remove_file(&src);
+            let _ = std::fs::remove_file(&out);
+        }
+    }
+
+    #[test]
+    fn mid_line_replacement_preserves_trailing_position_via_tj() {
+        // D5: `(Status: DRAFT version 2)` at 14pt. Helvetica AFM widths
+        // (1000ths em, hand-derived): D=722 R=722 A=667 F=611 T=611,
+        // sum 3333. The blanked segment must become a TJ adjustment of
+        // -3333 (negative = advance) between the kept segments so
+        // "version" does not slide left under the rect (5 spaces would
+        // be only 1390 thousandths wide).
+        let content = b"BT /F1 14 Tf 1 0 0 1 72 652 Tm (Status: DRAFT version 2) Tj ET\n".to_vec();
+        let src = write_pdf("d5-src", &build_custom_pdf(&content, None, false));
+        assert!(extracted(&src).contains("DRAFT"));
+        let out = temp_path("d5-out");
+        let report = replace_text(&src, &out, &[rule("DRAFT", "FINAL")], None).expect("replace");
+        assert_eq!(report.replaced.len(), 1, "{report:?}");
+        let bytes = all_page_content(&out);
+        let parsed = Content::decode_strict(&bytes).expect("decode output content");
+        let mut found: Option<Vec<Object>> = None;
+        for op in &parsed.operations {
+            if op.operator == "TJ" {
+                let joined = shown_bytes(op);
+                if joined.windows(7).any(|w| w == b"version") {
+                    found = op.operands.first().and_then(|o| {
+                        if let Object::Array(parts) = o {
+                            Some(parts.clone())
+                        } else {
+                            None
+                        }
+                    });
+                }
+            }
+        }
+        let parts = found.expect("TJ op containing 'version' with preserved adjustment");
+        let rendered: Vec<String> = parts
+            .iter()
+            .map(|p| match p {
+                Object::String(b, _) => String::from_utf8_lossy(b).into_owned(),
+                Object::Integer(v) => format!("<{v}>"),
+                Object::Real(v) => format!("<{v}>"),
+                other => format!("<{other:?}>"),
+            })
+            .collect();
+        assert_eq!(
+            rendered,
+            vec![
+                "Status: ".to_string(),
+                "<-3333>".to_string(),
+                " version 2".to_string()
+            ],
+            "TJ parts must preserve the removed advance width"
+        );
+        let text = extracted(&out);
+        assert!(text.contains("version 2"), "{text}");
+        assert!(text.contains("Status:"), "{text}");
+        assert!(text.contains("FINAL"), "{text}");
+        assert!(!text.contains("DRAFT"), "{text}");
+        let _ = std::fs::remove_file(&src);
+        let _ = std::fs::remove_file(&out);
+    }
+
+    #[test]
+    fn non_zero_mediabox_origin_places_replacement_on_original_baseline() {
+        // D18: MediaBox [50 100 662 892] (origin x=50, top=892, height
+        // 792). Original baseline at PDF y=752, x=122 (=50+72). The
+        // drawn replacement Tm must be (122, 752), not (72, 652)-style
+        // origin-assuming coordinates. Inherited-box variant included.
+        for (tag, inherited) in [("direct", false), ("inherited", true)] {
+            let content = b"BT /F1 14 Tf 1 0 0 1 122 752 Tm (Status: DRAFT) Tj ET\n".to_vec();
+            let src = write_pdf(
+                &format!("d18-{tag}-src"),
+                &build_custom_pdf(&content, Some([50, 100, 662, 892]), inherited),
+            );
+            assert!(
+                extracted(&src).contains("DRAFT"),
+                "{tag} fixture must extract DRAFT: {}",
+                extracted(&src)
+            );
+            let out = temp_path(&format!("d18-{tag}-out"));
+            let report =
+                replace_text(&src, &out, &[rule("DRAFT", "FINAL")], None).expect("replace");
+            assert_eq!(report.replaced.len(), 1, "{tag}: {report:?}");
+            let (x, y) = tm_before_text(&out, b"FINAL");
+            // "DRAFT" starts after "Status: " (8 chars at the core
+            // 0.55*14 estimate = 61.6pt) from the line start at PDF
+            // x=122, so the replacement Tm x is 183.6, baseline 752.
+            assert!(
+                (x - 183.6).abs() < 0.5 && (y - 752.0).abs() < 0.5,
+                "{tag}: replacement Tm must map to DRAFT start (183.6, 752), got ({x}, {y})"
+            );
+            let (ox, oy) = tm_before_text(&out, b"Status:");
+            assert!(
+                (ox - 122.0).abs() < 0.5 && (oy - 752.0).abs() < 0.5,
+                "{tag}: original Tm changed unexpectedly ({ox}, {oy})"
+            );
+            assert!(
+                !extracted(&out).contains("DRAFT"),
+                "{tag}: {}",
+                extracted(&out)
+            );
+            let _ = std::fs::remove_file(&src);
+            let _ = std::fs::remove_file(&out);
+        }
+    }
+
+    #[test]
+    fn scaled_text_matrix_run_is_replaced_not_skipped() {
+        // D22: font size baked into Tm (`12 0 0 12 ...`, Tf 1) is
+        // positive axis-aligned scaling, not rotation.
+        let content = b"BT /F1 1 Tf 12 0 0 12 72 652 Tm (DRAFT) Tj ET\n".to_vec();
+        let src = write_pdf("d22-src", &build_custom_pdf(&content, None, false));
+        assert!(
+            extracted(&src).contains("DRAFT"),
+            "fixture must extract DRAFT: {}",
+            extracted(&src)
+        );
+        let out = temp_path("d22-out");
+        let report = replace_text(&src, &out, &[rule("DRAFT", "FINAL")], None).expect("replace");
+        assert_eq!(report.replaced.len(), 1, "{report:?}");
+        assert!(report.skipped.is_empty(), "{report:?}");
+        let text = extracted(&out);
+        assert!(text.contains("FINAL"), "{text}");
+        assert!(!text.contains("DRAFT"), "{text}");
         let _ = std::fs::remove_file(&src);
         let _ = std::fs::remove_file(&out);
     }
