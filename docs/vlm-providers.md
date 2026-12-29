@@ -40,6 +40,10 @@ RAZORPDF_OCR_LANG=deu razorpdf parse scan.pdf --ocr tesseract
 Python: `razorpdf.parse_file("scan.pdf", ocr="tesseract")`.
 MCP: `parse_pdf` gains an `ocr` property (`"none"` | `"tesseract"`).
 
+Limits: tesseract output is plain text only (no layout/heading recovery
+from OCR), and only installed language packs work (non-`eng` needs the
+corresponding `-l` language pack installed, e.g. `tesseract-ocr-deu`).
+
 Precedence and failure behaviour:
 
 - `--ocr tesseract` (or `ocr="tesseract"`) **wins over `--vlm-url` /

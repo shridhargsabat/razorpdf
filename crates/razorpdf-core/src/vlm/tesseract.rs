@@ -410,18 +410,32 @@ mod tests {
 
     /// Pre-fix this would hang ~5s (or forever); post-fix the child is
     /// killed at the configured timeout and the error names it. The
-    /// elapsed bound proves we did not wait out the fake's sleep.
+    /// elapsed bound is a secondary assert on top of the real proof:
+    /// the exec-form fake writes its own `$$` to a pidfile and then
+    /// `exec sleep 5` replaces the shell, so the pidfile pid IS the
+    /// spawned child (no grandchild to orphan/reparent to init).
+    /// Polling `/proc/<pid>` until it is gone proves the timeout
+    /// actually killed that child — removing `kill_on_drop` from
+    /// `run_tesseract_at` makes this test fail (the pid stays alive
+    /// for the rest of its 5s sleep), not merely return early.
     #[cfg(unix)]
     #[tokio::test]
     async fn timeout_kills_child_and_errors() {
-        let bin = fake_tesseract("slow", "#!/bin/sh\nsleep 5\n");
+        let pidfile = std::env::temp_dir().join(format!(
+            "razorpdf-ocr-fake-slowkill-{}-child.pid",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&pidfile);
+        let body = format!(
+            "#!/bin/sh\necho $$ > '{}'\nexec sleep 5\n",
+            pidfile.display()
+        );
+        let bin = fake_tesseract("slowkill", &body);
         let provider = TesseractProvider::new(bin.to_string_lossy(), "eng", 1);
         // Provider timeout floor is 1s; use a 1s provider against a 5s sleep.
         let started = std::time::Instant::now();
         let err = ocr_error(&provider, &req_with_uri(&white_png_uri())).await;
         let elapsed = started.elapsed();
-        let file = bin.parent().expect("parent").join("tesseract");
-        let _ = std::fs::remove_dir_all(file.parent().expect("dir"));
         assert!(
             matches!(err, OcrError::Timeout { .. }),
             "expected Timeout, got {err:?}"
@@ -430,6 +444,41 @@ mod tests {
         assert!(
             elapsed < Duration::from_secs(4),
             "timeout must kill the child well before its 5s sleep ends, took {elapsed:?}"
+        );
+        // The pidfile proves the fake actually ran and recorded the
+        // pid that `exec` turned into the sleep process.
+        assert!(
+            pidfile.exists(),
+            "exec-form fake must have written its pidfile before exec-ing sleep"
+        );
+        let pid_text = std::fs::read_to_string(&pidfile).expect("read child pidfile");
+        let pid: u32 = pid_text
+            .trim()
+            .parse()
+            .unwrap_or_else(|_| panic!("pidfile holds a pid, got {pid_text:?}"));
+        assert!(pid > 0, "child pid must be positive, got {pid}");
+        let proc_dir = std::path::PathBuf::from(format!("/proc/{pid}"));
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let mut child_gone = !proc_dir.exists();
+        while !child_gone && std::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            child_gone = !proc_dir.exists();
+        }
+        if !child_gone {
+            // Recorded already, so the assert below still fails on a
+            // `kill_on_drop` regression; just don't leave the 5s
+            // sleep orphaned behind for other tests/runs.
+            let _ = std::process::Command::new("kill")
+                .arg("-9")
+                .arg(pid.to_string())
+                .status();
+        }
+        let _ = std::fs::remove_dir_all(bin.parent().expect("parent"));
+        let _ = std::fs::remove_file(&pidfile);
+        assert!(
+            child_gone,
+            "tesseract child pid {pid} must be dead after the timeout \
+             (kill_on_drop), but /proc/{pid} still exists"
         );
     }
 
