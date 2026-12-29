@@ -12,7 +12,10 @@
 //!   resolve in the merged file. Annotations (links, widgets) are preserved
 //!   as-is from their source page.
 //! - `split` drops the document outline, because outline destinations may
-//!   point at pages that were removed.
+//!   point at pages that were removed. It likewise drops catalog entries
+//!   (`/StructTreeRoot`, `/OpenAction`, `/Dests`, `/Names`) and AcroForm
+//!   fields/annotations that reference removed pages, so no removed page
+//!   (or its content) is reachable from the output.
 //! - Encrypted inputs cannot be edited unless they open with an empty user
 //!   password; otherwise `merge`/`split`/`rotate` fail with
 //!   [`EditError::Encrypted`] saying to decrypt first (see [`decrypt`]).
@@ -20,7 +23,6 @@
 //! - Passwords are never included in errors returned by this crate.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -427,7 +429,15 @@ pub fn merge(inputs: &[PathBuf], out: &Path, bookmarks: bool) -> Result<MergeRep
     let mut first_pages: Vec<(String, ObjectId)> = Vec::with_capacity(inputs.len());
     let mut first_catalog: Option<Dictionary> = None;
 
-    for (index, source) in sources.iter().enumerate() {
+    for (index, source) in sources.iter_mut().enumerate() {
+        // Materialise page attributes inherited from the source page tree
+        // (`/Resources`, `/MediaBox`, `/CropBox`, `/Rotate`) onto each page
+        // before copying: the merged tree is flat, so anything left only on
+        // an ancestor would be lost when the page is re-parented below.
+        let source_page_ids: Vec<ObjectId> = source.get_pages().values().copied().collect();
+        for page_id in &source_page_ids {
+            materialise_inherited_page_attrs(source, *page_id);
+        }
         // Assign fresh ids for every source object, then remap references.
         let mut map: HashMap<ObjectId, ObjectId> = HashMap::with_capacity(source.objects.len());
         for old_id in source.objects.keys() {
@@ -531,6 +541,153 @@ fn strip_outlines(doc: &mut Document) {
         if let Ok(Object::Dictionary(catalog)) = doc.get_object_mut(catalog_id) {
             let _ = catalog.remove(b"Outlines");
             let _ = catalog.remove(b"Names");
+        }
+    }
+}
+
+/// Whether `obj` contains (at any depth) a reference to a removed object.
+fn object_references_any(obj: &Object, removed: &HashSet<ObjectId>, depth: usize) -> bool {
+    if depth > MAX_OBJECT_DEPTH {
+        return true;
+    }
+    match obj {
+        Object::Reference(id) => removed.contains(id),
+        Object::Array(items) => items
+            .iter()
+            .any(|item| object_references_any(item, removed, depth + 1)),
+        Object::Dictionary(dict) => dict
+            .iter()
+            .any(|(_, value)| object_references_any(value, removed, depth + 1)),
+        Object::Stream(stream) => stream
+            .dict
+            .iter()
+            .any(|(_, value)| object_references_any(value, removed, depth + 1)),
+        _ => false,
+    }
+}
+
+/// Clone `obj` with every reference to an object in `removed` scrubbed out:
+/// dictionary entries pointing at a removed object (and destination entries
+/// `/Dest`/`/D` that mention one anywhere) are dropped, removed references
+/// are filtered out of arrays, and a bare removed reference yields `None`.
+/// Depth-bounded so hostile nesting cannot overflow the stack.
+fn scrub_removed_refs(obj: &Object, removed: &HashSet<ObjectId>, depth: usize) -> Option<Object> {
+    if depth > MAX_OBJECT_DEPTH {
+        return None;
+    }
+    match obj {
+        Object::Reference(id) => {
+            if removed.contains(id) {
+                None
+            } else {
+                Some(obj.clone())
+            }
+        }
+        Object::Array(items) => Some(Object::Array(
+            items
+                .iter()
+                .filter_map(|item| scrub_removed_refs(item, removed, depth + 1))
+                .collect(),
+        )),
+        Object::Dictionary(dict) => {
+            Some(Object::Dictionary(scrub_dictionary(dict, removed, depth)?))
+        }
+        Object::Stream(stream) => Some(Object::Stream(lopdf::Stream::new(
+            scrub_dictionary(&stream.dict, removed, depth)?,
+            stream.content.clone(),
+        ))),
+        _ => Some(obj.clone()),
+    }
+}
+
+fn scrub_dictionary(
+    dict: &Dictionary,
+    removed: &HashSet<ObjectId>,
+    depth: usize,
+) -> Option<Dictionary> {
+    if depth > MAX_OBJECT_DEPTH {
+        return None;
+    }
+    let mut out = Dictionary::new();
+    for (key, value) in dict.iter() {
+        // A destination mentioning a removed page is invalid as a whole;
+        // dropping the filtered array would leave e.g. `[/Fit]` behind.
+        if (key.as_slice() == b"Dest" || key.as_slice() == b"D")
+            && object_references_any(value, removed, 0)
+        {
+            continue;
+        }
+        if let Some(scrubbed) = scrub_removed_refs(value, removed, depth + 1) {
+            out.set(key.clone(), scrubbed);
+        }
+    }
+    Some(out)
+}
+
+/// After rebuilding the kept page tree in [`split`], make sure nothing in
+/// the document can still reach a removed page: drop catalog entries that
+/// may point at removed pages (`/StructTreeRoot`, `/OpenAction`, `/Dests`,
+/// plus the outline/`/Names` handling of [`strip_outlines`]), scrub every
+/// remaining reference to a removed page (including AcroForm fields and
+/// widget annotations whose `/P` is a removed page, which are removed
+/// wholesale so their appearance streams are pruned too), and drop an
+/// `/AcroForm` left with no fields. The caller prunes unreachable objects,
+/// which then removes the removed pages and their content.
+fn strip_split_leftovers(doc: &mut Document, removed_pages: &HashSet<ObjectId>) {
+    strip_outlines(doc);
+    if removed_pages.is_empty() {
+        return;
+    }
+    // Fields/widgets anchored to a removed page (`/P` -> removed page) are
+    // removed as objects, not just unlinked: filtering them out of
+    // `/Fields`, `/Kids` and `/Annots` arrays makes them (and their
+    // appearance streams) unreachable for the caller's prune.
+    let mut removed: HashSet<ObjectId> = removed_pages.clone();
+    for (id, obj) in &doc.objects {
+        let dict = match obj {
+            Object::Dictionary(dict) => Some(dict),
+            Object::Stream(stream) => Some(&stream.dict),
+            _ => None,
+        };
+        if let Some(dict) = dict {
+            if let Ok(page_ref) = dict.get(b"P").and_then(Object::as_reference) {
+                if removed_pages.contains(&page_ref) {
+                    removed.insert(*id);
+                }
+            }
+        }
+    }
+    let catalog_id = doc.trailer.get(b"Root").and_then(Object::as_reference).ok();
+    if let Some(catalog_id) = catalog_id {
+        if let Ok(Object::Dictionary(catalog)) = doc.get_object_mut(catalog_id) {
+            let _ = catalog.remove(b"StructTreeRoot");
+            let _ = catalog.remove(b"OpenAction");
+            let _ = catalog.remove(b"Dests");
+        }
+    }
+    for obj in doc.objects.values_mut() {
+        *obj = scrub_removed_refs(obj, &removed, 0).unwrap_or(Object::Null);
+    }
+    // An AcroForm whose fields were all scrubbed away is dropped entirely.
+    if let Some(catalog_id) = catalog_id {
+        let acroform_empty = match doc.get_object(catalog_id) {
+            Ok(Object::Dictionary(catalog)) => match catalog.get(b"AcroForm") {
+                Err(_) => false,
+                Ok(acro_obj) => match resolve_dict(doc, acro_obj) {
+                    Some(acro) => match acro.get(b"Fields") {
+                        Err(_) => true,
+                        Ok(Object::Array(items)) => items.is_empty(),
+                        Ok(_) => false,
+                    },
+                    None => false,
+                },
+            },
+            _ => false,
+        };
+        if acroform_empty {
+            if let Ok(Object::Dictionary(catalog)) = doc.get_object_mut(catalog_id) {
+                let _ = catalog.remove(b"AcroForm");
+            }
         }
     }
 }
@@ -701,7 +858,10 @@ fn rebuild_page_tree_in_order(
 /// # Limits
 ///
 /// The document outline is dropped because its destinations may point at
-/// removed pages. Kept pages are emitted in the order requested by the
+/// removed pages, as are AcroForm fields, annotations and catalog entries
+/// (`/StructTreeRoot`, `/OpenAction`, `/Dests`) referencing removed pages,
+/// so no removed page remains reachable in the output. Kept pages are
+/// emitted in the order requested by the
 /// spec (so `2,1` puts page 2 first); duplicate pages are collapsed,
 /// keeping the first occurrence (see [`parse_page_range`]). Annotations on
 /// kept pages are preserved as-is.
@@ -726,7 +886,6 @@ pub fn split(
     if let Some(degrees) = rotate_degrees {
         apply_rotation(&mut doc, input, &pages, degrees)?;
     }
-    strip_outlines(&mut doc);
     // Rebuild the page tree with the kept pages in the requested order
     // (deleting unwanted pages would always leave ascending document
     // order, disagreeing with the report).
@@ -743,7 +902,16 @@ pub fn split(
             }
         }
     }
+    let removed_pages: HashSet<ObjectId> = page_map
+        .values()
+        .copied()
+        .filter(|id| !ordered_ids.contains(id))
+        .collect();
     rebuild_page_tree_in_order(&mut doc, input, &ordered_ids)?;
+    // Nothing may still reach a removed page (AcroForm fields, struct
+    // tree, open action, link destinations, ...); the prune below then
+    // drops the removed pages and their content streams for good.
+    strip_split_leftovers(&mut doc, &removed_pages);
     doc.prune_objects();
     doc.renumber_objects();
     save(&mut doc, out)?;
@@ -821,10 +989,10 @@ pub(crate) fn fmt_num(value: f64) -> String {
 pub(crate) fn winansi_byte(c: char) -> Option<u8> {
     let code = c as u32;
     if code < 128 {
-        return Some(match c {
-            '\r' | '\n' | '\t' => b' ',
-            _ => code as u8,
-        });
+        // WinAnsiEncoding maps the ASCII range to itself, including
+        // \t (0x09), \n (0x0A) and \r (0x0D): preserving them matters for
+        // multi-line field values, which must round-trip byte-for-byte.
+        return Some(code as u8);
     }
     if (160..=255).contains(&code) {
         return Some(code as u8);
@@ -892,15 +1060,17 @@ pub(crate) fn escape_pdf_literal(bytes: &[u8]) -> Vec<u8> {
 /// Encode a PDF text string object: literal ASCII/Latin-1 when every char
 /// is WinAnsi-representable as a single byte, else UTF-16BE with BOM as a
 /// hex string (the PDF-standard form every reader decodes correctly).
+///
+/// The literal branch stores the RAW WinAnsi bytes: lopdf's writer escapes
+/// `\`, `(` and `\r` itself when serialising a `Literal` string, so
+/// pre-escaping here (see [`escape_pdf_literal`], which is only correct for
+/// hand-built content streams) would double-escape the stored value.
 pub(crate) fn encode_pdf_text(text: &str) -> Object {
     if text.chars().all(|c| {
         let code = c as u32;
         code < 128 || (160..=255).contains(&code)
     }) {
-        Object::String(
-            escape_pdf_literal(&winansi_bytes(text)),
-            lopdf::StringFormat::Literal,
-        )
+        Object::String(winansi_bytes(text), lopdf::StringFormat::Literal)
     } else {
         let mut bytes = vec![0xFE, 0xFF];
         for unit in text.encode_utf16() {
@@ -1006,53 +1176,150 @@ pub(crate) fn get_page_resource(
     sub.get(name).ok().cloned()
 }
 
-/// Accumulate the current `/Contents` of a page as reference objects.
-pub(crate) fn page_content_refs(doc: &Document, page_id: ObjectId) -> Vec<Object> {
-    let Ok(dict) = doc.get_dictionary(page_id) else {
-        return Vec::new();
-    };
-    match dict.get(b"Contents") {
-        Ok(Object::Array(items)) => items.clone(),
-        Ok(Object::Reference(id)) => vec![Object::Reference(*id)],
-        Ok(Object::Stream(_)) => Vec::new(),
-        _ => Vec::new(),
+/// Flatten a `/Contents` value into stream references (used by
+/// [`add_page_content`]): indirect references to arrays are resolved and
+/// spliced recursively (depth-bounded), and inline stream objects
+/// (top-level or inside an array) are materialised into their own objects
+/// so nothing is lost and no array-of-reference-to-array is ever built.
+fn expand_content_refs(doc: &mut Document, obj: &Object, out: &mut Vec<Object>, depth: usize) {
+    if depth > MAX_OBJECT_DEPTH {
+        return;
+    }
+    match obj {
+        Object::Reference(id) => match doc.get_object(*id).cloned() {
+            Ok(Object::Array(items)) => {
+                for item in &items {
+                    expand_content_refs(doc, item, out, depth + 1);
+                }
+            }
+            _ => out.push(Object::Reference(*id)),
+        },
+        Object::Array(items) => {
+            let items = items.clone();
+            for item in &items {
+                expand_content_refs(doc, item, out, depth + 1);
+            }
+        }
+        Object::Stream(_) => {
+            let stream_obj = obj.clone();
+            let id = doc.add_object(stream_obj);
+            out.push(Object::Reference(id));
+        }
+        _ => {}
     }
 }
 
+/// Wrap the original page content streams in `q … Q` IN PLACE: prepend
+/// `q` to the first original stream and append `Q` to the last (the same
+/// stream when there is only one). Returns false — leaving `doc`
+/// untouched — when any of those streams cannot be decompressed (e.g. an
+/// exotic filter), so the caller can fall back to separate `q`/`Q`
+/// stream objects. Wrapping in place adds no objects; a stream shared by
+/// several pages simply accumulates balanced extra `q`/`Q` pairs, which
+/// is harmless for every page that uses it.
+fn wrap_original_content_in_place(doc: &mut Document, original: &[Object]) -> bool {
+    let first_id = original.first().and_then(|obj| obj.as_reference().ok());
+    let last_id = original.last().and_then(|obj| obj.as_reference().ok());
+    let (Some(first_id), Some(last_id)) = (first_id, last_id) else {
+        return false;
+    };
+    let plain_of = |doc: &Document, id: ObjectId| -> Option<Vec<u8>> {
+        match doc.get_object(id) {
+            Ok(Object::Stream(stream)) => stream.decompressed_content().ok(),
+            _ => None,
+        }
+    };
+    let first_plain = plain_of(doc, first_id);
+    let last_plain = plain_of(doc, last_id);
+    let (Some(first_plain), Some(last_plain)) = (first_plain, last_plain) else {
+        return false;
+    };
+    let set_plain = |doc: &mut Document, id: ObjectId, content: Vec<u8>| {
+        if let Ok(Object::Stream(stream)) = doc.get_object_mut(id) {
+            stream.set_plain_content(content);
+        }
+    };
+    if first_id == last_id {
+        let mut content = b"q\n".to_vec();
+        content.extend_from_slice(&first_plain);
+        if !first_plain.ends_with(b"\n") {
+            content.push(b'\n');
+        }
+        content.extend_from_slice(b"Q\n");
+        set_plain(doc, first_id, content);
+    } else {
+        let mut first_content = b"q\n".to_vec();
+        first_content.extend_from_slice(&first_plain);
+        set_plain(doc, first_id, first_content);
+        let mut last_content = last_plain;
+        if !last_content.ends_with(b"\n") {
+            last_content.push(b'\n');
+        }
+        last_content.extend_from_slice(b"Q\n");
+        set_plain(doc, last_id, last_content);
+    }
+    true
+}
+
 /// Append (or prepend) a new content stream to a page, turning `/Contents`
-/// into an array when needed. Inline-stream `/Contents` is materialised
-/// into its own object first so nothing is lost.
+/// into a flat array of stream references when needed.
+///
+/// The page's original content is wrapped in `q … Q` so any unbalanced
+/// graphics state it leaves behind (a stray `cm`, flip or scale) cannot
+/// displace or rescale the appended/prepended overlay. A `/Contents` that
+/// is an indirect reference to an array is resolved and spliced flat, and
+/// inline-stream contents are materialised into their own objects first so
+/// nothing is lost.
 pub(crate) fn add_page_content(
     doc: &mut Document,
     page_id: ObjectId,
     content: Vec<u8>,
     prepend: bool,
 ) -> ObjectId {
-    let stream_id = add_stream_object(doc, Dictionary::new(), content);
-    let inline_id = doc
+    // Snapshot the original contents first (cloned), then flatten them
+    // into stream references with any inline streams materialised.
+    let contents_obj = doc
         .get_dictionary(page_id)
         .ok()
-        .and_then(|dict| dict.get(b"Contents").ok().cloned())
-        .and_then(|obj| match obj {
-            Object::Stream(stream) => Some(doc.add_object(Object::Stream(stream))),
-            _ => None,
-        });
-    let mut refs = page_content_refs(doc, page_id);
+        .and_then(|dict| dict.get(b"Contents").ok().cloned());
+    let mut original: Vec<Object> = Vec::new();
+    if let Some(obj) = &contents_obj {
+        expand_content_refs(doc, obj, &mut original, 0);
+    }
+    let stream_id = add_stream_object(doc, Dictionary::new(), content);
     let new_ref = Object::Reference(stream_id);
-    if prepend {
-        refs.insert(0, new_ref);
-    } else {
-        refs.push(new_ref);
-    }
-    if let Some(inline_id) = inline_id {
+    let refs = if original.is_empty() {
+        vec![new_ref]
+    } else if wrap_original_content_in_place(doc, &original) {
+        // `q`/`Q` are now inside the first/last original streams; the
+        // overlay sits outside the wrapped range on its prepend/append side.
+        let mut refs = Vec::with_capacity(original.len() + 1);
         if prepend {
-            refs.insert(1, Object::Reference(inline_id));
-        } else if refs.len() > 1 {
-            refs.insert(refs.len() - 1, Object::Reference(inline_id));
+            refs.push(new_ref);
+            refs.extend(original);
         } else {
-            refs.push(Object::Reference(inline_id));
+            refs.extend(original);
+            refs.push(new_ref);
         }
-    }
+        refs
+    } else {
+        // Fallback (undecompressible original stream): separate q/Q streams.
+        let q_id = add_stream_object(doc, Dictionary::new(), b"q\n".to_vec());
+        let big_q_id = add_stream_object(doc, Dictionary::new(), b"Q\n".to_vec());
+        let mut refs = Vec::with_capacity(original.len() + 3);
+        if prepend {
+            refs.push(new_ref);
+            refs.push(Object::Reference(q_id));
+            refs.extend(original);
+            refs.push(Object::Reference(big_q_id));
+        } else {
+            refs.push(Object::Reference(q_id));
+            refs.extend(original);
+            refs.push(Object::Reference(big_q_id));
+            refs.push(new_ref);
+        }
+        refs
+    };
     if let Ok(page) = doc.get_dictionary_mut(page_id) {
         page.set("Contents", Object::Array(refs));
     }
@@ -1131,32 +1398,24 @@ pub(crate) fn rect_from_object(doc: &Document, obj: &Object) -> Option<[f64; 4]>
     Some(out)
 }
 
-/// Fill `buf` with cryptographically random bytes.
+/// Fill `buf` with cryptographically random bytes from the OS RNG.
 ///
-/// On Unix this reads `/dev/urandom` (present on Linux and macOS); other
-/// platforms return an encryption error rather than a weak key.
+/// Uses the `getrandom` crate, which is backed by the platform CSPRNG on
+/// every supported OS (Linux/macOS via the kernel, Windows via BCrypt) —
+/// unlike a `/dev/urandom` read, this works on Windows too, so `encrypt`
+/// does not silently fail there.
 fn random_bytes(path: &Path, buf: &mut [u8]) -> Result<(), EditError> {
-    #[cfg(unix)]
-    {
-        let mut file = std::fs::File::open("/dev/urandom").map_err(|e| EditError::Encrypt {
-            path: path.to_path_buf(),
-            reason: format!("cannot open /dev/urandom: {e}"),
-        })?;
-        file.read_exact(buf).map_err(|e| EditError::Encrypt {
-            path: path.to_path_buf(),
-            reason: format!("cannot read /dev/urandom: {e}"),
-        })?;
-        Ok(())
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = buf;
-        Err(EditError::Encrypt {
-            path: path.to_path_buf(),
-            reason: "random key generation is only supported on Unix (via /dev/urandom)"
-                .to_string(),
-        })
-    }
+    getrandom::fill(buf).map_err(|e| EditError::Encrypt {
+        path: path.to_path_buf(),
+        reason: format!("cannot generate a random encryption key: {e}"),
+    })
+}
+
+/// A fresh random 32-byte AES-256 file key (see [`random_bytes`]).
+fn random_key(path: &Path) -> Result<[u8; 32], EditError> {
+    let mut key = [0u8; 32];
+    random_bytes(path, &mut key)?;
+    Ok(key)
 }
 
 /// Encrypt `input` into `out` with AES-256 (PDF V5, `Permissions::all()`),
@@ -1187,8 +1446,7 @@ pub fn encrypt(
             reason: "document is already encrypted".to_string(),
         });
     }
-    let mut file_key = [0u8; 32];
-    random_bytes(input, &mut file_key)?;
+    let file_key = random_key(input)?;
     let crypt_filter: Arc<dyn CryptFilter> = Arc::new(Aes256CryptFilter);
     let mut crypt_filters: BTreeMap<Vec<u8>, Arc<dyn CryptFilter>> = BTreeMap::new();
     crypt_filters.insert(b"StdCF".to_vec(), crypt_filter);
@@ -1213,6 +1471,17 @@ pub fn encrypt(
     save(&mut doc, out)
 }
 
+/// Whether a lopdf load error is a genuine password/authentication
+/// failure (wrong password), as opposed to a corrupt file, an I/O error,
+/// or an unsupported/malformed encryption dictionary.
+fn is_password_failure(e: &lopdf::Error) -> bool {
+    matches!(e, lopdf::Error::InvalidPassword)
+        || matches!(
+            e,
+            lopdf::Error::Decryption(lopdf::encryption::DecryptionError::IncorrectPassword)
+        )
+}
+
 /// Decrypt `input` into `out` using `password` (user or owner password).
 ///
 /// A wrong password is an [`EditError::Decrypt`], never a panic, and the
@@ -1230,19 +1499,19 @@ pub fn decrypt(input: &Path, out: &Path, password: &str) -> Result<(), EditError
     let mut doc = match loaded {
         Ok(doc) => doc,
         Err(e) => {
-            // Distinguish a wrong password (encrypted input) from a plain
-            // parse failure by looking for the /Encrypt marker in the raw
-            // trailer bytes (the trailer is never encrypted).
-            let encrypted = std::fs::read(input)
-                .map(|bytes| bytes.windows(8).any(|w| w == b"/Encrypt"))
-                .unwrap_or(false);
+            // Only a genuine authentication failure is reported as an
+            // incorrect password. Any other load failure (corrupt/truncated
+            // file, I/O error, unsupported encryption scheme, ...) surfaces
+            // its real cause — presence of an `/Encrypt` marker in the file
+            // does not make every failure a password problem.
+            let reason = if is_password_failure(&e) {
+                "incorrect password".to_string()
+            } else {
+                e.to_string()
+            };
             return Err(EditError::Decrypt {
                 path: input.to_path_buf(),
-                reason: if encrypted {
-                    "incorrect password".to_string()
-                } else {
-                    e.to_string()
-                },
+                reason,
             });
         }
     };
@@ -1261,7 +1530,7 @@ pub fn decrypt(input: &Path, out: &Path, password: &str) -> Result<(), EditError
     if doc.get_pages().is_empty() {
         return Err(EditError::Decrypt {
             path: input.to_path_buf(),
-            reason: "incorrect password".to_string(),
+            reason: "decrypted document has no pages".to_string(),
         });
     }
     save(&mut doc, out)
@@ -1708,5 +1977,717 @@ mod tests {
         assert_eq!(winansi_bytes("A—B"), b"A\x97B");
         assert_eq!(winansi_bytes("é"), vec![0xE9]);
         assert_eq!(winansi_bytes("中"), b"?");
+    }
+
+    // ---- 0.4.1 fix A regression tests (D1, D2, D6, D13, D14, D33) ----
+
+    fn minimal_font(doc: &mut Document) -> ObjectId {
+        let mut font = Dictionary::new();
+        font.set("Type", Object::Name(b"Font".to_vec()));
+        font.set("Subtype", Object::Name(b"Type1".to_vec()));
+        font.set("BaseFont", Object::Name(b"Helvetica".to_vec()));
+        font.set("Encoding", Object::Name(b"WinAnsiEncoding".to_vec()));
+        doc.add_object(Object::Dictionary(font))
+    }
+
+    fn mediabox(w: i64, h: i64) -> Object {
+        Object::Array(vec![
+            Object::Integer(0),
+            Object::Integer(0),
+            Object::Integer(w),
+            Object::Integer(h),
+        ])
+    }
+
+    fn text_page(doc: &mut Document, font_id: ObjectId, parent: ObjectId, label: &str) -> ObjectId {
+        let content_id = add_stream_object(
+            doc,
+            Dictionary::new(),
+            format!("BT /F1 11 Tf 72 700 Td ({label}) Tj ET\n").into_bytes(),
+        );
+        let mut fonts = Dictionary::new();
+        fonts.set("F1", Object::Reference(font_id));
+        let mut resources = Dictionary::new();
+        resources.set("Font", Object::Dictionary(fonts));
+        let mut page = Dictionary::new();
+        page.set("Type", Object::Name(b"Page".to_vec()));
+        page.set("Parent", Object::Reference(parent));
+        page.set("MediaBox", mediabox(612, 792));
+        page.set("Contents", Object::Reference(content_id));
+        page.set("Resources", Object::Dictionary(resources));
+        doc.add_object(Object::Dictionary(page))
+    }
+
+    fn finish_doc(
+        doc: &mut Document,
+        pages_id: ObjectId,
+        page_ids: &[ObjectId],
+        catalog_extra: &[(&str, Object)],
+        tag: &str,
+    ) -> PathBuf {
+        if let Ok(Object::Dictionary(pages)) = doc.get_object_mut(pages_id) {
+            pages.set(
+                "Kids",
+                Object::Array(page_ids.iter().map(|id| Object::Reference(*id)).collect()),
+            );
+            pages.set("Count", Object::Integer(page_ids.len() as i64));
+        }
+        let mut catalog = Dictionary::new();
+        catalog.set("Type", Object::Name(b"Catalog".to_vec()));
+        catalog.set("Pages", Object::Reference(pages_id));
+        for (key, value) in catalog_extra {
+            catalog.set(*key, value.clone());
+        }
+        let catalog_id = doc.add_object(Object::Dictionary(catalog));
+        doc.trailer.set("Root", Object::Reference(catalog_id));
+        let path = temp_path(tag);
+        doc.save(&path).expect("write fixture");
+        path
+    }
+
+    fn collect_references(obj: &Object, out: &mut Vec<ObjectId>) {
+        match obj {
+            Object::Reference(id) => out.push(*id),
+            Object::Array(items) => {
+                for item in items {
+                    collect_references(item, out);
+                }
+            }
+            Object::Dictionary(dict) => {
+                for (_, value) in dict.iter() {
+                    collect_references(value, out);
+                }
+            }
+            Object::Stream(stream) => {
+                for (_, value) in stream.dict.iter() {
+                    collect_references(value, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn object_contains_marker(obj: &Object, marker: &[u8]) -> bool {
+        match obj {
+            Object::String(bytes, _) => bytes.windows(marker.len()).any(|w| w == marker),
+            Object::Array(items) => items.iter().any(|i| object_contains_marker(i, marker)),
+            Object::Dictionary(dict) => dict.iter().any(|(_, v)| object_contains_marker(v, marker)),
+            Object::Stream(stream) => {
+                let content = stream
+                    .decompressed_content()
+                    .unwrap_or_else(|_| stream.content.clone());
+                content.windows(marker.len()).any(|w| w == marker)
+                    || stream
+                        .dict
+                        .iter()
+                        .any(|(_, v)| object_contains_marker(v, marker))
+            }
+            _ => false,
+        }
+    }
+
+    fn ordered_page_contents(doc: &Document, page_id: ObjectId) -> Vec<String> {
+        let dict = doc.get_dictionary(page_id).expect("page dict");
+        let contents = dict.get(b"Contents").expect("contents").clone();
+        let refs: Vec<Object> = match &contents {
+            Object::Array(items) => items.clone(),
+            other => vec![other.clone()],
+        };
+        let mut out = Vec::new();
+        for item in &refs {
+            if let Ok(id) = item.as_reference() {
+                if let Ok(Object::Stream(stream)) = doc.get_object(id) {
+                    out.push(
+                        String::from_utf8_lossy(
+                            &stream
+                                .decompressed_content()
+                                .unwrap_or_else(|_| stream.content.clone()),
+                        )
+                        .into_owned(),
+                    );
+                    continue;
+                }
+            }
+            out.push(String::new());
+        }
+        out
+    }
+
+    #[test]
+    fn merge_materialises_inherited_page_attrs_d1() {
+        let mut doc = Document::with_version("1.7");
+        let font_id = minimal_font(&mut doc);
+        let content_id = add_stream_object(
+            &mut doc,
+            Dictionary::new(),
+            b"BT /F1 11 Tf 72 700 Td (InheritedPageText) Tj ET\n".to_vec(),
+        );
+        let mut fonts = Dictionary::new();
+        fonts.set("F1", Object::Reference(font_id));
+        let mut res = Dictionary::new();
+        res.set("Font", Object::Dictionary(fonts));
+        let resources_id = doc.add_object(Object::Dictionary(res));
+
+        let mut root = Dictionary::new();
+        root.set("Type", Object::Name(b"Pages".to_vec()));
+        root.set("Count", Object::Integer(1));
+        let root_id = doc.add_object(Object::Dictionary(root));
+
+        let mut intermediate = Dictionary::new();
+        intermediate.set("Type", Object::Name(b"Pages".to_vec()));
+        intermediate.set("Parent", Object::Reference(root_id));
+        intermediate.set("MediaBox", mediabox(500, 700));
+        intermediate.set("CropBox", mediabox(500, 700));
+        intermediate.set("Rotate", Object::Integer(90));
+        intermediate.set("Resources", Object::Reference(resources_id));
+        intermediate.set("Count", Object::Integer(1));
+        let inter_id = doc.add_object(Object::Dictionary(intermediate));
+
+        // Leaf inherits everything from the intermediate node.
+        let mut page = Dictionary::new();
+        page.set("Type", Object::Name(b"Page".to_vec()));
+        page.set("Parent", Object::Reference(inter_id));
+        page.set("Contents", Object::Reference(content_id));
+        let page_id = doc.add_object(Object::Dictionary(page));
+        if let Ok(Object::Dictionary(inter)) = doc.get_object_mut(inter_id) {
+            inter.set("Kids", Object::Array(vec![Object::Reference(page_id)]));
+        }
+        let src = finish_doc(&mut doc, root_id, &[inter_id], &[], "d1-src");
+
+        let out = temp_path("d1-out");
+        merge(std::slice::from_ref(&src), &out, false).expect("merge");
+        let merged = Document::load(&out).expect("reload merged");
+        let out_page_id = *merged.get_pages().get(&1).expect("merged page 1");
+        let out_page = merged.get_dictionary(out_page_id).expect("page dict");
+        assert_eq!(
+            out_page.get(b"MediaBox").expect("MediaBox materialised"),
+            &mediabox(500, 700),
+            "D1: merged page must carry its own inherited MediaBox"
+        );
+        assert_eq!(
+            out_page.get(b"CropBox").expect("CropBox materialised"),
+            &mediabox(500, 700)
+        );
+        assert_eq!(
+            out_page
+                .get(b"Rotate")
+                .expect("Rotate materialised")
+                .as_i64()
+                .expect("Rotate integer"),
+            90,
+            "D1: inherited Rotate must be materialised"
+        );
+        let resources_obj = out_page.get(b"Resources").expect("Resources materialised");
+        let resources = resolve_dict(&merged, resources_obj).expect("Resources materialised");
+        assert!(resources.get(b"Font").is_ok(), "inherited Resources.Font");
+        let texts = extracted_text(&out);
+        assert!(
+            texts[0].contains("InheritedPageText"),
+            "merged page text lost: {texts:?}"
+        );
+        let _ = std::fs::remove_file(&src);
+        let _ = std::fs::remove_file(&out);
+    }
+
+    #[test]
+    fn split_drops_removed_page_references_d2() {
+        const MARKER: &[u8] = b"REMOVEDMARKERXYZ";
+        let mut doc = Document::with_version("1.7");
+        let font_id = minimal_font(&mut doc);
+        let mut root = Dictionary::new();
+        root.set("Type", Object::Name(b"Pages".to_vec()));
+        let root_id = doc.add_object(Object::Dictionary(root));
+
+        let p1 = text_page(&mut doc, font_id, root_id, "KEPTONE");
+        let p2 = text_page(&mut doc, font_id, root_id, "REMOVEDMARKERXYZ");
+        let p3 = text_page(&mut doc, font_id, root_id, "KEPTTHREE");
+
+        // AcroForm field (merged widget) living on page 2.
+        let mut field = Dictionary::new();
+        field.set("Type", Object::Name(b"Annot".to_vec()));
+        field.set("Subtype", Object::Name(b"Widget".to_vec()));
+        field.set("FT", Object::Name(b"Tx".to_vec()));
+        field.set("T", Object::string_literal("SecretField"));
+        field.set("V", Object::string_literal("REMOVEDMARKERXYZ"));
+        field.set("P", Object::Reference(p2));
+        field.set(
+            "Rect",
+            Object::Array(vec![
+                Object::Integer(72),
+                Object::Integer(600),
+                Object::Integer(300),
+                Object::Integer(620),
+            ]),
+        );
+        let field_id = doc.add_object(Object::Dictionary(field));
+        if let Ok(page) = doc.get_dictionary_mut(p2) {
+            page.set("Annots", Object::Array(vec![Object::Reference(field_id)]));
+        }
+        // Link on kept page 1 pointing at removed page 2.
+        let mut link = Dictionary::new();
+        link.set("Type", Object::Name(b"Annot".to_vec()));
+        link.set("Subtype", Object::Name(b"Link".to_vec()));
+        link.set(
+            "Dest",
+            Object::Array(vec![Object::Reference(p2), Object::Name(b"Fit".to_vec())]),
+        );
+        link.set(
+            "Rect",
+            Object::Array(vec![
+                Object::Integer(72),
+                Object::Integer(500),
+                Object::Integer(200),
+                Object::Integer(520),
+            ]),
+        );
+        let link_id = doc.add_object(Object::Dictionary(link));
+        if let Ok(page) = doc.get_dictionary_mut(p1) {
+            page.set("Annots", Object::Array(vec![Object::Reference(link_id)]));
+        }
+        // Struct element on page 2 + OpenAction to page 2.
+        let mut elem = Dictionary::new();
+        elem.set("Type", Object::Name(b"StructElem".to_vec()));
+        elem.set("Pg", Object::Reference(p2));
+        let elem_id = doc.add_object(Object::Dictionary(elem));
+        let mut struct_root = Dictionary::new();
+        struct_root.set("Type", Object::Name(b"StructTreeRoot".to_vec()));
+        struct_root.set("K", Object::Reference(elem_id));
+        let struct_root_id = doc.add_object(Object::Dictionary(struct_root));
+
+        let mut acro = Dictionary::new();
+        acro.set("Fields", Object::Array(vec![Object::Reference(field_id)]));
+        let src = finish_doc(
+            &mut doc,
+            root_id,
+            &[p1, p2, p3],
+            &[
+                ("AcroForm", Object::Dictionary(acro)),
+                ("StructTreeRoot", Object::Reference(struct_root_id)),
+                (
+                    "OpenAction",
+                    Object::Array(vec![Object::Reference(p2), Object::Name(b"Fit".to_vec())]),
+                ),
+            ],
+            "d2-src",
+        );
+
+        let out = temp_path("d2-out");
+        let report = split(&src, "1", &out, None).expect("split keeping page 1");
+        assert_eq!(report.page_count, 1);
+        let texts = extracted_text(&out);
+        assert_eq!(texts.len(), 1);
+        assert!(texts[0].contains("KEPTONE"), "{}", texts[0]);
+        assert!(!texts[0].contains("REMOVEDMARKERXYZ"), "{}", texts[0]);
+
+        let split_doc = Document::load(&out).expect("reload split output");
+        assert_eq!(split_doc.get_pages().len(), 1);
+        let page_type_count = split_doc
+            .objects
+            .values()
+            .filter(|obj| {
+                resolve_dict(&split_doc, obj)
+                    .and_then(|d| d.get(b"Type").cloned().ok())
+                    .map(|t| matches!(t, Object::Name(ref n) if n == b"Page"))
+                    .unwrap_or(false)
+            })
+            .count();
+        assert_eq!(
+            page_type_count, 1,
+            "D2: removed page objects must not survive in the output graph"
+        );
+        for (id, obj) in &split_doc.objects {
+            assert!(
+                !object_contains_marker(obj, MARKER),
+                "D2: marker leaked in object {id:?}"
+            );
+        }
+        let mut refs = Vec::new();
+        for obj in split_doc.objects.values() {
+            collect_references(obj, &mut refs);
+        }
+        for reference in &refs {
+            assert!(
+                split_doc.objects.contains_key(reference),
+                "D2: dangling reference {reference:?} in split output"
+            );
+        }
+        let catalog = split_doc.catalog().expect("catalog");
+        assert!(
+            catalog.get(b"StructTreeRoot").is_err(),
+            "StructTreeRoot dropped"
+        );
+        assert!(catalog.get(b"OpenAction").is_err(), "OpenAction dropped");
+        let acroform_empty = match catalog.get(b"AcroForm") {
+            Err(_) => true,
+            Ok(obj) => resolve_dict(&split_doc, obj)
+                .and_then(|d| d.get(b"Fields").ok().cloned())
+                .map(|f| matches!(f, Object::Array(ref items) if items.is_empty()))
+                .unwrap_or(true),
+        };
+        assert!(
+            acroform_empty,
+            "AcroForm for removed page must be gone/empty"
+        );
+        let _ = std::fs::remove_file(&src);
+        let _ = std::fs::remove_file(&out);
+    }
+
+    #[test]
+    fn encode_pdf_text_stores_raw_winansi_no_double_escape_d6() {
+        let cases: &[(&str, &[u8])] = &[
+            ("José", b"Jos\xe9"),
+            ("ACME (UK)", b"ACME (UK)"),
+            ("line1\nline2", b"line1\nline2"),
+            ("back\\slash", b"back\\slash"),
+        ];
+        for (input, expected) in cases {
+            match encode_pdf_text(input) {
+                Object::String(bytes, _) => {
+                    assert_eq!(
+                        &bytes, expected,
+                        "D6: raw /V bytes for {input:?} (double-escaping adds backslashes)"
+                    );
+                    assert_eq!(decode_pdf_text(&bytes), *input, "roundtrip {input:?}");
+                }
+                other => panic!("expected String for {input:?}, got {other:?}"),
+            }
+        }
+        assert_eq!(winansi_bytes("a\nb\rc\td"), b"a\nb\rc\td");
+    }
+
+    fn single_field_form(tag: &str) -> (PathBuf, ObjectId) {
+        let mut doc = Document::with_version("1.7");
+        let font_id = minimal_font(&mut doc);
+        let mut root = Dictionary::new();
+        root.set("Type", Object::Name(b"Pages".to_vec()));
+        let root_id = doc.add_object(Object::Dictionary(root));
+        let mut field = Dictionary::new();
+        field.set("Type", Object::Name(b"Annot".to_vec()));
+        field.set("Subtype", Object::Name(b"Widget".to_vec()));
+        field.set("FT", Object::Name(b"Tx".to_vec()));
+        field.set("T", Object::string_literal("FullName"));
+        field.set("V", Object::string_literal(""));
+        field.set("DA", Object::string_literal("/Helv 12 Tf 0 g"));
+        field.set(
+            "Rect",
+            Object::Array(vec![
+                Object::Integer(72),
+                Object::Integer(600),
+                Object::Integer(300),
+                Object::Integer(620),
+            ]),
+        );
+        let field_id = doc.add_object(Object::Dictionary(field));
+        let content_id = add_stream_object(
+            &mut doc,
+            Dictionary::new(),
+            b"BT /F1 11 Tf 72 700 Td (FormPage) Tj ET\n".to_vec(),
+        );
+        let mut fonts = Dictionary::new();
+        fonts.set("F1", Object::Reference(font_id));
+        let mut resources = Dictionary::new();
+        resources.set("Font", Object::Dictionary(fonts));
+        let mut page = Dictionary::new();
+        page.set("Type", Object::Name(b"Page".to_vec()));
+        page.set("Parent", Object::Reference(root_id));
+        page.set("MediaBox", mediabox(612, 792));
+        page.set("Contents", Object::Reference(content_id));
+        page.set("Resources", Object::Dictionary(resources));
+        page.set("Annots", Object::Array(vec![Object::Reference(field_id)]));
+        let page_id = doc.add_object(Object::Dictionary(page));
+        if let Ok(f) = doc.get_dictionary_mut(field_id) {
+            f.set("P", Object::Reference(page_id));
+        }
+        let mut acro = Dictionary::new();
+        acro.set("Fields", Object::Array(vec![Object::Reference(field_id)]));
+        let src = finish_doc(
+            &mut doc,
+            root_id,
+            &[page_id],
+            &[("AcroForm", Object::Dictionary(acro))],
+            tag,
+        );
+        (src, field_id)
+    }
+
+    #[test]
+    fn fill_form_v_bytes_are_raw_winansi_d6() {
+        let (src, _field_id) = single_field_form("d6-form-src");
+        for value in ["José", "ACME (UK)", "line1\nline2"] {
+            let out = temp_path("d6-form-out");
+            let mut values = std::collections::BTreeMap::new();
+            values.insert("FullName".to_string(), FieldValue::Text(value.to_string()));
+            fill_form(&src, &out, &values, false).expect("fill");
+            let doc = Document::load(&out).expect("reload filled");
+            let fields = list_fields(&out).expect("list fields");
+            let field = fields
+                .iter()
+                .find(|f| f.name == "FullName")
+                .expect("FullName listed");
+            assert_eq!(
+                field.value.as_deref(),
+                Some(value),
+                "D6: /V must round-trip {value:?}, got {:?}",
+                field.value
+            );
+            // Raw bytes in the reloaded /V must be the WinAnsi bytes with
+            // no stray escape backslashes.
+            let catalog = doc.catalog().expect("catalog").clone();
+            let acro =
+                resolve_dict(&doc, catalog.get(b"AcroForm").expect("AcroForm")).expect("acro dict");
+            let kept = acro
+                .get(b"Fields")
+                .and_then(Object::as_array)
+                .expect("Fields")
+                .first()
+                .and_then(|f| f.as_reference().ok())
+                .expect("field ref");
+            let field_dict = doc.get_dictionary(kept).expect("field dict");
+            match field_dict.get(b"V").expect("V") {
+                Object::String(bytes, _) => {
+                    assert_eq!(
+                        bytes,
+                        &winansi_bytes(value),
+                        "D6: stored /V bytes for {value:?}"
+                    );
+                    assert!(
+                        !bytes.contains(&b'\\'),
+                        "D6: stray backslash in /V for {value:?}: {bytes:?}"
+                    );
+                }
+                other => panic!("expected /V string, got {other:?}"),
+            }
+            let _ = std::fs::remove_file(&out);
+        }
+        let _ = std::fs::remove_file(&src);
+    }
+
+    #[test]
+    fn stamp_after_unbalanced_cm_is_wrapped_d13() {
+        let mut doc = Document::with_version("1.7");
+        let font_id = minimal_font(&mut doc);
+        let mut root = Dictionary::new();
+        root.set("Type", Object::Name(b"Pages".to_vec()));
+        let root_id = doc.add_object(Object::Dictionary(root));
+        let page_id = text_page(&mut doc, font_id, root_id, "BaseText");
+        // Append an unbalanced cm to the page content.
+        let content_id = {
+            let page = doc.get_dictionary(page_id).expect("page").clone();
+            page.get(b"Contents")
+                .and_then(Object::as_reference)
+                .expect("content ref")
+        };
+        if let Ok(Object::Stream(stream)) = doc.get_object_mut(content_id) {
+            // add_stream_object compressed the stream; decompress first so
+            // appending the cm leaves a valid stream.
+            let plain = stream
+                .decompressed_content()
+                .unwrap_or_else(|_| stream.content.clone());
+            stream.content = plain;
+            stream.content.extend_from_slice(b"0.5 0 0 0.5 0 0 cm\n");
+            let _ = stream.dict.remove(b"Filter");
+            let _ = stream.dict.remove(b"DecodeParms");
+            let len = stream.content.len() as i64;
+            stream.dict.set("Length", Object::Integer(len));
+        }
+        let src = finish_doc(&mut doc, root_id, &[page_id], &[], "d13-src");
+
+        let out = temp_path("d13-out");
+        stamp_text(
+            &src,
+            &out,
+            None,
+            "StampText",
+            100.0,
+            200.0,
+            12.0,
+            0.0,
+            1.0,
+            [0.0, 0.0, 0.0],
+            "Helvetica",
+        )
+        .expect("stamp");
+        let stamped = Document::load(&out).expect("reload stamped");
+        let out_page_id = *stamped.get_pages().get(&1).expect("page 1");
+        let streams = ordered_page_contents(&stamped, out_page_id);
+        let joined = streams.join("\n@@STREAM@@\n");
+        assert!(
+            joined.contains("0.5 0 0 0.5 0 0 cm"),
+            "original cm kept: {joined}"
+        );
+        assert!(joined.contains("StampText"), "stamp text present: {joined}");
+        // The original content must be wrapped in q ... Q before the stamp,
+        // so the leftover cm cannot rescale/translate the stamp. The wrap
+        // is in place (q at the start of the first original stream, Q at
+        // the end of the last), so assert on the concatenated stream order.
+        let q_pos = joined
+            .find("\nq\n")
+            .or_else(|| {
+                if joined.starts_with("q\n") {
+                    Some(0)
+                } else {
+                    None
+                }
+            })
+            .expect("D13: q wrapper missing");
+        let cm_pos = joined.find("0.5 0 0 0.5 0 0 cm").expect("cm kept");
+        let big_q_pos = joined[cm_pos..]
+            .find("\nQ\n")
+            .map(|rel| cm_pos + rel)
+            .expect("D13: Q wrapper missing after cm");
+        let stamp_pos = joined.find(" Tm ").expect("stamp Tm");
+        assert!(q_pos < cm_pos, "D13: q must precede original cm: {joined}");
+        assert!(
+            big_q_pos > cm_pos && big_q_pos < stamp_pos,
+            "D13: Q must close original content before the stamp Tm"
+        );
+        // Extractor geometry: stamp at x=100 must not be halved by the cm.
+        let bytes = std::fs::read(&out).expect("read out");
+        let pages = razorpdf_core::extractor::extract_document(&bytes, "stamped.pdf")
+            .expect("extract stamped");
+        let span = pages[0]
+            .spans
+            .iter()
+            .find(|s| s.text.contains("StampText"))
+            .expect("stamp span extracted");
+        assert!(
+            (span.bbox.x0 - 100.0).abs() < 5.0,
+            "D13: stamp x0 must be ~100 (unscaled), got {}",
+            span.bbox.x0
+        );
+        let _ = std::fs::remove_file(&src);
+        let _ = std::fs::remove_file(&out);
+    }
+
+    #[test]
+    fn stamp_into_indirect_contents_array_d14() {
+        let mut doc = Document::with_version("1.7");
+        let font_id = minimal_font(&mut doc);
+        let mut root = Dictionary::new();
+        root.set("Type", Object::Name(b"Pages".to_vec()));
+        let root_id = doc.add_object(Object::Dictionary(root));
+        let s1 = add_stream_object(
+            &mut doc,
+            Dictionary::new(),
+            b"BT /F1 11 Tf 72 700 Td (FirstPart) Tj ET\n".to_vec(),
+        );
+        let s2 = add_stream_object(
+            &mut doc,
+            Dictionary::new(),
+            b"BT /F1 11 Tf 72 650 Td (SecondPart) Tj ET\n".to_vec(),
+        );
+        let array_id = doc.add_object(Object::Array(vec![
+            Object::Reference(s1),
+            Object::Reference(s2),
+        ]));
+        let mut fonts = Dictionary::new();
+        fonts.set("F1", Object::Reference(font_id));
+        let mut resources = Dictionary::new();
+        resources.set("Font", Object::Dictionary(fonts));
+        let mut page = Dictionary::new();
+        page.set("Type", Object::Name(b"Page".to_vec()));
+        page.set("Parent", Object::Reference(root_id));
+        page.set("MediaBox", mediabox(612, 792));
+        page.set("Contents", Object::Reference(array_id));
+        page.set("Resources", Object::Dictionary(resources));
+        let page_id = doc.add_object(Object::Dictionary(page));
+        let src = finish_doc(&mut doc, root_id, &[page_id], &[], "d14-src");
+
+        let out = temp_path("d14-out");
+        stamp_text(
+            &src,
+            &out,
+            None,
+            "StampText",
+            72.0,
+            200.0,
+            12.0,
+            0.0,
+            1.0,
+            [0.0, 0.0, 0.0],
+            "Helvetica",
+        )
+        .expect("stamp into indirect contents array");
+        // razorpdf-core must parse the output cleanly (pre-fix it rejected
+        // the array-of-reference-to-array).
+        let texts = extracted_text(&out);
+        assert_eq!(texts.len(), 1);
+        assert!(texts[0].contains("FirstPart"), "{}", texts[0]);
+        assert!(texts[0].contains("SecondPart"), "{}", texts[0]);
+        assert!(texts[0].contains("StampText"), "{}", texts[0]);
+        // Flat Contents: every item must resolve directly to a stream.
+        let stamped = Document::load(&out).expect("reload stamped");
+        let out_page_id = *stamped.get_pages().get(&1).expect("page 1");
+        let contents = stamped
+            .get_dictionary(out_page_id)
+            .expect("page dict")
+            .get(b"Contents")
+            .expect("contents")
+            .clone();
+        let items = match &contents {
+            Object::Array(items) => items.clone(),
+            other => panic!("D14: Contents must be a flat array, got {other:?}"),
+        };
+        assert!(items.len() >= 3, "expected >=3 content streams: {items:?}");
+        for item in &items {
+            let id = item
+                .as_reference()
+                .unwrap_or_else(|_| panic!("D14: Contents item must be a ref, got {item:?}"));
+            assert!(
+                matches!(stamped.get_object(id), Ok(Object::Stream(_))),
+                "D14: Contents item {id:?} must resolve to a stream"
+            );
+        }
+        let _ = std::fs::remove_file(&src);
+        let _ = std::fs::remove_file(&out);
+    }
+
+    #[test]
+    fn decrypt_surfaces_real_cause_for_non_auth_failure_d33() {
+        // A file merely containing the /Encrypt marker but failing to load
+        // for a non-auth reason must NOT be reported as "incorrect password".
+        let fake = write_pdf(
+            "d33-fake-enc",
+            b"%PDF-1.7 this is not a parseable pdf /Encrypt garbage bytes",
+        );
+        let err = decrypt(&fake, &temp_path("d33-out"), "some-password")
+            .expect_err("garbage decrypt must fail");
+        assert!(matches!(err, EditError::Decrypt { .. }), "{err:?}");
+        assert!(
+            !err.to_string().contains("incorrect password"),
+            "D33: non-auth failure mislabelled as incorrect password: {err}"
+        );
+        // A genuine wrong password on a real encrypted file still says so.
+        let src = write_pdf(
+            "d33-src",
+            &razorpdf_core::test_fixtures::single_col_clean_pdf(),
+        );
+        let enc = temp_path("d33-enc");
+        let user: String = 'u'.to_string().repeat(10);
+        let owner: String = 'o'.to_string().repeat(10);
+        encrypt(&src, &enc, &user, &owner).expect("encrypt");
+        let wrong: String = 'w'.to_string().repeat(10);
+        let err = decrypt(&enc, &temp_path("d33-dec"), &wrong).expect_err("wrong password");
+        assert!(
+            err.to_string().contains("incorrect password"),
+            "D33: wrong password must still be reported as such: {err}"
+        );
+        assert!(!err.to_string().contains(&wrong), "password leaked: {err}");
+        let _ = std::fs::remove_file(&fake);
+        let _ = std::fs::remove_file(&src);
+        let _ = std::fs::remove_file(&enc);
+    }
+
+    #[test]
+    fn random_key_is_fresh_and_nonzero_d11() {
+        // Platform-independent (getrandom/OS CSPRNG, incl. Windows): two
+        // calls must differ and neither may be the all-zero weak key.
+        let path = temp_path("d11-key");
+        let a = random_key(&path).expect("random_key a");
+        let b = random_key(&path).expect("random_key b");
+        assert_eq!(a.len(), 32);
+        assert_ne!(a, b, "D11: successive random keys must differ");
+        assert!(a.iter().any(|&byte| byte != 0), "D11: key a all-zero");
+        assert!(b.iter().any(|&byte| byte != 0), "D11: key b all-zero");
     }
 }
