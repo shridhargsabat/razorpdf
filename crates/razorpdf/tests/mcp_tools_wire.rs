@@ -273,8 +273,8 @@ fn wire_tools_list_carries_complete_annotations() {
     let mut mcp = McpClient::spawn();
     let listed = mcp.request("tools/list", serde_json::json!({}));
     let tools = listed["result"]["tools"].as_array().expect("tools array");
-    // Non-vacuous: the loop below must cover all fifteen tools.
-    assert_eq!(tools.len(), 15);
+    // Non-vacuous: the loop below must cover all nineteen tools.
+    assert_eq!(tools.len(), 19);
     for tool in tools {
         let name = tool["name"].as_str().expect("tool name");
         let ann = tool
@@ -293,7 +293,14 @@ fn wire_tools_list_carries_complete_annotations() {
         }
         let editing = matches!(
             name,
-            "merge_pdfs" | "split_pdf" | "rotate_pdf_pages" | "encrypt_pdf" | "decrypt_pdf"
+            "merge_pdfs"
+                | "split_pdf"
+                | "rotate_pdf_pages"
+                | "encrypt_pdf"
+                | "decrypt_pdf"
+                | "stamp_pdf"
+                | "add_pdf_watermark"
+                | "fill_pdf_form"
         );
         assert_eq!(ann["readOnlyHint"], !editing, "{name} readOnlyHint");
         assert_eq!(ann["destructiveHint"], editing, "{name} destructiveHint");
@@ -313,7 +320,7 @@ fn wire_ping_and_notification_keep_session_alive() {
     let listed = mcp.request("tools/list", serde_json::json!({}));
     assert_eq!(
         listed["result"]["tools"].as_array().expect("tools").len(),
-        15
+        19
     );
 }
 
@@ -426,4 +433,111 @@ fn wire_encrypt_decrypt_over_stdio_without_password_echo() {
     );
     assert!(!is_tool_error(&out), "{}", tool_text(&out));
     assert!(!tool_text(&out).contains("wire-user-secret"));
+}
+
+#[test]
+fn wire_stamp_watermark_and_form_tools_over_stdio() {
+    let src = fixture_pdf(
+        "wire-p2-src",
+        razorpdf_core::test_fixtures::split_paragraph_pdf(),
+    );
+    let stamp_src = fixture_pdf(
+        "wire-p2-stamp-src",
+        razorpdf_core::test_fixtures::single_col_clean_pdf(),
+    );
+    let form_src = fixture_pdf(
+        "wire-p2-form",
+        razorpdf_core::test_fixtures::annotated_form_pdf(),
+    );
+    let mut mcp = McpClient::spawn();
+
+    // Text stamp on page 2 only; output exists and re-parses.
+    let stamped = output_pdf("wire-p2-stamped");
+    let out = mcp.call_tool(
+        "stamp_pdf",
+        serde_json::json!({
+            "path": src.clone(), "output": stamped.clone(), "text": "WIREDSTAMP", "page": "2",
+            "x": 72.0, "y": 700.0, "font_size": 18.0, "opacity": 0.9,
+            "color": [1.0, 0.0, 0.0], "font": "Helvetica-Bold"
+        }),
+    );
+    assert!(!is_tool_error(&out), "{}", tool_text(&out));
+    let parsed: serde_json::Value = serde_json::from_str(tool_text(&out)).expect("json");
+    assert_eq!(parsed["page_count"], 2);
+    assert_eq!(parsed["pages"], serde_json::json!([2]));
+    assert!(std::path::Path::new(&stamped).exists());
+    let reparsed = mcp.call_tool("parse_pdf", serde_json::json!({"path": stamped}));
+    assert!(!is_tool_error(&reparsed), "{}", tool_text(&reparsed));
+    let parsed: serde_json::Value = serde_json::from_str(tool_text(&reparsed)).expect("json");
+    assert_eq!(parsed["total_pages"], 2);
+
+    // Both text and image is a tool error naming the choice.
+    let both = mcp.call_tool(
+        "stamp_pdf",
+        serde_json::json!({"path": src, "output": output_pdf("wire-p2-both"), "text": "x", "image": "/nonexistent.png"}),
+    );
+    assert!(is_tool_error(&both));
+    assert!(
+        tool_text(&both).contains("exactly one"),
+        "{}",
+        tool_text(&both)
+    );
+
+    // Watermark: page count preserved, output re-parses.
+    let wm = output_pdf("wire-p2-watermarked");
+    let out = mcp.call_tool(
+        "add_pdf_watermark",
+        serde_json::json!({"path": src.clone(), "output": wm.clone(), "stamp_pdf": stamp_src, "under": true}),
+    );
+    assert!(!is_tool_error(&out), "{}", tool_text(&out));
+    let parsed: serde_json::Value = serde_json::from_str(tool_text(&out)).expect("json");
+    assert_eq!(parsed["page_count"], 2);
+    assert!(std::path::Path::new(&wm).exists());
+    let reparsed = mcp.call_tool("parse_pdf", serde_json::json!({"path": wm}));
+    assert!(!is_tool_error(&reparsed), "{}", tool_text(&reparsed));
+
+    // Form fields on the annotated-form fixture: FullName text field
+    // prefilled with "Ada Lovelace".
+    let listed = mcp.call_tool(
+        "list_pdf_form_fields",
+        serde_json::json!({"path": form_src}),
+    );
+    assert!(!is_tool_error(&listed), "{}", tool_text(&listed));
+    let parsed: serde_json::Value = serde_json::from_str(tool_text(&listed)).expect("json");
+    let fields = parsed["fields"].as_array().expect("fields array");
+    assert!(!fields.is_empty(), "{parsed}");
+    let fullname = fields
+        .iter()
+        .find(|f| f["name"] == "FullName")
+        .unwrap_or_else(|| panic!("FullName missing: {parsed}"));
+    assert_eq!(fullname["type"], "text");
+    assert_eq!(fullname["value"], "Ada Lovelace");
+
+    // Fill + list roundtrip, then flatten to zero fields.
+    let filled = output_pdf("wire-p2-filled");
+    let out = mcp.call_tool(
+        "fill_pdf_form",
+        serde_json::json!({"path": form_src.clone(), "output": filled.clone(), "values": {"FullName": "Grace Hopper", "Subscribe": true}}),
+    );
+    assert!(!is_tool_error(&out), "{}", tool_text(&out));
+    assert!(std::path::Path::new(&filled).exists());
+    let listed = mcp.call_tool("list_pdf_form_fields", serde_json::json!({"path": filled}));
+    let parsed: serde_json::Value = serde_json::from_str(tool_text(&listed)).expect("json");
+    let fields = parsed["fields"].as_array().expect("fields array");
+    let fullname = fields
+        .iter()
+        .find(|f| f["name"] == "FullName")
+        .unwrap_or_else(|| panic!("FullName missing after fill: {parsed}"));
+    assert_eq!(fullname["value"], "Grace Hopper");
+
+    let unknown = mcp.call_tool(
+        "fill_pdf_form",
+        serde_json::json!({"path": form_src.clone(), "output": output_pdf("wire-p2-unknown"), "values": {"NoSuchField": "x"}}),
+    );
+    assert!(is_tool_error(&unknown));
+    assert!(
+        tool_text(&unknown).contains("NoSuchField"),
+        "{}",
+        tool_text(&unknown)
+    );
 }

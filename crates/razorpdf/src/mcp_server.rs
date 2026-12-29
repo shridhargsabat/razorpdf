@@ -288,6 +288,69 @@ fn tools_list() -> Value {
                         "password": {"type": "string", "description": "User or owner password."}
                     }
                 }
+            },
+            {
+                "name": "stamp_pdf",
+                "description": "Stamp text or an image (PNG/JPEG) onto PDF pages at PDF user-space coordinates (origin bottom-left). Exactly one of `text` or `image` is required.",
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["path", "output"],
+                    "properties": {
+                        "path": {"type": "string", "description": "Absolute path to the input PDF."},
+                        "output": {"type": "string", "description": "Absolute path of the stamped output PDF (created or overwritten)."},
+                        "text": {"type": "string", "description": "Text to stamp (alternative to `image`)."},
+                        "image": {"type": "string", "description": "Absolute path to a PNG/JPEG image to stamp (alternative to `text`)."},
+                        "page": {"type": "string", "description": "1-based page ranges to stamp, e.g. \"1-3,7\" (optional; default all pages)."},
+                        "x": {"type": "number", "description": "X coordinate in PDF points (default 72)."},
+                        "y": {"type": "number", "description": "Y coordinate in PDF points (default 72)."},
+                        "font_size": {"type": "number", "description": "Font size in points for text stamps (default 24)."},
+                        "rotation": {"type": "number", "description": "Rotation in degrees counter-clockwise for text stamps (default 0)."},
+                        "opacity": {"type": "number", "description": "Opacity 0..=1 (default 1)."},
+                        "color": {"description": "Stamp colour for text: [r,g,b] floats in 0..=1 (default [0,0,0])."},
+                        "font": {"type": "string", "description": "Base-14 font name for text stamps (default Helvetica)."},
+                        "width": {"type": "number", "description": "Placed image width in points (default 200)."},
+                        "height": {"type": "number", "description": "Placed image height in points (default 100)."}
+                    }
+                }
+            },
+            {
+                "name": "add_pdf_watermark",
+                "description": "Overlay (or underlay with `under: true`) the first page of a stamp PDF onto every page, scaling it to each page's /MediaBox.",
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["path", "output", "stamp_pdf"],
+                    "properties": {
+                        "path": {"type": "string", "description": "Absolute path to the input PDF."},
+                        "output": {"type": "string", "description": "Absolute path of the watermarked output PDF (created or overwritten)."},
+                        "stamp_pdf": {"type": "string", "description": "Absolute path to the one-page stamp PDF."},
+                        "under": {"type": "boolean", "description": "Place the stamp under existing page content (default false)."}
+                    }
+                }
+            },
+            {
+                "name": "list_pdf_form_fields",
+                "description": "List AcroForm fields: name, type (text/checkbox/radio/dropdown), current value, 1-based page, and widget bbox.",
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["path"],
+                    "properties": {
+                        "path": {"type": "string", "description": "Absolute path to the input PDF."}
+                    }
+                }
+            },
+            {
+                "name": "fill_pdf_form",
+                "description": "Fill AcroForm fields by name (string/boolean values) and optionally flatten widgets into page content. Unknown field names are a tool error listing them.",
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["path", "output", "values"],
+                    "properties": {
+                        "path": {"type": "string", "description": "Absolute path to the input PDF."},
+                        "output": {"type": "string", "description": "Absolute path of the filled output PDF (created or overwritten)."},
+                        "values": {"type": "object", "description": "Map of field name to string or boolean value."},
+                        "flatten": {"type": "boolean", "description": "Bake appearances into page content and remove all widgets (default false)."}
+                    }
+                }
             }
         ]
     });
@@ -304,7 +367,14 @@ fn tools_list() -> Value {
             let name = tool.get("name").and_then(Value::as_str).unwrap_or("");
             let editing = matches!(
                 name,
-                "merge_pdfs" | "split_pdf" | "rotate_pdf_pages" | "encrypt_pdf" | "decrypt_pdf"
+                "merge_pdfs"
+                    | "split_pdf"
+                    | "rotate_pdf_pages"
+                    | "encrypt_pdf"
+                    | "decrypt_pdf"
+                    | "stamp_pdf"
+                    | "add_pdf_watermark"
+                    | "fill_pdf_form"
             );
             let idempotent = !matches!(name, "rotate_pdf_pages" | "encrypt_pdf");
             tool["annotations"] = json!({
@@ -351,6 +421,10 @@ async fn tools_call(id: Value, params: Option<&Value>) -> Value {
         "rotate_pdf_pages" => tool_rotate_pdf_pages(&args).await,
         "encrypt_pdf" => tool_encrypt_pdf(&args).await,
         "decrypt_pdf" => tool_decrypt_pdf(&args).await,
+        "stamp_pdf" => tool_stamp_pdf(&args).await,
+        "add_pdf_watermark" => tool_add_pdf_watermark(&args).await,
+        "list_pdf_form_fields" => tool_list_pdf_form_fields(&args).await,
+        "fill_pdf_form" => tool_fill_pdf_form(&args).await,
         _ => return error_response(id, -32602, "Unknown tool"),
     };
     match outcome {
@@ -1044,6 +1118,143 @@ async fn tool_decrypt_pdf(args: &Value) -> Result<String, String> {
     serde_json::to_string_pretty(&json!({"output": output})).map_err(|e| e.to_string())
 }
 
+fn arg_f64(args: &Value, key: &str, default: f64) -> Result<f64, String> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(default),
+        Some(value) => value
+            .as_f64()
+            .filter(|v| v.is_finite())
+            .ok_or_else(|| format!("argument {key} must be a finite number")),
+    }
+}
+
+fn arg_color(args: &Value) -> Result<[f32; 3], String> {
+    match args.get("color") {
+        None | Some(Value::Null) => Ok([0.0, 0.0, 0.0]),
+        Some(Value::String(spec)) => crate::commands::parse_color(spec).map_err(|e| e.to_string()),
+        Some(Value::Array(items)) => {
+            if items.len() != 3 {
+                return Err("color array must be [r, g, b]".to_string());
+            }
+            let mut rgb = [0f32; 3];
+            for (i, item) in items.iter().enumerate() {
+                let value = item
+                    .as_f64()
+                    .filter(|v| v.is_finite() && (0.0..=1.0).contains(v))
+                    .ok_or_else(|| "color components must be numbers in 0..=1".to_string())?;
+                rgb[i] = value as f32;
+            }
+            Ok(rgb)
+        }
+        Some(_) => {
+            Err("color must be an [r, g, b] array or a \"r,g,b\"/#RRGGBB string".to_string())
+        }
+    }
+}
+
+async fn tool_stamp_pdf(args: &Value) -> Result<String, String> {
+    let path = PathBuf::from(arg_path(args)?);
+    let output = arg_output(args)?;
+    let page = args
+        .get("page")
+        .or_else(|| args.get("pages"))
+        .and_then(Value::as_str);
+    let x = arg_f64(args, "x", 72.0)?;
+    let y = arg_f64(args, "y", 72.0)?;
+    let opacity = arg_f64(args, "opacity", 1.0)?;
+    let text = args.get("text").and_then(Value::as_str);
+    let image = args.get("image").and_then(Value::as_str);
+    let report = match (text, image) {
+        (Some(_), Some(_)) => {
+            return Err("exactly one of text or image is required, not both".to_string());
+        }
+        (None, None) => {
+            return Err("exactly one of text or image is required".to_string());
+        }
+        (Some(text), None) => razorpdf_edit::stamp_text(
+            &path,
+            &output,
+            page,
+            text,
+            x,
+            y,
+            arg_f64(args, "font_size", 24.0)?,
+            arg_f64(args, "rotation", 0.0)?,
+            opacity,
+            arg_color(args)?,
+            args.get("font")
+                .and_then(Value::as_str)
+                .unwrap_or("Helvetica"),
+        )
+        .map_err(|e| e.to_string())?,
+        (None, Some(image)) => razorpdf_edit::stamp_image(
+            &path,
+            &output,
+            page,
+            &PathBuf::from(image),
+            x,
+            y,
+            arg_f64(args, "width", 200.0)?,
+            arg_f64(args, "height", 100.0)?,
+            opacity,
+        )
+        .map_err(|e| e.to_string())?,
+    };
+    serde_json::to_string_pretty(&report).map_err(|e| e.to_string())
+}
+
+async fn tool_add_pdf_watermark(args: &Value) -> Result<String, String> {
+    let path = PathBuf::from(arg_path(args)?);
+    let output = arg_output(args)?;
+    let stamp = PathBuf::from(
+        args.get("stamp_pdf")
+            .or_else(|| args.get("stamp"))
+            .and_then(Value::as_str)
+            .ok_or_else(|| "missing required argument: stamp_pdf".to_string())?,
+    );
+    let report = razorpdf_edit::watermark(&path, &output, &stamp, arg_bool(args, "under"))
+        .map_err(|e| e.to_string())?;
+    serde_json::to_string_pretty(&report).map_err(|e| e.to_string())
+}
+
+async fn tool_list_pdf_form_fields(args: &Value) -> Result<String, String> {
+    let path = PathBuf::from(arg_path(args)?);
+    let fields = razorpdf_edit::list_fields(&path).map_err(|e| e.to_string())?;
+    serde_json::to_string_pretty(&json!({"path": path, "fields": fields}))
+        .map_err(|e| e.to_string())
+}
+
+async fn tool_fill_pdf_form(args: &Value) -> Result<String, String> {
+    let path = PathBuf::from(arg_path(args)?);
+    let output = arg_output(args)?;
+    let raw = args
+        .get("values")
+        .and_then(Value::as_object)
+        .ok_or_else(|| "missing required argument: values (object of field values)".to_string())?;
+    let mut values = std::collections::BTreeMap::new();
+    for (name, value) in raw {
+        let converted = match value {
+            Value::String(text) => razorpdf_edit::FieldValue::Text(text.clone()),
+            Value::Bool(flag) => razorpdf_edit::FieldValue::Bool(*flag),
+            _ => {
+                return Err(format!(
+                    "invalid value for field '{name}': expected a string or boolean"
+                ));
+            }
+        };
+        values.insert(name.clone(), converted);
+    }
+    let count = values.len();
+    razorpdf_edit::fill_form(&path, &output, &values, arg_bool(args, "flatten"))
+        .map_err(|e| e.to_string())?;
+    serde_json::to_string_pretty(&json!({
+        "output": output,
+        "flatten": arg_bool(args, "flatten"),
+        "filled": count,
+    }))
+    .map_err(|e| e.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1079,7 +1290,7 @@ mod tests {
     }
 
     #[test]
-    fn list_advertises_fifteen_tools() {
+    fn list_advertises_nineteen_tools() {
         let list = tools_list();
         let names: Vec<&str> = list
             .get("tools")
@@ -1088,7 +1299,7 @@ mod tests {
             .iter()
             .filter_map(|t| t.get("name").and_then(Value::as_str))
             .collect();
-        assert_eq!(names.len(), 15);
+        assert_eq!(names.len(), 19);
         for expected in [
             "parse_pdf",
             "inspect_pdf_layout",
@@ -1105,6 +1316,10 @@ mod tests {
             "rotate_pdf_pages",
             "encrypt_pdf",
             "decrypt_pdf",
+            "stamp_pdf",
+            "add_pdf_watermark",
+            "list_pdf_form_fields",
+            "fill_pdf_form",
         ] {
             assert!(names.contains(&expected), "missing {expected}: {names:?}");
         }
@@ -1117,8 +1332,8 @@ mod tests {
             .get("tools")
             .and_then(Value::as_array)
             .expect("tools array");
-        // Non-vacuous: the per-tool loop below must cover all fifteen tools.
-        assert_eq!(tools.len(), 15);
+        // Non-vacuous: the per-tool loop below must cover all nineteen tools.
+        assert_eq!(tools.len(), 19);
         for tool in tools {
             let name = tool.get("name").and_then(Value::as_str).expect("tool name");
             let ann = tool
@@ -1137,7 +1352,14 @@ mod tests {
             }
             let editing = matches!(
                 name,
-                "merge_pdfs" | "split_pdf" | "rotate_pdf_pages" | "encrypt_pdf" | "decrypt_pdf"
+                "merge_pdfs"
+                    | "split_pdf"
+                    | "rotate_pdf_pages"
+                    | "encrypt_pdf"
+                    | "decrypt_pdf"
+                    | "stamp_pdf"
+                    | "add_pdf_watermark"
+                    | "fill_pdf_form"
             );
             assert_eq!(ann["readOnlyHint"], !editing, "{name} readOnlyHint");
             assert_eq!(ann["destructiveHint"], editing, "{name} destructiveHint");

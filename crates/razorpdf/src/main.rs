@@ -47,6 +47,14 @@ enum Commands {
     Encrypt(EncryptArgs),
     /// Decrypt an encrypted PDF (prints a JSON report; password never echoed).
     Decrypt(DecryptArgs),
+    /// Stamp text or an image onto pages (prints a JSON report).
+    Stamp(StampArgs),
+    /// Overlay/underlay a one-page stamp PDF on every page (JSON report).
+    Watermark(WatermarkArgs),
+    /// List AcroForm fields (JSON on stdout).
+    Fields(FieldsArgs),
+    /// Fill AcroForm fields from a JSON values file (prints a JSON report).
+    FillForm(FillFormArgs),
 }
 
 #[derive(clap::Args)]
@@ -197,6 +205,87 @@ struct DecryptArgs {
     password: String,
 }
 
+#[derive(clap::Args)]
+struct StampArgs {
+    /// Input PDF path.
+    input: std::path::PathBuf,
+    /// Output PDF path.
+    #[arg(short, long)]
+    output: std::path::PathBuf,
+    /// Text to stamp (exactly one of --text / --image is required).
+    #[arg(long)]
+    text: Option<String>,
+    /// Image (PNG/JPEG) to stamp (exactly one of --text / --image).
+    #[arg(long)]
+    image: Option<std::path::PathBuf>,
+    /// 1-based page ranges to stamp, e.g. "1-3,7" (default: all pages).
+    #[arg(long)]
+    page: Option<String>,
+    /// X coordinate in PDF points (origin bottom-left).
+    #[arg(long, default_value_t = 72.0)]
+    x: f64,
+    /// Y coordinate in PDF points (origin bottom-left).
+    #[arg(long, default_value_t = 72.0)]
+    y: f64,
+    /// Font size in points (text stamps only).
+    #[arg(long, default_value_t = 24.0)]
+    font_size: f64,
+    /// Rotation in degrees counter-clockwise (text stamps only).
+    #[arg(long, default_value_t = 0.0)]
+    rotation: f64,
+    /// Opacity 0..=1.
+    #[arg(long, default_value_t = 1.0)]
+    opacity: f64,
+    /// Stamp colour: "r,g,b" floats in 0..=1 or "#RRGGBB" (text only).
+    #[arg(long, default_value = "0,0,0")]
+    color: String,
+    /// Base-14 font name, e.g. Helvetica-Bold (text stamps only).
+    #[arg(long, default_value = "Helvetica")]
+    font: String,
+    /// Placed image width in points (image stamps only).
+    #[arg(long, default_value_t = 200.0)]
+    width: f64,
+    /// Placed image height in points (image stamps only).
+    #[arg(long, default_value_t = 100.0)]
+    height: f64,
+}
+
+#[derive(clap::Args)]
+struct WatermarkArgs {
+    /// Input PDF path.
+    input: std::path::PathBuf,
+    /// Output PDF path.
+    #[arg(short, long)]
+    output: std::path::PathBuf,
+    /// One-page stamp PDF to overlay/underlay on every page.
+    #[arg(long, required = true)]
+    stamp: std::path::PathBuf,
+    /// Place the stamp under the existing page content.
+    #[arg(long)]
+    under: bool,
+}
+
+#[derive(clap::Args)]
+struct FieldsArgs {
+    /// Input PDF path.
+    input: std::path::PathBuf,
+}
+
+#[derive(clap::Args)]
+struct FillFormArgs {
+    /// Input PDF path.
+    input: std::path::PathBuf,
+    /// Output PDF path.
+    #[arg(short, long)]
+    output: std::path::PathBuf,
+    /// JSON file mapping field names to string/boolean values.
+    #[arg(long, required = true)]
+    values: std::path::PathBuf,
+    /// Bake appearances into page content and remove all widgets.
+    #[arg(long)]
+    flatten: bool,
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
@@ -240,6 +329,12 @@ async fn main() -> Result<()> {
             a.owner_password.as_deref().unwrap_or(&a.user_password),
         ),
         Some(Commands::Decrypt(a)) => commands::decrypt(&a.input, &a.output, &a.password),
+        Some(Commands::Stamp(a)) => commands::stamp(&a),
+        Some(Commands::Watermark(a)) => commands::watermark(&a.input, &a.output, &a.stamp, a.under),
+        Some(Commands::Fields(a)) => commands::fields(&a.input),
+        Some(Commands::FillForm(a)) => {
+            commands::fill_form(&a.input, &a.output, &a.values, a.flatten)
+        }
         Some(Commands::Mcp) => mcp_server::run().await,
         None => {
             Cli::command().print_help()?;

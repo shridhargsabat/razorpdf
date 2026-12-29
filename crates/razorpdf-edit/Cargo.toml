@@ -17,6 +17,7 @@ path = "src/lib.rs"
 lopdf.workspace = true
 serde.workspace = true
 thiserror.workspace = true
+image.workspace = true
 
 [dev-dependencies]
 razorpdf-core = { version = "0.3", path = "../razorpdf-core" }

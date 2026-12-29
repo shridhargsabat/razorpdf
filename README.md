@@ -219,7 +219,7 @@ From source: `cd crates/razorpdf-py && pip install maturin && maturin develop --
 
 ### 3. MCP Server (Claude Code / OpenCode / Hermes)
 
-`razorpdf` includes a built-in Model Context Protocol (MCP) JSON-RPC 2.0 server over `stdio` exposing fifteen tools: `parse_pdf`, `inspect_pdf_layout`, and `extract_pdf_tables`, plus progressive-disclosure tools `get_pdf_toc` (outline + per-page complexity scores), `search_pdf_chunks` (offline BM25 retrieval with bboxes), `read_pdf_page_range` (1-based page slices), `render_pdf_region` (WebP image blocks with citation highlights), `extract_pdf_schema` (structured JSON + field provenance), `diff_pdfs` (revision redlines), `extract_pdf_annotations_and_forms` (links, form fields, footnotes), and the editing tools `merge_pdfs`, `split_pdf`, `rotate_pdf_pages`, `encrypt_pdf`, and `decrypt_pdf` (see **Editing** below). Parsed documents are cached in memory by path + mtime, so follow-up calls on the same PDF answer in milliseconds.
+`razorpdf` includes a built-in Model Context Protocol (MCP) JSON-RPC 2.0 server over `stdio` exposing nineteen tools: `parse_pdf`, `inspect_pdf_layout`, and `extract_pdf_tables`, plus progressive-disclosure tools `get_pdf_toc` (outline + per-page complexity scores), `search_pdf_chunks` (offline BM25 retrieval with bboxes), `read_pdf_page_range` (1-based page slices), `render_pdf_region` (WebP image blocks with citation highlights), `extract_pdf_schema` (structured JSON + field provenance), `diff_pdfs` (revision redlines), `extract_pdf_annotations_and_forms` (links, form fields, footnotes), and the editing tools `merge_pdfs`, `split_pdf`, `rotate_pdf_pages`, `encrypt_pdf`, `decrypt_pdf`, `stamp_pdf`, `add_pdf_watermark`, `list_pdf_form_fields`, and `fill_pdf_form` (see **Editing** below). Parsed documents are cached in memory by path + mtime, so follow-up calls on the same PDF answer in milliseconds.
 
 **Claude Code:**
 
@@ -282,7 +282,8 @@ echo '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"parse_pdf"
 ## Editing
 
 `razorpdf-edit` (crate `razorpdf_edit`) provides structural PDF operations —
-merge, split, rotate, and AES-256 encrypt/decrypt — on the CLI, as MCP
+merge, split, rotate, and AES-256 encrypt/decrypt — plus imaging stamps
+(text, images, watermarks) and AcroForm field listing/filling — on the CLI, as MCP
 tools, and in Python. Page ranges are always **1-based** (`1-3,7,9-`).
 Editing commands print one JSON report per run to stdout; errors go to
 stderr with a non-zero exit, and passwords are never echoed.
@@ -301,6 +302,20 @@ razorpdf rotate book.pdf 180 -o rotated.pdf --pages "2-4"
 # AES-256 encrypt / decrypt (owner password defaults to the user password)
 razorpdf encrypt book.pdf -o book.locked.pdf --user-password "$PW"
 razorpdf decrypt book.locked.pdf -o book.open.pdf --password "$PW"
+
+# Stamp text (or an image with --image path.png) on pages 2-3; coordinates
+# are PDF points, origin bottom-left. --color accepts "r,g,b" or "#RRGGBB".
+razorpdf stamp book.pdf -o stamped.pdf --text "PAID" --page "2-3" \
+  --x 400 --y 700 --font-size 36 --rotation 0 --opacity 0.6 \
+  --color "#ff0000" --font Helvetica-Bold
+
+# Overlay (or --under) the first page of a stamp PDF on every page
+razorpdf watermark book.pdf -o watermarked.pdf --stamp logo.pdf [--under]
+
+# List AcroForm fields, fill them from a JSON map, optionally flatten
+razorpdf fields book.pdf
+razorpdf fill-form book.pdf -o filled.pdf --values values.json [--flatten]
+# values.json: {"FullName": "Ada Lovelace", "Subscribe": true}
 ```
 
 ```python
@@ -311,18 +326,35 @@ razorpdf.split("book.pdf", ranges="1-3,7", output="excerpt.pdf")
 razorpdf.rotate("book.pdf", output="rotated.pdf", degrees=90, pages="1-2")
 razorpdf.encrypt("book.pdf", output="locked.pdf", user_password=pw)
 razorpdf.decrypt("locked.pdf", output="open.pdf", password=pw)
+razorpdf.stamp("book.pdf", output="stamped.pdf", text="PAID", page="2-3",
+               x=400, y=700, font_size=36, opacity=0.6, color=(1.0, 0.0, 0.0),
+               font="Helvetica-Bold")
+razorpdf.watermark("book.pdf", output="marked.pdf", stamp_pdf="logo.pdf", under=False)
+razorpdf.form_fields("book.pdf")
+razorpdf.fill_form("book.pdf", output="filled.pdf",
+                   values={"FullName": "Ada Lovelace", "Subscribe": True},
+                   flatten=False)  # flatten=True bakes widgets into page content
 ```
 
 MCP tools: `merge_pdfs` (`paths`, `output`, `bookmarks?`), `split_pdf`
 (`path`, `ranges`, `output`, `rotate?`), `rotate_pdf_pages` (`path`,
 `output`, `degrees`, `pages?`), `encrypt_pdf` (`path`, `output`,
 `user_password`, `owner_password?`), `decrypt_pdf` (`path`, `output`,
-`password`). Editing tools are annotated `readOnlyHint: false` /
-`destructiveHint: true` (they create/overwrite the output file).
+`password`), `stamp_pdf` (`path`, `output`, `text?`/`image?`, `page?`,
+`x?`, `y?`, `font_size?`, `rotation?`, `opacity?`, `color?`, `font?`,
+`width?`, `height?`), `add_pdf_watermark` (`path`, `output`,
+`stamp_pdf`, `under?`), `list_pdf_form_fields` (`path`), and
+`fill_pdf_form` (`path`, `output`, `values`, `flatten?`). Editing tools
+are annotated `readOnlyHint: false` / `destructiveHint: true` (they
+create/overwrite the output file); `list_pdf_form_fields` is read-only.
 
 Limits: cross-document links are not rewritten, annotations travel with
 their page as-is, `split` drops the outline, and encrypted inputs must be
 decrypted before editing unless they open with an empty user password.
+Stamps never modify the input file. AcroForm filling covers
+text/checkbox/radio/dropdown widgets (rich-text and custom-appearance
+widgets are out of scope and get a regenerated simple appearance);
+`flatten` fidelity is verified for simple widgets.
 
 ## CLI Reference
 
@@ -340,6 +372,10 @@ decrypted before editing unless they open with an empty user password.
 | `razorpdf rotate <pdf> <degrees> -o <out> [--pages <ranges>]` | Rotate pages by 90/180/270 deg (1-based ranges); prints a JSON report |
 | `razorpdf encrypt <pdf> -o <out> --user-password <pw> [--owner-password <pw>]` | AES-256 encrypt; prints a JSON report (password never echoed) |
 | `razorpdf decrypt <pdf> -o <out> --password <pw>` | Decrypt; prints a JSON report (password never echoed) |
+| `razorpdf stamp <pdf> -o <out> (--text <s>\|--image <png>) [--page <ranges>] [--x <pt>] [--y <pt>] [--font-size <pt>] [--rotation <deg>] [--opacity <0..1>] [--color <r,g,b\|#RRGGBB>] [--font <base14>] [--width <pt>] [--height <pt>]` | Stamp text or an image onto 1-based pages (PDF points, origin bottom-left); prints a JSON report |
+| `razorpdf watermark <pdf> -o <out> --stamp <stamp.pdf> [--under]` | Overlay/underlay a one-page stamp PDF on every page; prints a JSON report |
+| `razorpdf fields <pdf>` | List AcroForm fields as JSON (`name`, `type`, `value`, `page`, `bbox`) |
+| `razorpdf fill-form <pdf> -o <out> --values <values.json> [--flatten]` | Fill AcroForm fields from a JSON string/boolean map; `--flatten` bakes widgets into page content |
 
 ## Examples
 

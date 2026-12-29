@@ -306,3 +306,110 @@ pub fn decrypt(input: &Path, output: &Path, password: &str) -> Result<()> {
     print_report(&serde_json::json!({"output": output}))?;
     Ok(())
 }
+
+/// Parse a `--color` spec: `"r,g,b"` floats in 0..=1, or `"#RRGGBB"`.
+pub fn parse_color(spec: &str) -> Result<[f32; 3]> {
+    let spec = spec.trim();
+    if let Some(hex) = spec.strip_prefix('#') {
+        if hex.len() != 6 {
+            anyhow::bail!("invalid colour '{spec}': expected #RRGGBB or r,g,b");
+        }
+        let mut rgb = [0f32; 3];
+        for (i, component) in rgb.iter_mut().enumerate() {
+            let byte = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).map_err(|_| {
+                anyhow::anyhow!("invalid colour '{spec}': expected #RRGGBB or r,g,b")
+            })?;
+            *component = f32::from(byte) / 255.0;
+        }
+        return Ok(rgb);
+    }
+    let parts: Vec<&str> = spec.split(',').collect();
+    if parts.len() != 3 {
+        anyhow::bail!("invalid colour '{spec}': expected #RRGGBB or r,g,b");
+    }
+    let mut rgb = [0f32; 3];
+    for (i, part) in parts.iter().enumerate() {
+        let value: f32 = part
+            .trim()
+            .parse()
+            .map_err(|_| anyhow::anyhow!("invalid colour '{spec}': '{part}' is not a number"))?;
+        if !value.is_finite() || !(0.0..=1.0).contains(&value) {
+            anyhow::bail!("invalid colour '{spec}': components must be in 0..=1");
+        }
+        rgb[i] = value;
+    }
+    Ok(rgb)
+}
+
+/// Stamp text or an image onto pages (one JSON report on stdout).
+pub fn stamp(args: &crate::StampArgs) -> Result<()> {
+    let report = match (&args.text, &args.image) {
+        (Some(_), Some(_)) => {
+            anyhow::bail!("exactly one of --text or --image is required, not both");
+        }
+        (None, None) => {
+            anyhow::bail!("exactly one of --text or --image is required");
+        }
+        (Some(text), None) => razorpdf_edit::stamp_text(
+            &args.input,
+            &args.output,
+            args.page.as_deref(),
+            text,
+            args.x,
+            args.y,
+            args.font_size,
+            args.rotation,
+            args.opacity,
+            parse_color(&args.color)?,
+            &args.font,
+        )?,
+        (None, Some(image)) => razorpdf_edit::stamp_image(
+            &args.input,
+            &args.output,
+            args.page.as_deref(),
+            image,
+            args.x,
+            args.y,
+            args.width,
+            args.height,
+            args.opacity,
+        )?,
+    };
+    print_report(&report)
+}
+
+/// Overlay/underlay a one-page stamp PDF (one JSON report on stdout).
+pub fn watermark(input: &Path, output: &Path, stamp: &Path, under: bool) -> Result<()> {
+    let report = razorpdf_edit::watermark(input, output, stamp, under)?;
+    print_report(&report)
+}
+
+/// List AcroForm fields (JSON on stdout).
+pub fn fields(input: &Path) -> Result<()> {
+    let fields = razorpdf_edit::list_fields(input)?;
+    print_report(&serde_json::json!({"input": input, "fields": fields}))
+}
+
+/// Fill AcroForm fields from a JSON values file (one JSON report).
+pub fn fill_form(input: &Path, output: &Path, values_path: &Path, flatten: bool) -> Result<()> {
+    let text = std::fs::read_to_string(values_path)
+        .with_context(|| format!("read values {}", values_path.display()))?;
+    let raw: std::collections::BTreeMap<String, serde_json::Value> =
+        serde_json::from_str(&text).with_context(|| "parse values JSON object")?;
+    let mut values = std::collections::BTreeMap::new();
+    for (name, value) in raw {
+        let converted = match &value {
+            serde_json::Value::String(text) => razorpdf_edit::FieldValue::Text(text.clone()),
+            serde_json::Value::Bool(flag) => razorpdf_edit::FieldValue::Bool(*flag),
+            _ => anyhow::bail!("invalid value for field '{name}': expected a string or boolean"),
+        };
+        values.insert(name, converted);
+    }
+    let count = values.len();
+    razorpdf_edit::fill_form(input, output, &values, flatten)?;
+    print_report(&serde_json::json!({
+        "output": output,
+        "flatten": flatten,
+        "filled": count,
+    }))
+}

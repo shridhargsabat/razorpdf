@@ -12,6 +12,7 @@ use std::sync::{Arc, OnceLock};
 
 use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
+use pyo3::types::PyDict;
 use razorpdf_core::{
     assembler,
     emitter::{self},
@@ -420,6 +421,179 @@ fn decrypt(py: Python<'_>, path: &str, output: &str, password: &str) -> PyResult
     Ok(pythonize::pythonize(py, &value)?.unbind())
 }
 
+/// Stamp text or an image onto PDF pages.
+///
+/// Exactly one of `text` or `image` (a PNG/JPEG path) is required.
+/// Coordinates are PDF points (origin bottom-left). `page` is a 1-based
+/// range spec such as `"1-3,7"` (default: all pages); `color` is an
+/// `(r, g, b)` tuple of floats in 0..=1. Returns `{output, page_count,
+/// pages}`.
+#[pyfunction]
+#[pyo3(signature = (
+    path, output, text=None, image=None, page=None, x=72.0, y=72.0,
+    font_size=24.0, rotation=0.0, opacity=1.0, color=None, font="Helvetica",
+    width=200.0, height=100.0
+))]
+#[allow(clippy::too_many_arguments)]
+fn stamp(
+    py: Python<'_>,
+    path: &str,
+    output: &str,
+    text: Option<&str>,
+    image: Option<&str>,
+    page: Option<&str>,
+    x: f64,
+    y: f64,
+    font_size: f64,
+    rotation: f64,
+    opacity: f64,
+    color: Option<(f32, f32, f32)>,
+    font: &str,
+    width: f64,
+    height: f64,
+) -> PyResult<Py<PyAny>> {
+    let (path, output, text, image, page, font) = (
+        path.to_string(),
+        output.to_string(),
+        text.map(str::to_string),
+        image.map(str::to_string),
+        page.map(str::to_string),
+        font.to_string(),
+    );
+    let report = py
+        .detach(|| {
+            let input = std::path::Path::new(&path);
+            let out = std::path::Path::new(&output);
+            match (&text, &image) {
+                (Some(text), None) => {
+                    let (r, g, b) = color.unwrap_or((0.0, 0.0, 0.0));
+                    razorpdf_edit::stamp_text(
+                        input,
+                        out,
+                        page.as_deref(),
+                        text,
+                        x,
+                        y,
+                        font_size,
+                        rotation,
+                        opacity,
+                        [r, g, b],
+                        &font,
+                    )
+                    .map_err(|e| e.to_string())
+                }
+                (None, Some(image)) => razorpdf_edit::stamp_image(
+                    input,
+                    out,
+                    page.as_deref(),
+                    std::path::Path::new(image),
+                    x,
+                    y,
+                    width,
+                    height,
+                    opacity,
+                )
+                .map_err(|e| e.to_string()),
+                (Some(_), Some(_)) => {
+                    Err("exactly one of text or image is required, not both".to_string())
+                }
+                (None, None) => Err("exactly one of text or image is required".to_string()),
+            }
+        })
+        .map_err(PyRuntimeError::new_err)?;
+    Ok(pythonize::pythonize(py, &report)?.unbind())
+}
+
+/// Overlay (or underlay) a one-page stamp PDF on every page.
+///
+/// The stamp page is scaled to each page's `/MediaBox`. Returns
+/// `{output, page_count, stamp_pdf, under}`.
+#[pyfunction]
+#[pyo3(signature = (path, output, stamp_pdf, under=false))]
+fn watermark(
+    py: Python<'_>,
+    path: &str,
+    output: &str,
+    stamp_pdf: &str,
+    under: bool,
+) -> PyResult<Py<PyAny>> {
+    let (path, output, stamp_pdf) = (path.to_string(), output.to_string(), stamp_pdf.to_string());
+    let report = py
+        .detach(|| {
+            razorpdf_edit::watermark(
+                std::path::Path::new(&path),
+                std::path::Path::new(&output),
+                std::path::Path::new(&stamp_pdf),
+                under,
+            )
+            .map_err(|e| e.to_string())
+        })
+        .map_err(PyRuntimeError::new_err)?;
+    Ok(pythonize::pythonize(py, &report)?.unbind())
+}
+
+/// List AcroForm fields of a PDF.
+///
+/// Returns a list of `{name, type, value, page, bbox}` dicts (`value`,
+/// `page`, and `bbox` are `None` when absent).
+#[pyfunction]
+#[pyo3(signature = (path,))]
+fn form_fields(py: Python<'_>, path: &str) -> PyResult<Py<PyAny>> {
+    let path = path.to_string();
+    let fields = py
+        .detach(|| {
+            razorpdf_edit::list_fields(std::path::Path::new(&path)).map_err(|e| e.to_string())
+        })
+        .map_err(PyRuntimeError::new_err)?;
+    Ok(pythonize::pythonize(py, &fields)?.unbind())
+}
+
+/// Fill AcroForm fields by name, optionally flattening widgets.
+///
+/// `values` maps field names to strings or booleans. Unknown names
+/// raise rather than being ignored. With `flatten=True`, appearances
+/// are baked into page content and all widgets are removed. Returns
+/// `{output, flatten, filled}`.
+#[pyfunction]
+#[pyo3(signature = (path, output, values, flatten=false))]
+fn fill_form(
+    py: Python<'_>,
+    path: &str,
+    output: &str,
+    values: &Bound<'_, PyDict>,
+    flatten: bool,
+) -> PyResult<Py<PyAny>> {
+    let mut converted = std::collections::BTreeMap::new();
+    for (key, value) in values.iter() {
+        let name: String = key
+            .extract()
+            .map_err(|_| PyValueError::new_err("values keys must be strings"))?;
+        if let Ok(text) = value.extract::<String>() {
+            converted.insert(name, razorpdf_edit::FieldValue::Text(text));
+        } else if let Ok(flag) = value.extract::<bool>() {
+            converted.insert(name, razorpdf_edit::FieldValue::Bool(flag));
+        } else {
+            return Err(PyValueError::new_err(format!(
+                "invalid value for field '{name}': expected a string or boolean"
+            )));
+        }
+    }
+    let count = converted.len();
+    let (path, output) = (path.to_string(), output.to_string());
+    py.detach(|| {
+        razorpdf_edit::fill_form(
+            std::path::Path::new(&path),
+            std::path::Path::new(&output),
+            &converted,
+            flatten,
+        )
+        .map_err(|e| e.to_string())
+    })
+    .map_err(PyRuntimeError::new_err)?;
+    let value = serde_json::json!({"output": output, "flatten": flatten, "filled": count});
+    Ok(pythonize::pythonize(py, &value)?.unbind())
+}
+
 /// Python module definition.
 #[pymodule]
 fn razorpdf(m: &Bound<'_, PyModule>) -> PyResult<()> {
@@ -436,5 +610,9 @@ fn razorpdf(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(rotate, m)?)?;
     m.add_function(wrap_pyfunction!(encrypt, m)?)?;
     m.add_function(wrap_pyfunction!(decrypt, m)?)?;
+    m.add_function(wrap_pyfunction!(stamp, m)?)?;
+    m.add_function(wrap_pyfunction!(watermark, m)?)?;
+    m.add_function(wrap_pyfunction!(form_fields, m)?)?;
+    m.add_function(wrap_pyfunction!(fill_form, m)?)?;
     Ok(())
 }

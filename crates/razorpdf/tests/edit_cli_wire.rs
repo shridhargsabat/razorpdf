@@ -99,3 +99,148 @@ fn cli_rotate_encrypt_decrypt_roundtrip() {
         "stderr leaked password: {stderr}"
     );
 }
+
+#[test]
+fn cli_stamp_watermark_fields_fillform_roundtrip() {
+    let src = fixture_pdf(
+        "cli-p2-src",
+        razorpdf_core::test_fixtures::split_paragraph_pdf(),
+    );
+    let stamp_src = fixture_pdf(
+        "cli-p2-stamp-src",
+        razorpdf_core::test_fixtures::single_col_clean_pdf(),
+    );
+    let form_src = fixture_pdf(
+        "cli-p2-form",
+        razorpdf_core::test_fixtures::annotated_form_pdf(),
+    );
+
+    // Text stamp on page 2 only.
+    let stamped = output_pdf("cli-p2-stamped");
+    let (ok, report, stderr) = run_json(&[
+        "stamp",
+        &src,
+        "-o",
+        &stamped,
+        "--text",
+        "CLISTAMP",
+        "--page",
+        "2",
+        "--x",
+        "72",
+        "--y",
+        "700",
+        "--font-size",
+        "18",
+        "--opacity",
+        "0.5",
+        "--color",
+        "#ff0000",
+        "--font",
+        "Helvetica-Bold",
+    ]);
+    assert!(ok, "stamp failed: {stderr}");
+    assert_eq!(report["page_count"], 2);
+    assert_eq!(report["pages"], serde_json::json!([2]));
+    assert_eq!(report["output"], stamped);
+    assert!(std::path::Path::new(&stamped).exists());
+
+    // Both --text and --image: non-zero exit naming the choice.
+    let (ok, _report, stderr) = run_json(&[
+        "stamp",
+        &src,
+        "-o",
+        &stamped,
+        "--text",
+        "X",
+        "--image",
+        "/nonexistent.png",
+    ]);
+    assert!(!ok, "text+image must fail");
+    assert!(stderr.contains("exactly one"), "stderr: {stderr}");
+
+    // Watermark keeps the page count.
+    let wm = output_pdf("cli-p2-wm");
+    let (ok, report, stderr) = run_json(&["watermark", &src, "-o", &wm, "--stamp", &stamp_src]);
+    assert!(ok, "watermark failed: {stderr}");
+    assert_eq!(report["page_count"], 2);
+    assert!(std::path::Path::new(&wm).exists());
+
+    // Fields listing on the annotated-form fixture.
+    let (ok, report, stderr) = run_json(&["fields", &form_src]);
+    assert!(ok, "fields failed: {stderr}");
+    let fields = report["fields"].as_array().expect("fields array");
+    assert!(!fields.is_empty(), "{report}");
+    let fullname = fields
+        .iter()
+        .find(|f| f["name"] == "FullName")
+        .unwrap_or_else(|| panic!("FullName missing: {report}"));
+    assert_eq!(fullname["type"], "text");
+    assert_eq!(fullname["value"], "Ada Lovelace");
+
+    // Fill from a values JSON file, then list shows the new value.
+    let dir = std::env::temp_dir().join("razorpdf-cli-wire");
+    let values_path = dir.join("cli-p2-values.json");
+    std::fs::write(
+        &values_path,
+        r#"{"FullName": "CLI User", "Subscribe": true}"#,
+    )
+    .expect("write values");
+    let filled = output_pdf("cli-p2-filled");
+    let (ok, report, stderr) = run_json(&[
+        "fill-form",
+        &form_src,
+        "-o",
+        &filled,
+        "--values",
+        values_path.to_str().expect("values path"),
+    ]);
+    assert!(ok, "fill-form failed: {stderr}");
+    assert_eq!(report["filled"], 2);
+    let (ok, report, stderr) = run_json(&["fields", &filled]);
+    assert!(ok, "fields after fill failed: {stderr}");
+    let fields = report["fields"].as_array().expect("fields array");
+    let fullname = fields
+        .iter()
+        .find(|f| f["name"] == "FullName")
+        .unwrap_or_else(|| panic!("FullName missing after fill: {report}"));
+    assert_eq!(fullname["value"], "CLI User");
+
+    // Unknown field: non-zero exit naming it.
+    std::fs::write(&values_path, r#"{"NoSuchField": "x"}"#).expect("write bad values");
+    let (ok, _report, stderr) = run_json(&[
+        "fill-form",
+        &form_src,
+        "-o",
+        &filled,
+        "--values",
+        values_path.to_str().expect("values path"),
+    ]);
+    assert!(!ok, "unknown field must fail");
+    assert!(stderr.contains("NoSuchField"), "stderr: {stderr}");
+
+    // Flatten: zero fields remain.
+    std::fs::write(
+        &values_path,
+        r#"{"FullName": "Flat77", "Subscribe": false}"#,
+    )
+    .expect("write flatten values");
+    let flat = output_pdf("cli-p2-flat");
+    let (ok, _report, stderr) = run_json(&[
+        "fill-form",
+        &form_src,
+        "-o",
+        &flat,
+        "--values",
+        values_path.to_str().expect("values path"),
+        "--flatten",
+    ]);
+    assert!(ok, "flatten failed: {stderr}");
+    let (ok, report, stderr) = run_json(&["fields", &flat]);
+    assert!(ok, "fields after flatten failed: {stderr}");
+    assert_eq!(
+        report["fields"].as_array().expect("fields array").len(),
+        0,
+        "{report}"
+    );
+}
