@@ -697,12 +697,28 @@ fn wire_redraw_pdf_page_against_mock_endpoint() {
             "ocr": false
         }),
     );
-    assert!(!is_tool_error(&out), "{}", tool_text(&out));
-    let parsed: serde_json::Value = serde_json::from_str(tool_text(&out)).expect("json");
-    assert_eq!(parsed["page"], 1);
-    assert_eq!(parsed["ocr"], "disabled");
-    assert!(parsed["width_px"].as_u64().expect("width") > 0, "{parsed}");
-    assert!(std::path::Path::new(&out_path).exists());
+    // Redraw requires a REAL raster (pdftoppm); there is no synthetic
+    // fallback. With poppler present the redraw succeeds; without it
+    // the tool must surface the typed raster error instead. Probe
+    // like the tesseract test below so the suite stays green on
+    // hosts (and CI runners) without poppler.
+    let pdftoppm_present = std::process::Command::new("pdftoppm")
+        .arg("-v")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+    if pdftoppm_present {
+        assert!(!is_tool_error(&out), "{}", tool_text(&out));
+        let parsed: serde_json::Value = serde_json::from_str(tool_text(&out)).expect("json");
+        assert_eq!(parsed["page"], 1);
+        assert_eq!(parsed["ocr"], "disabled");
+        assert!(parsed["width_px"].as_u64().expect("width") > 0, "{parsed}");
+        assert!(std::path::Path::new(&out_path).exists());
+    } else {
+        assert!(is_tool_error(&out), "{out}");
+        assert!(tool_text(&out).contains("pdftoppm"), "{}", tool_text(&out));
+    }
     // Server stays alive after the network-dialling tool.
     let pong = mcp.request("ping", serde_json::json!({}));
     assert_eq!(pong["result"], serde_json::json!({}));
