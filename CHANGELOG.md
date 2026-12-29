@@ -3,6 +3,36 @@
 All notable changes to razorpdf are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
+## [0.4.2] - 2026-12-29
+
+### Fixed
+
+- `split` no longer leaves removed pages' form fields — and their
+  values — in the output when a widget has no page reference (`/P`):
+  widgets are now traced through each page's annotations as well.
+- `split` removes image/form resources that only removed pages drew,
+  even when kept and removed pages share one `/Resources` dictionary,
+  resolving names in the resource context that actually draws them,
+  so a removed page's scan is no longer reachable through a kept
+  page. The documentation now states exactly what `split` guarantees:
+  removed-page annotations/form fields and undrawn `/XObject` entries
+  are pruned, while other shared resource categories (such as
+  `/Pattern`) are not.
+- `replace_text` sizes its replacement rectangle and text from real
+  glyph widths (the font's `/Widths` table when present, with
+  character-spacing accounted for), so text following a replacement
+  is no longer painted over. The auto-fit now uses those same widths
+  and shrinks the replacement to fit the rectangle, and matches must
+  sit on the same baseline so a word on a neighbouring line is no
+  longer claimed and blanked instead. Text drawn inside Form
+  XObjects is recognised as belonging to the form and is no longer
+  claimed as page text.
+- `stamp` and `flatten` overlay wrapping no longer rewrites a page's
+  original content streams: the `q … Q` markers are now separate
+  streams around the untouched originals. Pages whose content uses
+  an indirect `/Filter`, an array `/DecodeParms`, or a stream shared
+  by two pages are no longer corrupted by the wrap.
+
 ## [0.4.1] - 2026-12-29
 
 ### Fixed
@@ -238,6 +268,7 @@ a progressive-disclosure MCP server, and expanded Python bindings.
 - `tests/test_py_smoke_v02.py`: 6-test wheel smoke suite covering all
   four bindings plus concurrent-parse GIL release.
 
+[0.4.2]: https://github.com/shridhargsabat/razorpdf/releases/tag/v0.4.2
 [0.4.1]: https://github.com/shridhargsabat/razorpdf/releases/tag/v0.4.1
 [0.4.0]: https://github.com/shridhargsabat/razorpdf/releases/tag/v0.4.0
 [0.3.0]: https://github.com/shridhargsabat/razorpdf/releases/tag/v0.3.0
