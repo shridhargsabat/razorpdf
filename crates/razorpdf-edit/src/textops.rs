@@ -153,6 +153,10 @@ struct Candidate {
     /// Span font size before any auto-fit shrink (baseline tolerance
     /// and fit decisions are relative to the original line).
     orig_font_size: f64,
+    /// True when `font_size` came from the explicit override rather
+    /// than auto-fit: a replacement wider than the real-width rect
+    /// is then reported overflowed instead of silently shrunk.
+    explicit_size: bool,
     baseline_pdf_y: f64,
     /// Real-width placement filled in by `blank_candidates` from the
     /// matched operator's own origin: PDF-space (x, baseline y) of
@@ -331,13 +335,32 @@ pub fn replace_text_with_options(
             .get(&(page_no as u32))
             .map(|&page_id| page_box(&doc, page_id))
             .unwrap_or([0.0, 0.0, f64::from(page.width), f64::from(page.height)]);
+        // Real `/Widths` advances keyed by `/BaseFont` (core span
+        // `font_name`), so the auto-fit / explicit-size decisions in
+        // collect use the SAME widths the paint rectangle is built
+        // from at blanking time — not the generic family table.
+        let widths_by_base_font = doc
+            .get_pages()
+            .get(&(page_no as u32))
+            .and_then(|&page_id| doc.get_dictionary(page_id).ok())
+            .and_then(|dict| dict.get(b"Resources").ok().cloned())
+            .map(|resources| font_widths_by_base_font(&doc, &resources))
+            .unwrap_or_default();
         for rule in rules {
-            collect_page_candidates(page_no, page, page_box_arr, rule, options, &mut collect_out);
+            collect_page_candidates(
+                page_no,
+                page,
+                page_box_arr,
+                &widths_by_base_font,
+                rule,
+                options,
+                &mut collect_out,
+            );
         }
     }
     let CollectOut {
         mut candidates,
-        overflowed,
+        mut overflowed,
         mut skipped,
     } = collect_out;
 
@@ -350,25 +373,26 @@ pub fn replace_text_with_options(
     let mut replaced: Vec<Replacement> = Vec::new();
     let mut paint_by_page: HashMap<usize, Vec<&Candidate>> = HashMap::new();
     for (candidate, outcome) in candidates.iter().zip(outcomes.iter()) {
+        // Report bbox: the operator-true placement when blanking
+        // recorded one (real-width x-extent at the candidate's
+        // y-extent), else the collect-time estimate.
+        let bbox = match candidate.paint_origin_pdf {
+            Some((paint_x, _)) if candidate.paint_width_pt > 0.0 => {
+                let box_x0 = doc
+                    .get_pages()
+                    .get(&(candidate.page as u32))
+                    .map(|&page_id| page_box(&doc, page_id)[0])
+                    .unwrap_or(0.0);
+                [
+                    paint_x - box_x0,
+                    candidate.bbox_tl[1],
+                    paint_x + candidate.paint_width_pt - box_x0,
+                    candidate.bbox_tl[3],
+                ]
+            }
+            _ => candidate.bbox_tl,
+        };
         if *outcome == BlankOutcome::Blanked {
-            // Report the operator-true bbox when blanking recorded
-            // one: real-width x-extent at the candidate's y-extent.
-            let bbox = match candidate.paint_origin_pdf {
-                Some((paint_x, _)) if candidate.paint_width_pt > 0.0 => {
-                    let box_x0 = doc
-                        .get_pages()
-                        .get(&(candidate.page as u32))
-                        .map(|&page_id| page_box(&doc, page_id)[0])
-                        .unwrap_or(0.0);
-                    [
-                        paint_x - box_x0,
-                        candidate.bbox_tl[1],
-                        paint_x + candidate.paint_width_pt - box_x0,
-                        candidate.bbox_tl[3],
-                    ]
-                }
-                _ => candidate.bbox_tl,
-            };
             replaced.push(Replacement {
                 page: candidate.page,
                 bbox,
@@ -380,6 +404,18 @@ pub fn replace_text_with_options(
                 .entry(candidate.page)
                 .or_default()
                 .push(candidate);
+        } else if *outcome == BlankOutcome::Overflowed {
+            // The real-width rect (recorded at blanking) is too
+            // narrow for the replacement at the chosen size; the
+            // original was left untouched (never blanked).
+            overflowed.push(OverflowedReplacement {
+                page: candidate.page,
+                bbox,
+                find: candidate.find.clone(),
+                replace: candidate.replace.clone(),
+                required_width: text_width(&candidate.replace, candidate.font_size),
+                font_size: candidate.font_size,
+            });
         } else {
             let reason = match outcome {
                 BlankOutcome::Rotated => {
@@ -508,6 +544,7 @@ fn collect_page_candidates(
     page_no: usize,
     page: &razorpdf_core::RawPageElements,
     page_box_arr: [f64; 4],
+    widths_by_base_font: &HashMap<String, FontWidths>,
     rule: &TextRule,
     options: &ReplaceTextOptions,
     out: &mut CollectOut,
@@ -553,23 +590,33 @@ fn collect_page_candidates(
                 });
                 continue;
             }
-            // Sub-bbox from real base-14-family advances of the span
-            // text before/inside the match (core's span width itself
-            // is a 0.55em estimate; the exact operator placement is
-            // recomputed at blanking time from the font's widths).
+            // Sub-bbox from the span font's real advances (its own
+            // `/Widths` when present, else the base-14 family table)
+            // for the text before/inside the match: the same widths
+            // blanking builds the paint rect from, so the auto-fit /
+            // explicit-size decision below agrees with the rect the
+            // replacement is actually painted into. (Core's span
+            // width itself is a 0.55em estimate; the exact operator
+            // placement is recomputed at blanking time, and
+            // `blank_candidates` re-checks the fit against it.)
             let span_len = span.text.len().max(1) as f64;
             let family = base14_family_of(&span.font_name);
+            let span_widths = widths_by_base_font.get(&span.font_name);
+            let byte_width = |b: u8| match span_widths {
+                Some(widths) => widths[usize::from(b)],
+                None => family_width(family, b),
+            };
             let prefix_width = span.text.get(..start).map(|prefix| {
                 winansi_bytes(prefix)
                     .iter()
-                    .map(|&b| family_width(family, b))
+                    .map(|&b| byte_width(b))
                     .sum::<f64>()
                     * orig_size
                     / 1000.0
             });
             let match_width = winansi_bytes(&rule.find)
                 .iter()
-                .map(|&b| family_width(family, b))
+                .map(|&b| byte_width(b))
                 .sum::<f64>()
                 * orig_size
                 / 1000.0;
@@ -633,6 +680,7 @@ fn collect_page_candidates(
                 replace: rule.replace.clone(),
                 font_size: chosen,
                 orig_font_size: orig_size,
+                explicit_size: options.font_size.is_some(),
                 // Core span bboxes start at the baseline: y1 (top-left
                 // origin, relative to the box top) is exactly the
                 // baseline, so PDF baseline y = box_top - y1. Using the
@@ -838,6 +886,10 @@ enum BlankOutcome {
     /// (`Do`); page-stream blanking cannot reach it, so it is
     /// refused rather than painting over a page operator.
     InForm,
+    /// Located and horizontal, but the replacement at the chosen
+    /// size is wider than the match's real-width advance; left
+    /// untouched (never blanked) and reported overflowed.
+    Overflowed,
 }
 
 /// Two hits whose distances to the candidate baseline start differ by
@@ -921,6 +973,7 @@ fn blank_candidates(
             // Scope the immutable candidate borrow so the recorded
             // paint placement can be written back afterwards.
             let mut placement: Option<((f64, f64), f64)> = None;
+            let mut refit_size: Option<f64> = None;
             {
                 let candidate = &candidates[idx];
                 let hits = locate_hits(candidate, &shown, &box_arr, &claimed);
@@ -946,13 +999,46 @@ fn blank_candidates(
                     continue;
                 }
                 if is_horizontal_linear(&hit.linear) {
-                    placement = Some(hit_paint_placement(hit, first.range));
-                    claimed.push((hit.stream, hit.op_index, first.range));
-                    blanks
-                        .entry((hit.stream, hit.op_index))
-                        .or_default()
-                        .push(first.range);
-                    outcomes[idx] = BlankOutcome::Blanked;
+                    let (origin, width_pt) = hit_paint_placement(hit, first.range);
+                    placement = Some((origin, width_pt));
+                    // Refit safeguard against the authoritative
+                    // real-width rect BEFORE claiming/blanking: the
+                    // collect-time fit may still disagree with this
+                    // operator's widths (Tc/Tw/TJ advances, or two
+                    // same-name fonts with different `/Widths`).
+                    // Painted width must never exceed the rect.
+                    let painted_pt = text_width(&candidate.replace, candidate.font_size);
+                    let mut overflowed = false;
+                    if painted_pt > 0.0 && painted_pt > width_pt + 0.5 {
+                        if candidate.explicit_size {
+                            overflowed = true;
+                        } else {
+                            let repl_thousandths =
+                                removed_width_thousandths(&winansi_bytes(&candidate.replace));
+                            let fit = if repl_thousandths > 0.0 {
+                                width_pt * 1000.0 / repl_thousandths
+                            } else {
+                                candidate.orig_font_size
+                            };
+                            let size = candidate.orig_font_size.min(fit);
+                            if size < MIN_FONT_SIZE {
+                                refit_size = Some(MIN_FONT_SIZE);
+                                overflowed = true;
+                            } else {
+                                refit_size = Some(size);
+                            }
+                        }
+                    }
+                    if overflowed {
+                        outcomes[idx] = BlankOutcome::Overflowed;
+                    } else {
+                        claimed.push((hit.stream, hit.op_index, first.range));
+                        blanks
+                            .entry((hit.stream, hit.op_index))
+                            .or_default()
+                            .push(first.range);
+                        outcomes[idx] = BlankOutcome::Blanked;
+                    }
                 } else {
                     // Rotated/vertical/mirrored run: blanking and painting
                     // horizontally would corrupt it — skip.
@@ -962,6 +1048,9 @@ fn blank_candidates(
             if let Some((origin, width_pt)) = placement {
                 candidates[idx].paint_origin_pdf = Some(origin);
                 candidates[idx].paint_width_pt = width_pt;
+            }
+            if let Some(size) = refit_size {
+                candidates[idx].font_size = size;
             }
         }
         if blanks.is_empty() {
@@ -1385,10 +1474,9 @@ fn resolve_ref<'a>(doc: &'a lopdf::Document, obj: &'a Object) -> &'a Object {
     }
 }
 
-/// Advance widths for one font dictionary: the font's own `/Widths`
-/// (codes from `/FirstChar`) when present, else its base-14 family
-/// table. Type0 fonts take the family from their descendant.
-fn font_widths_for_dict(doc: &lopdf::Document, dict: &Dictionary) -> FontWidths {
+/// The dictionary carrying a font's `/BaseFont` and `/Widths`:
+/// Type0 fonts take both from their first descendant.
+fn effective_font_dict<'a>(doc: &'a lopdf::Document, dict: &'a Dictionary) -> &'a Dictionary {
     let subtype = dict
         .get(b"Subtype")
         .ok()
@@ -1401,28 +1489,58 @@ fn font_widths_for_dict(doc: &lopdf::Document, dict: &Dictionary) -> FontWidths 
             }
         })
         .unwrap_or_default();
-    let effective: &Dictionary = if subtype == "Type0" {
-        dict.get(b"DescendantFonts")
-            .ok()
-            .map(|o| resolve_ref(doc, o))
-            .and_then(|o| {
-                if let Object::Array(items) = o {
-                    items.first().map(|item| resolve_ref(doc, item))
-                } else {
-                    None
-                }
-            })
-            .and_then(|o| {
-                if let Object::Dictionary(inner) = o {
-                    Some(inner)
-                } else {
-                    None
-                }
-            })
-            .unwrap_or(dict)
+    if subtype != "Type0" {
+        return dict;
+    }
+    dict.get(b"DescendantFonts")
+        .ok()
+        .map(|o| resolve_ref(doc, o))
+        .and_then(|o| {
+            if let Object::Array(items) = o {
+                items.first().map(|item| resolve_ref(doc, item))
+            } else {
+                None
+            }
+        })
+        .and_then(|o| {
+            if let Object::Dictionary(inner) = o {
+                Some(inner)
+            } else {
+                None
+            }
+        })
+        .unwrap_or(dict)
+}
+
+/// `/BaseFont` name of a font dictionary with any subset prefix
+/// (`ABCDEF+`) stripped — the form core span `font_name` carries.
+fn base_font_name(doc: &lopdf::Document, dict: &Dictionary) -> String {
+    let effective = effective_font_dict(doc, dict);
+    let raw = effective
+        .get(b"BaseFont")
+        .ok()
+        .map(|o| resolve_ref(doc, o))
+        .and_then(|o| {
+            if let Object::Name(name) = o {
+                Some(String::from_utf8_lossy(name).into_owned())
+            } else {
+                None
+            }
+        })
+        .unwrap_or_default();
+    let bytes = raw.as_bytes();
+    if bytes.len() > 7 && bytes[6] == b'+' && bytes[..6].iter().all(|b| b.is_ascii_uppercase()) {
+        raw[7..].to_string()
     } else {
-        dict
-    };
+        raw
+    }
+}
+
+/// Advance widths for one font dictionary: the font's own `/Widths`
+/// (codes from `/FirstChar`) when present, else its base-14 family
+/// table. Type0 fonts take the family from their descendant.
+fn font_widths_for_dict(doc: &lopdf::Document, dict: &Dictionary) -> FontWidths {
+    let effective: &Dictionary = effective_font_dict(doc, dict);
     let base_font = effective
         .get(b"BaseFont")
         .ok()
@@ -1490,6 +1608,32 @@ fn font_widths_map(doc: &lopdf::Document, resources: &Object) -> HashMap<Vec<u8>
         let resolved = resolve_ref(doc, &obj);
         if let Object::Dictionary(font_dict) = resolved {
             out.insert(name, font_widths_for_dict(doc, font_dict));
+        }
+    }
+    out
+}
+
+/// `/BaseFont`-name -> advance-widths map for a resources object,
+/// for consumers that only know a span's font name. Resource names
+/// are visited in sorted order so the result is deterministic when
+/// two resources share a base font (the first wins).
+fn font_widths_by_base_font(
+    doc: &lopdf::Document,
+    resources: &Object,
+) -> HashMap<String, FontWidths> {
+    let mut fonts: Vec<(Vec<u8>, Object)> = resource_category_map(doc, resources, b"Font")
+        .into_iter()
+        .collect();
+    fonts.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut out = HashMap::new();
+    for (_name, obj) in fonts {
+        let resolved = resolve_ref(doc, &obj);
+        if let Object::Dictionary(font_dict) = resolved {
+            let base = base_font_name(doc, font_dict);
+            if !base.is_empty() {
+                out.entry(base)
+                    .or_insert_with(|| font_widths_for_dict(doc, font_dict));
+            }
         }
     }
     out
@@ -1860,6 +2004,10 @@ fn scan_form_xobject(
     if !is_form {
         return;
     }
+    // The attempt itself consumes budget, before any decode: a form
+    // that fails to decode (corrupt filter / unparseable content)
+    // must not be re-attemptable unboundedly via repeated `Do`s.
+    *budget -= 1;
     let matrix = match stream.dict.get(b"Matrix").ok().map(|o| resolve_ref(doc, o)) {
         Some(Object::Array(items)) if items.len() >= 6 => [
             num(&items[0]),
@@ -1878,7 +2026,6 @@ fn scan_form_xobject(
     else {
         return;
     };
-    *budget -= 1;
     let form_resources: Option<Object> = stream
         .dict
         .get(b"Resources")
@@ -2809,6 +2956,55 @@ mod tests {
             (tx - 105.6).abs() < 0.6 && (ty - 652.0).abs() < 0.6,
             "FINAL Tm must use /Widths origin (105.6, 652), got ({tx}, {ty})"
         );
+        // Round-2 regression pin: the auto-fit size must be computed
+        // from the SAME /Widths rect (21.0pt), not the family table
+        // (45.9pt). Pre-fix the fitted size stayed 14 and FINAL
+        // (HELVETICA-drawn, 2834 thousandths) ended at
+        // 105.6 + 39.68 = 145.28, i.e. 18.68pt past the rect end
+        // 126.6, over the following text. Correct fit:
+        // 21.0 * 1000 / 2834 = 7.41pt, painted end == rect end.
+        let painted_end = tx + text_width("FINAL", report.replaced[0].font_size);
+        let rect_end = rects[0][0] + rects[0][2];
+        assert!(
+            painted_end <= rect_end + 0.5,
+            "FINAL must end within its rect (pre-fix 145.28 vs 126.6): painted_end {painted_end} > rect_end {rect_end} at font_size {}",
+            report.replaced[0].font_size
+        );
+        assert!(
+            (report.replaced[0].font_size - 7.41).abs() < 0.6,
+            "auto-fit must shrink to the /Widths rect (~7.41pt), got {}",
+            report.replaced[0].font_size
+        );
+        assert!(
+            extracted(&out).contains("FINAL"),
+            "shrunk FINAL must actually be painted: {}",
+            extracted(&out)
+        );
+
+        // Explicit-size path on the same fixture: 14pt FINAL needs
+        // 39.68pt but the real rect is 21.0pt, so it must be
+        // reported overflowed and left untouched (pre-fix the
+        // family-table width 45.9pt let it paint past the rect).
+        let out2 = temp_path("n3w-explicit-out");
+        let options = ReplaceTextOptions {
+            font_size: Some(14.0),
+            ..ReplaceTextOptions::default()
+        };
+        let report2 =
+            replace_text_with_options(&src, &out2, &[rule("DRAFT", "FINAL")], None, &options)
+                .expect("explicit replace");
+        assert!(report2.replaced.is_empty(), "{report2:?}");
+        assert_eq!(report2.overflowed.len(), 1, "{report2:?}");
+        assert_eq!(report2.overflowed[0].font_size, 14.0, "{report2:?}");
+        assert!(
+            (report2.overflowed[0].bbox[2] - report2.overflowed[0].bbox[0] - 21.0).abs() < 0.6,
+            "overflow bbox must be the real /Widths extent (21.0), got {:?}",
+            report2.overflowed[0].bbox
+        );
+        let text2 = extracted(&out2);
+        assert!(text2.contains("DRAFT"), "original must remain: {text2}");
+        assert!(!text2.contains("FINAL"), "{text2}");
+        let _ = std::fs::remove_file(&out2);
         let _ = std::fs::remove_file(&src);
         let _ = std::fs::remove_file(&out);
     }
@@ -3002,5 +3198,96 @@ mod tests {
         assert!(!text.contains("DRAFT"), "{text}");
         let _ = std::fs::remove_file(&src);
         let _ = std::fs::remove_file(&out);
+    }
+
+    #[test]
+    fn undecodable_form_attempts_consume_expansion_budget() {
+        // Round-2 minor: the form-expansion budget must be spent on
+        // ATTEMPT, before decode. Repeated `Do` at a form that
+        // cannot be decoded previously never decremented it, so a
+        // hostile page could spin the scan unboundedly (and a later
+        // decodable form still got scanned after 250 bad attempts).
+        let mut doc = lopdf::Document::with_version("1.7");
+        let mut bad_dict = lopdf::Dictionary::new();
+        bad_dict.set("Type", Object::Name(b"XObject".to_vec()));
+        bad_dict.set("Subtype", Object::Name(b"Form".to_vec()));
+        // Unclosed literal string: `Content::decode_strict` rejects
+        // this (lopdf's own parser_aux corrupted-data case), so the
+        // form is undecodable even though decompression is trivial.
+        let bad_id = doc.add_object(Object::Stream(lopdf::Stream::new(
+            bad_dict,
+            b"q 1 0 0 1 10 10 cm (corrupted Q".to_vec(),
+        )));
+        let undecodable = match doc.get_object(bad_id) {
+            Ok(Object::Stream(stream)) => stream
+                .decompressed_content()
+                .map(|bytes| Content::decode_strict(&bytes).is_err())
+                .unwrap_or(true),
+            _ => panic!("bad form fixture missing"),
+        };
+        assert!(undecodable, "fixture form must actually be undecodable");
+
+        let mut good_dict = lopdf::Dictionary::new();
+        good_dict.set("Type", Object::Name(b"XObject".to_vec()));
+        good_dict.set("Subtype", Object::Name(b"Form".to_vec()));
+        good_dict.set(
+            "BBox",
+            Object::Array(vec![
+                Object::Integer(0),
+                Object::Integer(0),
+                Object::Integer(612),
+                Object::Integer(792),
+            ]),
+        );
+        let good_id = doc.add_object(Object::Stream(lopdf::Stream::new(
+            good_dict,
+            b"BT /F1 12 Tf 1 0 0 1 72 700 Tm (GOOD) Tj ET\n".to_vec(),
+        )));
+
+        let mut xobjects = lopdf::Dictionary::new();
+        xobjects.set("Bad", Object::Reference(bad_id));
+        xobjects.set("Good", Object::Reference(good_id));
+        let mut resources = lopdf::Dictionary::new();
+        resources.set("XObject", Object::Dictionary(xobjects));
+        let resources = Object::Dictionary(resources);
+
+        let do_op = |name: &[u8]| Operation {
+            operator: "Do".to_string(),
+            operands: vec![Object::Name(name.to_vec())],
+        };
+
+        // Control: the decodable form IS scanned with budget to
+        // spare (the test is not vacuous — scanning itself works).
+        let contents = vec![Content {
+            operations: vec![do_op(b"Good")],
+        }];
+        let mut budget = MAX_FORM_EXPANSIONS;
+        let mut out = Vec::new();
+        scan_shown_text(&doc, &contents, Some(&resources), &mut out, &mut budget);
+        assert_eq!(out.len(), 1, "good form must be scanned");
+        assert!(
+            out[0].bytes.windows(4).any(|w| w == b"GOOD"),
+            "good form text must be recorded"
+        );
+        assert_eq!(budget, MAX_FORM_EXPANSIONS - 1);
+
+        // Hostile: 250 undecodable attempts, then the good form.
+        // Pre-fix the budget stayed at MAX (only successful decodes
+        // decremented) and the good form was still scanned.
+        let mut ops: Vec<Operation> = (0..250).map(|_| do_op(b"Bad")).collect();
+        ops.push(do_op(b"Good"));
+        let contents = vec![Content { operations: ops }];
+        let mut budget = MAX_FORM_EXPANSIONS;
+        let mut out = Vec::new();
+        scan_shown_text(&doc, &contents, Some(&resources), &mut out, &mut budget);
+        assert_eq!(
+            budget, 0,
+            "undecodable attempts must consume the expansion budget"
+        );
+        assert_eq!(
+            out.len(),
+            0,
+            "good form after the budget is spent on bad attempts must not be scanned"
+        );
     }
 }
