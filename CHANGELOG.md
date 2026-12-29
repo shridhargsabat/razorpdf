@@ -34,6 +34,27 @@ All notable changes to razorpdf are documented here. The format follows
   `watermark`, `form_fields`, `fill_form`. The `image` crate (already a
   workspace dependency) is now also used by `razorpdf-edit` to decode
   stamp images.
+- Text operations in `razorpdf-edit`: `replace_text` (bbox
+  redact-and-retype — blanks the matching text operators, paints the
+  occurrence bbox, draws the replacement as real Helvetica text at the
+  original baseline; multi-span, rotated/vertical, and overflowing
+  matches are reported in `skipped`/`overflowed`, never silently edited;
+  this is bbox-based, not a layout rewrite or glyph-level font
+  rewriting) and experimental `redraw_page` (renders a page, asks an
+  image-response OpenAI-compatible endpoint via core's
+  `HttpVlmProvider::complete_image_edit` to redraw it, replaces the page
+  with the returned image, and re-hydrates an invisible tesseract OCR
+  text layer when tesseract is on PATH — cleanly skipped/reported when
+  it is not; VLM-dependent, off by default behind `image_response`).
+- CLI subcommands `replace-text` and `redraw`; MCP tools
+  `replace_pdf_text` (destructive, closed-world) and `redraw_pdf_page`
+  (destructive, open-world — it dials a caller-supplied URL; 21 tools
+  total); Python functions `replace_text` and `redraw_page`. Core gains
+  `HttpVlmProvider::complete_image_edit` + `decode_image_response`
+  (data-URI / content-part / `b64_json` shapes, clear no-image error for
+  text-only endpoints). `razorpdf-edit` now depends on `razorpdf-core`
+  for span geometry and the page-canvas raster path instead of
+  duplicating text-layout logic.
 
 ## [0.3.0] - 2026-11-03
 

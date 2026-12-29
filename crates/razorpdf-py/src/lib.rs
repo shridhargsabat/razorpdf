@@ -594,6 +594,135 @@ fn fill_form(
     Ok(pythonize::pythonize(py, &value)?.unbind())
 }
 
+/// Redact-and-retype text occurrences in a PDF (bbox-based).
+///
+/// `rules` are `"find=>replace"` strings. The matching text is blanked
+/// from the text layer, an opaque rectangle (`fill`, an `(r, g, b)`
+/// tuple in 0..=1, default white) is painted over each occurrence, and
+/// the replacement is drawn as real text at the original baseline.
+/// `page` is a 1-based range spec such as `"1-3,7"` (default: all
+/// pages); `font_size` overrides the fit-to-bbox size. Returns
+/// `{output, replaced, overflowed, skipped}` — multi-span, rotated,
+/// and overflowing matches are reported there, never silently edited.
+/// This is not a layout rewrite.
+#[pyfunction]
+#[pyo3(signature = (path, output, rules, page=None, font_size=None, fill=None))]
+fn replace_text(
+    py: Python<'_>,
+    path: &str,
+    output: &str,
+    rules: Vec<String>,
+    page: Option<&str>,
+    font_size: Option<f64>,
+    fill: Option<(f32, f32, f32)>,
+) -> PyResult<Py<PyAny>> {
+    let mut parsed = Vec::with_capacity(rules.len());
+    for spec in &rules {
+        match spec.split_once("=>") {
+            Some((find, replace)) if !find.is_empty() => parsed.push(razorpdf_edit::TextRule {
+                find: find.to_string(),
+                replace: replace.to_string(),
+            }),
+            Some(_) => {
+                return Err(PyValueError::new_err(format!(
+                    "invalid rule '{spec}': find text must not be empty"
+                )));
+            }
+            None => {
+                return Err(PyValueError::new_err(format!(
+                    "invalid rule '{spec}': expected 'find=>replace'"
+                )));
+            }
+        }
+    }
+    let (path, output, page) = (
+        path.to_string(),
+        output.to_string(),
+        page.map(str::to_string),
+    );
+    let (fr, fg, fb) = fill.unwrap_or((1.0, 1.0, 1.0));
+    let options = razorpdf_edit::ReplaceTextOptions {
+        fill: [fr, fg, fb],
+        font_size,
+        ..razorpdf_edit::ReplaceTextOptions::default()
+    };
+    let report = py
+        .detach(|| {
+            razorpdf_edit::replace_text_with_options(
+                std::path::Path::new(&path),
+                std::path::Path::new(&output),
+                &parsed,
+                page.as_deref(),
+                &options,
+            )
+            .map_err(|e| e.to_string())
+        })
+        .map_err(PyRuntimeError::new_err)?;
+    Ok(pythonize::pythonize(py, &report)?.unbind())
+}
+
+/// Redraw one page via an image-capable VLM endpoint (experimental).
+///
+/// Renders the page, sends it plus `instruction` to the configured
+/// OpenAI-compatible chat-completions endpoint, replaces the page with
+/// the returned image, and (with `ocr=True`, the default) re-hydrates
+/// an invisible text layer with tesseract when it is on PATH. The
+/// endpoint must be declared image-capable (`image_response=True`);
+/// text-only endpoints raise a clear error. `page` is 1-based.
+/// Returns `{output, page, ocr, ocr_detail, image_bytes, width_px,
+/// height_px}`.
+#[pyfunction]
+#[pyo3(signature = (
+    path, output, page, instruction, vlm_url=None, vlm_model=None,
+    api_key=None, image_response=false, ocr=true, dpi=150
+))]
+#[allow(clippy::too_many_arguments)]
+fn redraw_page(
+    py: Python<'_>,
+    path: &str,
+    output: &str,
+    page: usize,
+    instruction: &str,
+    vlm_url: Option<&str>,
+    vlm_model: Option<&str>,
+    api_key: Option<&str>,
+    image_response: bool,
+    ocr: bool,
+    dpi: u32,
+) -> PyResult<Py<PyAny>> {
+    let (path, output, instruction) = (
+        path.to_string(),
+        output.to_string(),
+        instruction.to_string(),
+    );
+    let config = razorpdf_edit::RedrawConfig {
+        vlm_url: vlm_url.map(str::to_string),
+        vlm_model: vlm_model.map(str::to_string),
+        api_key: api_key.map(str::to_string),
+        image_response,
+        ocr,
+        dpi,
+        ..razorpdf_edit::RedrawConfig::default()
+    };
+    let report = py
+        .detach(|| {
+            let rt = runtime()?;
+            rt.block_on(async move {
+                razorpdf_edit::redraw_page(
+                    std::path::Path::new(&path),
+                    std::path::Path::new(&output),
+                    page,
+                    &instruction,
+                    &config,
+                )
+                .await
+                .map_err(|e| e.to_string())
+            })
+        })
+        .map_err(PyRuntimeError::new_err)?;
+    Ok(pythonize::pythonize(py, &report)?.unbind())
+}
+
 /// Python module definition.
 #[pymodule]
 fn razorpdf(m: &Bound<'_, PyModule>) -> PyResult<()> {
@@ -614,5 +743,7 @@ fn razorpdf(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(watermark, m)?)?;
     m.add_function(wrap_pyfunction!(form_fields, m)?)?;
     m.add_function(wrap_pyfunction!(fill_form, m)?)?;
+    m.add_function(wrap_pyfunction!(replace_text, m)?)?;
+    m.add_function(wrap_pyfunction!(redraw_page, m)?)?;
     Ok(())
 }

@@ -7,8 +7,8 @@ pub mod cropper;
 pub use cache::{compute_vlm_cache_key, Blake3VlmCache};
 
 pub use client::{
-    strip_code_fences, HttpVlmProvider, MockVlmProvider, NoVlmProvider, VlmProvider, VlmRequest,
-    VlmResponse, SYSTEM_PROMPT,
+    decode_image_response, strip_code_fences, HttpVlmProvider, MockVlmProvider, NoVlmProvider,
+    VlmProvider, VlmRequest, VlmResponse, IMAGE_EDIT_SYSTEM_PROMPT, SYSTEM_PROMPT,
 };
 pub use cropper::{
     crop_region, crop_region_to_data_uri, crop_region_to_webp, encode_webp, region_to_pixels,

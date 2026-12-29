@@ -244,3 +244,54 @@ fn cli_stamp_watermark_fields_fillform_roundtrip() {
         "{report}"
     );
 }
+
+#[test]
+fn cli_replace_text_and_redraw_gate() {
+    let src = fixture_pdf(
+        "cli-p3-draft",
+        razorpdf_core::test_fixtures::draft_status_pdf(),
+    );
+    let replaced = output_pdf("cli-p3-replaced");
+    let (ok, report, stderr) = run_json(&[
+        "replace-text",
+        &src,
+        "-o",
+        &replaced,
+        "--rule",
+        "DRAFT=>FINAL",
+        "--page",
+        "1",
+        "--json",
+    ]);
+    assert!(ok, "replace-text failed: {stderr}");
+    assert_eq!(report["replaced"].as_array().expect("replaced").len(), 1);
+    assert_eq!(report["replaced"][0]["page"], 1);
+    assert!(report["replaced"][0]["bbox"].is_array());
+    assert!(std::path::Path::new(&replaced).exists());
+
+    // Malformed rule (no =>): non-zero exit naming the rule.
+    let (ok, _report, stderr) =
+        run_json(&["replace-text", &src, "-o", &replaced, "--rule", "NOSEP"]);
+    assert!(!ok, "NOSEP rule must fail");
+    assert!(stderr.contains("NOSEP"), "stderr: {stderr}");
+
+    // Redraw without --image-response: capability gate, non-zero exit,
+    // and the error names the missing declaration (no network call).
+    let redrawn = output_pdf("cli-p3-redrawn");
+    let (ok, _report, stderr) = run_json(&[
+        "redraw",
+        &src,
+        "-o",
+        &redrawn,
+        "--page",
+        "1",
+        "--instruction",
+        "make it blue",
+        "--vlm-url",
+        "http://127.0.0.1:9/unused",
+        "--vlm-model",
+        "mock-image-model",
+    ]);
+    assert!(!ok, "redraw without --image-response must fail");
+    assert!(stderr.contains("image_response"), "stderr: {stderr}");
+}

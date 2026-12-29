@@ -219,7 +219,7 @@ From source: `cd crates/razorpdf-py && pip install maturin && maturin develop --
 
 ### 3. MCP Server (Claude Code / OpenCode / Hermes)
 
-`razorpdf` includes a built-in Model Context Protocol (MCP) JSON-RPC 2.0 server over `stdio` exposing nineteen tools: `parse_pdf`, `inspect_pdf_layout`, and `extract_pdf_tables`, plus progressive-disclosure tools `get_pdf_toc` (outline + per-page complexity scores), `search_pdf_chunks` (offline BM25 retrieval with bboxes), `read_pdf_page_range` (1-based page slices), `render_pdf_region` (WebP image blocks with citation highlights), `extract_pdf_schema` (structured JSON + field provenance), `diff_pdfs` (revision redlines), `extract_pdf_annotations_and_forms` (links, form fields, footnotes), and the editing tools `merge_pdfs`, `split_pdf`, `rotate_pdf_pages`, `encrypt_pdf`, `decrypt_pdf`, `stamp_pdf`, `add_pdf_watermark`, `list_pdf_form_fields`, and `fill_pdf_form` (see **Editing** below). Parsed documents are cached in memory by path + mtime, so follow-up calls on the same PDF answer in milliseconds.
+`razorpdf` includes a built-in Model Context Protocol (MCP) JSON-RPC 2.0 server over `stdio` exposing twenty-one tools: `parse_pdf`, `inspect_pdf_layout`, and `extract_pdf_tables`, plus progressive-disclosure tools `get_pdf_toc` (outline + per-page complexity scores), `search_pdf_chunks` (offline BM25 retrieval with bboxes), `read_pdf_page_range` (1-based page slices), `render_pdf_region` (WebP image blocks with citation highlights), `extract_pdf_schema` (structured JSON + field provenance), `diff_pdfs` (revision redlines), `extract_pdf_annotations_and_forms` (links, form fields, footnotes), and the editing tools `merge_pdfs`, `split_pdf`, `rotate_pdf_pages`, `encrypt_pdf`, `decrypt_pdf`, `stamp_pdf`, `add_pdf_watermark`, `list_pdf_form_fields`, `fill_pdf_form`, `replace_pdf_text`, and `redraw_pdf_page` (see **Editing** below). Parsed documents are cached in memory by path + mtime, so follow-up calls on the same PDF answer in milliseconds.
 
 **Claude Code:**
 
@@ -283,8 +283,8 @@ echo '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"parse_pdf"
 
 `razorpdf-edit` (crate `razorpdf_edit`) provides structural PDF operations —
 merge, split, rotate, and AES-256 encrypt/decrypt — plus imaging stamps
-(text, images, watermarks) and AcroForm field listing/filling — on the CLI, as MCP
-tools, and in Python. Page ranges are always **1-based** (`1-3,7,9-`).
+(text, images, watermarks), AcroForm field listing/filling, and two text
+operations (below) — on the CLI, as MCP tools, and in Python. Page ranges are always **1-based** (`1-3,7,9-`).
 Editing commands print one JSON report per run to stdout; errors go to
 stderr with a non-zero exit, and passwords are never echoed.
 
@@ -316,6 +316,20 @@ razorpdf watermark book.pdf -o watermarked.pdf --stamp logo.pdf [--under]
 razorpdf fields book.pdf
 razorpdf fill-form book.pdf -o filled.pdf --values values.json [--flatten]
 # values.json: {"FullName": "Ada Lovelace", "Subscribe": true}
+
+# Redact-and-retype text: blank "DRAFT" in the text layer, paint over its
+# bbox, and draw "FINAL" as real text at the original baseline.
+# (--font-size overrides the fit-to-bbox size; --fill #RRGGBB recolors the box.
+#  Matches spanning spans, in rotated runs, or too wide for their bbox are
+#  reported in skipped/overflowed — never silently edited.)
+razorpdf replace-text book.pdf -o final.pdf --rule "DRAFT=>FINAL" [--page "1-3"]
+
+# EXPERIMENTAL, VLM-dependent: render page 2, ask an image-capable endpoint
+# to redraw it, replace the page with the returned image, and add an
+# invisible tesseract OCR layer when tesseract is on PATH.
+razorpdf redraw book.pdf -o redrawn.pdf --page 2 --instruction "make the chart blue" \
+  --vlm-url https://your-image-endpoint.example/v1/chat/completions \
+  --vlm-model <image-model> --image-response [--no-ocr]
 ```
 
 ```python
@@ -334,6 +348,10 @@ razorpdf.form_fields("book.pdf")
 razorpdf.fill_form("book.pdf", output="filled.pdf",
                    values={"FullName": "Ada Lovelace", "Subscribe": True},
                    flatten=False)  # flatten=True bakes widgets into page content
+razorpdf.replace_text("book.pdf", output="final.pdf", rules=["DRAFT=>FINAL"], page="1-3")
+razorpdf.redraw_page("book.pdf", output="redrawn.pdf", page=2,
+                     instruction="make the chart blue", vlm_url=url, vlm_model=model,
+                     image_response=True)  # experimental; see Limits
 ```
 
 MCP tools: `merge_pdfs` (`paths`, `output`, `bookmarks?`), `split_pdf`
@@ -344,9 +362,14 @@ MCP tools: `merge_pdfs` (`paths`, `output`, `bookmarks?`), `split_pdf`
 `x?`, `y?`, `font_size?`, `rotation?`, `opacity?`, `color?`, `font?`,
 `width?`, `height?`), `add_pdf_watermark` (`path`, `output`,
 `stamp_pdf`, `under?`), `list_pdf_form_fields` (`path`), and
-`fill_pdf_form` (`path`, `output`, `values`, `flatten?`). Editing tools
-are annotated `readOnlyHint: false` / `destructiveHint: true` (they
-create/overwrite the output file); `list_pdf_form_fields` is read-only.
+`fill_pdf_form` (`path`, `output`, `values`, `flatten?`),
+`replace_pdf_text` (`path`, `output`, `rules`, `page?`, `font_size?`,
+`fill?`, `text_color?`), and `redraw_pdf_page` (`path`, `output`, `page`,
+`instruction`, `vlm_url?`, `vlm_model?`, `image_response?`, `ocr?`, `dpi?`).
+Editing tools are annotated `readOnlyHint: false` / `destructiveHint: true`
+(they create/overwrite the output file); `list_pdf_form_fields` is
+read-only. `redraw_pdf_page` is the only editing tool marked
+`openWorldHint: true` (like `parse_pdf`, it dials a caller-supplied URL).
 
 Limits: cross-document links are not rewritten, annotations travel with
 their page as-is, `split` drops the outline, and encrypted inputs must be
@@ -355,6 +378,17 @@ Stamps never modify the input file. AcroForm filling covers
 text/checkbox/radio/dropdown widgets (rich-text and custom-appearance
 widgets are out of scope and get a regenerated simple appearance);
 `flatten` fidelity is verified for simple widgets.
+`replace_text` is **bbox-based, not a layout rewrite**: it blanks the
+matching text operators, paints the occurrence bbox, and retypes in
+base-14 Helvetica at the original baseline (sized to fit, or your
+`--font_size`); it does not reflow surrounding text, subset fonts, or
+rewrite glyphs in place — matches spanning multiple spans, in
+rotated/vertical runs, or overflowing their bbox are reported
+(`skipped`/`overflowed`) and left untouched.
+`redraw` is **experimental and VLM-dependent**: it needs an endpoint
+that returns an image from chat completions (declare `--image-response`),
+its output is whatever that model returns, and without tesseract on PATH
+the redrawn page is image-only (the skip is reported, not hidden).
 
 ## CLI Reference
 
@@ -376,6 +410,8 @@ widgets are out of scope and get a regenerated simple appearance);
 | `razorpdf watermark <pdf> -o <out> --stamp <stamp.pdf> [--under]` | Overlay/underlay a one-page stamp PDF on every page; prints a JSON report |
 | `razorpdf fields <pdf>` | List AcroForm fields as JSON (`name`, `type`, `value`, `page`, `bbox`) |
 | `razorpdf fill-form <pdf> -o <out> --values <values.json> [--flatten]` | Fill AcroForm fields from a JSON string/boolean map; `--flatten` bakes widgets into page content |
+| `razorpdf replace-text <pdf> -o <out> --rule "find=>replace" [--rule ...] [--page <ranges>] [--font-size <pt>] [--fill <color>] [--text-color <color>] [--json]` | Bbox redact-and-retype text matches (not a layout rewrite); prints `{output, replaced, overflowed, skipped}` |
+| `razorpdf redraw <pdf> -o <out> --page <n> --instruction <text> [--vlm-url <url>] [--vlm-model <m>] [--image-response] [--no-ocr] [--dpi <n>]` | EXPERIMENTAL: replace one page with a VLM-redrawn image (image-response endpoint required) plus optional invisible tesseract OCR layer; prints a JSON report |
 
 ## Examples
 
