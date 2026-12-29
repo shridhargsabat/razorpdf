@@ -14,8 +14,9 @@
 //! - `split` drops the document outline, because outline destinations may
 //!   point at pages that were removed.
 //! - Encrypted inputs cannot be edited unless they open with an empty user
-//!   password; [`decrypt`] first. Encryption uses AES-256 with
-//!   [`lopdf::Permissions::all`].
+//!   password; otherwise `merge`/`split`/`rotate` fail with
+//!   [`EditError::Encrypted`] saying to decrypt first (see [`decrypt`]).
+//!   Encryption uses AES-256 with [`lopdf::Permissions::all`].
 //! - Passwords are never included in errors returned by this crate.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -39,6 +40,11 @@ const MAX_OBJECT_DEPTH: usize = 128;
 /// Parent-chain walk bound when inheriting `/Rotate` from a page-tree node.
 const MAX_ROTATE_WALK: usize = 32;
 
+/// Maximum password length in bytes (PDF V5 / SASLprep limit). Longer
+/// passwords are rejected by [`encrypt`] rather than silently producing an
+/// undecryptable file.
+const MAX_PASSWORD_BYTES: usize = 127;
+
 /// Errors returned by the editing operations. Variants name the cause (the
 /// offending range token, the invalid rotation, the failing path) and never
 /// contain a password.
@@ -50,6 +56,10 @@ pub enum EditError {
     /// A document contained no pages.
     #[error("{path} has no pages")]
     NoPages { path: PathBuf },
+    /// Input is encrypted and did not open with an empty user password;
+    /// decrypt it first.
+    #[error("{path} is encrypted; decrypt it first (e.g. with `decrypt`)")]
+    Encrypted { path: PathBuf },
     /// A page-range token was malformed.
     #[error("invalid page range token '{token}': {reason}")]
     InvalidPageRange { token: String, reason: String },
@@ -224,9 +234,43 @@ fn validate_degrees(degrees: i32) -> Result<i32, EditError> {
     }
 }
 
+/// Reject a password longer than [`MAX_PASSWORD_BYTES`] bytes. The limit is
+/// in UTF-8 bytes (`str::len`), not chars; the password itself is never
+/// named in the error.
+fn validate_password_length(kind: &str, password: &str, path: &Path) -> Result<(), EditError> {
+    let len = password.len();
+    if len > MAX_PASSWORD_BYTES {
+        return Err(EditError::Encrypt {
+            path: path.to_path_buf(),
+            reason: format!(
+                "{kind} password is {len} bytes, exceeding the \
+                 {MAX_PASSWORD_BYTES}-byte PDF password limit"
+            ),
+        });
+    }
+    Ok(())
+}
+
 /// Load a PDF from `path`, mapping failures to [`EditError::Io`] (genuine
 /// I/O errors) or [`EditError::Parse`].
+///
+/// A document that stays encrypted after load (lopdf returns a hollow shell
+/// when the empty user password does not open it) is [`EditError::Encrypted`],
+/// not a parse failure. Documents opening with an empty user password are
+/// decrypted in memory by lopdf and load normally.
 fn load(path: &Path) -> Result<Document, EditError> {
+    let doc = load_document(path)?;
+    if doc.is_encrypted() {
+        return Err(EditError::Encrypted {
+            path: path.to_path_buf(),
+        });
+    }
+    Ok(doc)
+}
+
+/// Load a PDF from `path` without the encrypted-shell check (used by
+/// [`encrypt`], which diagnoses already-encrypted input itself).
+fn load_document(path: &Path) -> Result<Document, EditError> {
     Document::load(path).map_err(|e| match e {
         lopdf::Error::IO(ref io) => EditError::Io {
             path: path.to_path_buf(),
@@ -502,6 +546,105 @@ fn apply_rotation(
     Ok(())
 }
 
+/// Copy page attributes inherited from ancestor page-tree nodes
+/// (`/Resources`, `/MediaBox`, `/CropBox`, `/Rotate`) onto the page itself
+/// where it lacks them, so flattening the page tree loses nothing.
+fn materialise_inherited_page_attrs(doc: &mut Document, page_id: ObjectId) {
+    const KEYS: [&[u8]; 4] = [b"Resources", b"MediaBox", b"CropBox", b"Rotate"];
+    let mut missing: Vec<&[u8]> = Vec::new();
+    if let Ok(dict) = doc.get_dictionary(page_id) {
+        for key in KEYS {
+            if dict.get(key).is_err() {
+                missing.push(key);
+            }
+        }
+    }
+    if missing.is_empty() {
+        return;
+    }
+    let mut inherited: Vec<(&[u8], Object)> = Vec::new();
+    let mut current = doc
+        .get_dictionary(page_id)
+        .and_then(|dict| dict.get(b"Parent"))
+        .and_then(Object::as_reference)
+        .ok();
+    let mut steps = 0usize;
+    while let Some(id) = current {
+        if steps >= MAX_ROTATE_WALK {
+            break;
+        }
+        steps += 1;
+        let Ok(dict) = doc.get_dictionary(id) else {
+            break;
+        };
+        for key in &missing {
+            if inherited.iter().any(|(seen, _)| seen == key) {
+                continue;
+            }
+            if let Ok(value) = dict.get(key) {
+                inherited.push((*key, value.clone()));
+            }
+        }
+        if inherited.len() == missing.len() {
+            break;
+        }
+        current = dict.get(b"Parent").and_then(Object::as_reference).ok();
+    }
+    if let Ok(dict) = doc.get_dictionary_mut(page_id) {
+        for (key, value) in inherited {
+            dict.set(key, value);
+        }
+    }
+}
+
+/// Rebuild a flat page tree whose kids are `ordered_ids` in that exact
+/// order, re-parent every page to it, and point the catalog `/Pages` at it.
+/// Unwanted pages and the old intermediate nodes become unreachable and are
+/// pruned by the caller.
+fn rebuild_page_tree_in_order(
+    doc: &mut Document,
+    path: &Path,
+    ordered_ids: &[ObjectId],
+) -> Result<(), EditError> {
+    for page_id in ordered_ids {
+        materialise_inherited_page_attrs(doc, *page_id);
+    }
+    let mut pages_node = Dictionary::new();
+    pages_node.set("Type", Object::Name(b"Pages".to_vec()));
+    pages_node.set(
+        "Kids",
+        Object::Array(
+            ordered_ids
+                .iter()
+                .map(|id| Object::Reference(*id))
+                .collect(),
+        ),
+    );
+    pages_node.set("Count", Object::Integer(ordered_ids.len() as i64));
+    let pages_id = doc.add_object(Object::Dictionary(pages_node));
+    for page_id in ordered_ids {
+        if let Ok(dict) = doc.get_dictionary_mut(*page_id) {
+            dict.set("Parent", Object::Reference(pages_id));
+        }
+    }
+    let catalog_id = doc
+        .trailer
+        .get(b"Root")
+        .and_then(Object::as_reference)
+        .map_err(|e| EditError::Parse {
+            path: path.to_path_buf(),
+            source: e,
+        })?;
+    let catalog = doc
+        .get_dictionary_mut(catalog_id)
+        .map_err(|e| EditError::Parse {
+            path: path.to_path_buf(),
+            source: e,
+        })?;
+    catalog.set("Pages", Object::Reference(pages_id));
+    Ok(())
+}
+
 /// Extract the pages named by `ranges` (1-based, e.g. `1-3,7,9-`) from
 /// `input` into `out`, optionally rotating the kept pages by `rotate`
 /// degrees (90, 180 or 270).
@@ -509,7 +652,9 @@ fn apply_rotation(
 /// # Limits
 ///
 /// The document outline is dropped because its destinations may point at
-/// removed pages. Duplicate pages in the spec are collapsed. Annotations on
+/// removed pages. Kept pages are emitted in the order requested by the
+/// spec (so `2,1` puts page 2 first); duplicate pages are collapsed,
+/// keeping the first occurrence (see [`parse_page_range`]). Annotations on
 /// kept pages are preserved as-is.
 pub fn split(
     input: &Path,
@@ -533,14 +678,23 @@ pub fn split(
         apply_rotation(&mut doc, input, &pages, degrees)?;
     }
     strip_outlines(&mut doc);
-    let keep: HashSet<usize> = pages.iter().copied().collect();
-    let unwanted: Vec<u32> = (1..=total)
-        .filter(|page| !keep.contains(page))
-        .map(|page| page as u32)
-        .collect();
-    if !unwanted.is_empty() {
-        doc.delete_pages(&unwanted);
+    // Rebuild the page tree with the kept pages in the requested order
+    // (deleting unwanted pages would always leave ascending document
+    // order, disagreeing with the report).
+    let page_map = doc.get_pages();
+    let mut ordered_ids: Vec<ObjectId> = Vec::with_capacity(pages.len());
+    for page_no in &pages {
+        match page_map.get(&(*page_no as u32)) {
+            Some(page_id) => ordered_ids.push(*page_id),
+            None => {
+                return Err(EditError::PageRangeOutOfRange {
+                    token: page_no.to_string(),
+                    page_count: total,
+                });
+            }
+        }
     }
+    rebuild_page_tree_in_order(&mut doc, input, &ordered_ids)?;
     doc.prune_objects();
     doc.renumber_objects();
     save(&mut doc, out)?;
@@ -625,17 +779,20 @@ fn random_bytes(path: &Path, buf: &mut [u8]) -> Result<(), EditError> {
 ///
 /// # Limits
 ///
-/// Encrypting an already-encrypted document is an error. Password length
-/// and character rules follow lopdf's V5 handler (SASLprep-normalised,
-/// at most 127 bytes); violations are errors naming the cause, not the
-/// password.
+/// Encrypting an already-encrypted document is an error. Both passwords
+/// must be at most 127 bytes (measured in UTF-8 bytes, not chars — the PDF
+/// V5 password limit, after lopdf's SASLprep normalisation); a longer user
+/// or owner password is rejected with [`EditError::Encrypt`] before any
+/// output is written, naming the limit but never the password.
 pub fn encrypt(
     input: &Path,
     out: &Path,
     user_password: &str,
     owner_password: &str,
 ) -> Result<(), EditError> {
-    let mut doc = load(input)?;
+    validate_password_length("user", user_password, input)?;
+    validate_password_length("owner", owner_password, input)?;
+    let mut doc = load_document(input)?;
     if doc.is_encrypted() {
         return Err(EditError::Encrypt {
             path: input.to_path_buf(),
@@ -797,7 +954,12 @@ mod tests {
             "page 1: {}",
             texts[0]
         );
-        assert!(!texts[1].trim().is_empty(), "page 2 text must be non-empty");
+        assert!(
+            texts[1].contains("Quarterly Sales"),
+            "page 2 must be the bordered-table page: {}",
+            texts[1]
+        );
+        assert!(!texts[1].contains("RazorPDF Benchmark"), "{}", texts[1]);
         // Bookmarks: one outline entry per input, catalog references it.
         let doc = Document::load(&out).expect("reload merged");
         let catalog = doc.catalog().expect("catalog");
@@ -834,6 +996,84 @@ mod tests {
         assert!(!texts[0].contains("First page intro"), "{}", texts[0]);
 
         for p in [&src, &out1, &out2] {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+
+    #[test]
+    fn split_emits_requested_order_and_collapses_duplicates() {
+        let src = write_pdf(
+            "split-order-src",
+            &razorpdf_core::test_fixtures::split_paragraph_pdf(),
+        );
+        // Out-of-order spec: output pages must follow the requested order.
+        let out = temp_path("split-order-out");
+        let report = split(&src, "2,1", &out, None).expect("split 2,1");
+        assert_eq!(report.pages, vec![2, 1]);
+        assert_eq!(report.page_count, 2);
+        let texts = extracted_text(&out);
+        assert_eq!(texts.len(), 2, "page texts: {texts:?}");
+        assert!(texts[0].contains("Closing line"), "page 1: {}", texts[0]);
+        assert!(
+            texts[1].contains("First page intro"),
+            "page 2: {}",
+            texts[1]
+        );
+
+        // Duplicates are collapsed (first occurrence kept), not repeated
+        // or rejected: "2,2,1" yields the two pages in requested order.
+        let out_dup = temp_path("split-dup-out");
+        let report = split(&src, "2,2,1", &out_dup, None).expect("split 2,2,1");
+        assert_eq!(report.pages, vec![2, 1]);
+        assert_eq!(report.page_count, 2);
+        let texts = extracted_text(&out_dup);
+        assert_eq!(texts.len(), 2, "page texts: {texts:?}");
+        assert!(texts[0].contains("Closing line"), "page 1: {}", texts[0]);
+        assert!(
+            texts[1].contains("First page intro"),
+            "page 2: {}",
+            texts[1]
+        );
+
+        for p in [&src, &out, &out_dup] {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+
+    #[test]
+    fn encrypted_inputs_name_encryption_not_no_pages() {
+        let src = write_pdf(
+            "enc-input-src",
+            &razorpdf_core::test_fixtures::split_paragraph_pdf(),
+        );
+        let enc = temp_path("enc-input");
+        let user_password: String = 'u'.to_string().repeat(10);
+        let owner_password: String = 'o'.to_string().repeat(10);
+        encrypt(&src, &enc, &user_password, &owner_password).expect("encrypt");
+
+        let merge_out = temp_path("enc-merge-out");
+        let err =
+            merge(std::slice::from_ref(&enc), &merge_out, false).expect_err("merge encrypted");
+        assert!(matches!(err, EditError::Encrypted { .. }), "{err:?}");
+        assert!(err.to_string().contains("encrypted"), "{err}");
+        assert!(err.to_string().contains("decrypt"), "{err}");
+        assert!(!merge_out.exists(), "no output must be written");
+
+        let split_out = temp_path("enc-split-out");
+        let err = split(&enc, "1", &split_out, None).expect_err("split encrypted");
+        assert!(matches!(err, EditError::Encrypted { .. }), "{err:?}");
+        assert!(err.to_string().contains("encrypted"), "{err}");
+        assert!(err.to_string().contains("decrypt"), "{err}");
+        assert!(!split_out.exists(), "no output must be written");
+
+        let rotate_out = temp_path("enc-rotate-out");
+        let err = rotate(&enc, None, 90, &rotate_out).expect_err("rotate encrypted");
+        assert!(matches!(err, EditError::Encrypted { .. }), "{err:?}");
+        assert!(err.to_string().contains("encrypted"), "{err}");
+        assert!(err.to_string().contains("decrypt"), "{err}");
+        assert!(!rotate_out.exists(), "no output must be written");
+
+        for p in [&src, &enc] {
             let _ = std::fs::remove_file(p);
         }
     }
@@ -937,6 +1177,12 @@ mod tests {
         decrypt(&enc, &dec, &user_password).expect("decrypt");
         assert_eq!(extracted_text(&dec), before);
 
+        // The distinct owner password also opens the document.
+        let dec_owner = temp_path("dec-owner-out");
+        decrypt(&enc, &dec_owner, &owner_password).expect("decrypt with owner password");
+        assert_eq!(extracted_text(&dec_owner), before);
+        let _ = std::fs::remove_file(&dec_owner);
+
         // Decrypting a plain file and re-encrypting an encrypted one error.
         let err =
             decrypt(&src, &temp_path("dec-plain"), &wrong_password).expect_err("plain decrypt");
@@ -951,6 +1197,81 @@ mod tests {
         assert!(matches!(err, EditError::Encrypt { .. }), "{err}");
 
         for p in [&src, &enc, &dec] {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+
+    #[test]
+    fn encrypt_rejects_passwords_over_127_bytes() {
+        let src = write_pdf(
+            "enc-long-src",
+            &razorpdf_core::test_fixtures::single_col_clean_pdf(),
+        );
+        let short: String = 's'.to_string().repeat(8);
+
+        // 128-byte user password: rejected, named limit, no password leak,
+        // and no output file written.
+        let long_user: String = 'a'.to_string().repeat(128);
+        assert_eq!(long_user.len(), 128);
+        let out = temp_path("enc-long-user-out");
+        let err = encrypt(&src, &out, &long_user, &short).expect_err("128-byte user password");
+        assert!(matches!(err, EditError::Encrypt { .. }), "{err:?}");
+        assert!(err.to_string().contains("127"), "{err}");
+        assert!(!err.to_string().contains(&long_user), "{err}");
+        assert!(!out.exists(), "no output must be written");
+
+        // 128-byte owner password: same rejection.
+        let long_owner: String = 'b'.to_string().repeat(128);
+        let out = temp_path("enc-long-owner-out");
+        let err = encrypt(&src, &out, &short, &long_owner).expect_err("128-byte owner password");
+        assert!(matches!(err, EditError::Encrypt { .. }), "{err:?}");
+        assert!(err.to_string().contains("127"), "{err}");
+        assert!(!err.to_string().contains(&long_owner), "{err}");
+        assert!(!out.exists(), "no output must be written");
+
+        // The limit is in bytes, not chars: 64 two-byte chars = 128 bytes.
+        let long_utf8_user: String = 'é'.to_string().repeat(64);
+        assert_eq!(long_utf8_user.len(), 128);
+        assert_eq!(long_utf8_user.chars().count(), 64);
+        let out = temp_path("enc-long-utf8-user-out");
+        let err =
+            encrypt(&src, &out, &long_utf8_user, &short).expect_err("128-byte UTF-8 user password");
+        assert!(matches!(err, EditError::Encrypt { .. }), "{err:?}");
+        assert!(err.to_string().contains("127"), "{err}");
+        assert!(!out.exists(), "no output must be written");
+
+        let long_utf8_owner: String = 'é'.to_string().repeat(64);
+        let out = temp_path("enc-long-utf8-owner-out");
+        let err = encrypt(&src, &out, &short, &long_utf8_owner)
+            .expect_err("128-byte UTF-8 owner password");
+        assert!(matches!(err, EditError::Encrypt { .. }), "{err:?}");
+        assert!(err.to_string().contains("127"), "{err}");
+        assert!(!out.exists(), "no output must be written");
+
+        // Exactly 127 bytes round-trips.
+        let user127: String = 'a'.to_string().repeat(127);
+        assert_eq!(user127.len(), 127);
+        let owner127: String = 'b'.to_string().repeat(127);
+        let enc = temp_path("enc-127-out");
+        encrypt(&src, &enc, &user127, &owner127).expect("127-byte passwords encrypt");
+        let dec = temp_path("dec-127-out");
+        decrypt(&enc, &dec, &user127).expect("127-byte user password decrypts");
+        assert_eq!(extracted_text(&dec), extracted_text(&src));
+        let dec_owner = temp_path("dec-127-owner-out");
+        decrypt(&enc, &dec_owner, &owner127).expect("127-byte owner password decrypts");
+        assert_eq!(extracted_text(&dec_owner), extracted_text(&src));
+
+        // 127 bytes of multi-byte UTF-8 (63 x 2 bytes + 1) also round-trips.
+        let mut user127_utf8: String = 'é'.to_string().repeat(63);
+        user127_utf8.push('a');
+        assert_eq!(user127_utf8.len(), 127);
+        let enc_utf8 = temp_path("enc-127-utf8-out");
+        encrypt(&src, &enc_utf8, &user127_utf8, &short).expect("127-byte UTF-8 encrypts");
+        let dec_utf8 = temp_path("dec-127-utf8-out");
+        decrypt(&enc_utf8, &dec_utf8, &user127_utf8).expect("127-byte UTF-8 decrypts");
+        assert_eq!(extracted_text(&dec_utf8), extracted_text(&src));
+
+        for p in [&src, &enc, &dec, &dec_owner, &enc_utf8, &dec_utf8] {
             let _ = std::fs::remove_file(p);
         }
     }
