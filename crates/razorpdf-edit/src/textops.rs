@@ -526,7 +526,7 @@ pub fn replace_text_with_options(
                 REPLACE_FONT_NAME,
                 Object::Reference(font_id),
             );
-            add_page_content(&mut doc, page_id, content, false);
+            add_page_content(&mut doc, page_id, content, false)?;
         }
     }
 

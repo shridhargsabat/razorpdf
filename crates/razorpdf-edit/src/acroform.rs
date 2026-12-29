@@ -801,16 +801,19 @@ fn widget_appearance_stream(doc: &Document, widget_id: ObjectId) -> Option<Objec
     }
 }
 
-/// Whether a widget annotation is hidden (`/F` Invisible/Hidden/NoView
-/// bits) and so must never become visible page content on flatten.
+/// Whether a widget annotation is hidden for flatten purposes.
+/// Only the Hidden (2) and NoView (32) bits hide a widget. The
+/// Invisible bit (1) applies only to non-widget annotation types —
+/// a widget carrying `/F 1` is visible in viewers and must bake —
+/// and the Print bit (4) says nothing about screen visibility (N16).
 fn widget_is_hidden(doc: &Document, widget_id: ObjectId) -> bool {
     let flags = doc
         .get_dictionary(widget_id)
         .ok()
         .and_then(|dict| dict_get_i64(doc, dict, b"F"))
         .unwrap_or(0);
-    // Bit 1 Invisible (1), bit 2 Hidden (2), bit 6 NoView (32).
-    flags & (1 | 2 | 32) != 0
+    // Bit 2 Hidden (2), bit 6 NoView (32). Not bit 1 Invisible.
+    flags & (2 | 32) != 0
 }
 
 /// Parse an appearance stream `/Matrix` (default identity).
@@ -917,7 +920,7 @@ fn ensure_widget_appearance(doc: &mut Document, info: &FieldInfo, widget_id: Obj
     }
 }
 
-/// Bake one widget's appearance into its page content and detach the
+/// Bake one widget's appearance into page content and detach the
 /// widget annotation. The appearance is always placed as a Form XObject:
 /// the stream keeps its own real `/Resources` (read from its `/Resources`
 /// entry, never merged into the page), so an AP resource name that
@@ -925,7 +928,18 @@ fn ensure_widget_appearance(doc: &mut Document, info: &FieldInfo, widget_id: Obj
 /// The placement honours the spec mapping — the appearance's
 /// `/Matrix`-transformed `/BBox` is scaled/translated onto the widget
 /// `/Rect`. Hidden widgets are detached without being baked.
-fn flatten_widget(doc: &mut Document, widget_id: ObjectId, page_id: ObjectId, counter: &mut u32) {
+///
+/// Returns the page-content bytes that draw this widget (the caller
+/// concatenates one page's widgets and appends them in a SINGLE
+/// stream, so the page is `q`-wrapped once rather than once per widget
+/// — N7), or `None` when nothing is baked (hidden, no appearance,
+/// degenerate rect/content).
+fn flatten_widget(
+    doc: &mut Document,
+    widget_id: ObjectId,
+    page_id: ObjectId,
+    counter: &mut u32,
+) -> Option<Vec<u8>> {
     // Detach from /Annots first (bake may re-read the dict).
     if let Ok(page) = doc.get_dictionary(page_id).cloned() {
         if let Ok(annots_obj) = page.get(b"Annots").cloned() {
@@ -952,16 +966,16 @@ fn flatten_widget(doc: &mut Document, widget_id: ObjectId, page_id: ObjectId, co
     }
 
     if widget_is_hidden(doc, widget_id) {
-        return;
+        return None;
     }
     let Some(ap_id) = widget_appearance_stream(doc, widget_id) else {
-        return;
+        return None;
     };
     let rect = widget_rect(doc, widget_id);
     let rect_w = rect[2] - rect[0];
     let rect_h = rect[3] - rect[1];
     if rect_w <= 0.0 || rect_h <= 0.0 {
-        return;
+        return None;
     }
     let (ap_content, ap_dict) = match doc.get_object(ap_id) {
         Ok(Object::Stream(stream)) => (
@@ -970,10 +984,10 @@ fn flatten_widget(doc: &mut Document, widget_id: ObjectId, page_id: ObjectId, co
                 .unwrap_or_else(|_| stream.content.clone()),
             stream.dict.clone(),
         ),
-        _ => return,
+        _ => return None,
     };
     if ap_content.is_empty() {
-        return;
+        return None;
     }
 
     // Spec placement: the form's own /Matrix is applied by the renderer
@@ -1014,7 +1028,7 @@ fn flatten_widget(doc: &mut Document, widget_id: ObjectId, page_id: ObjectId, co
         1.0
     };
     if !sx.is_finite() || !sy.is_finite() || sx <= 0.0 || sy <= 0.0 {
-        return;
+        return None;
     }
     let tx = rect[0] - bx0 * sx;
     let ty = rect[1] - by0 * sy;
@@ -1073,7 +1087,17 @@ fn flatten_widget(doc: &mut Document, widget_id: ObjectId, page_id: ObjectId, co
         fmt_num(ty),
         name
     );
-    add_page_content(doc, page_id, content.into_bytes(), false);
+    Some(content.into_bytes())
+}
+
+/// What [`fill_form_with_report`] did beyond writing the output.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize)]
+pub struct FillFormReport {
+    /// Fully-qualified names of fields whose widget was skipped as
+    /// hidden during flatten (`/F` Hidden or NoView bit; see
+    /// [`fill_form_with_report`]). Empty when nothing was skipped or
+    /// `flatten` was false.
+    pub hidden_skipped: Vec<String>,
 }
 
 /// Fill AcroForm fields in `input`, writing `out`.
@@ -1085,18 +1109,24 @@ fn flatten_widget(doc: &mut Document, widget_id: ObjectId, page_id: ObjectId, co
 ///
 /// With `flatten = true`, every widget's appearance is lifted into page
 /// content and all widgets (and the `/AcroForm` entry) are removed, so
-/// the result is a field-less, text-searchable page.
+/// the result is a field-less, text-searchable page. Widgets hidden by
+/// the `/F` Hidden or NoView bits are detached without being baked and
+/// their field names are reported in
+/// [`FillFormReport::hidden_skipped`] instead of being dropped silently
+/// (N16). All widgets of a page bake into ONE appended content stream,
+/// so each page is `q`-wrapped once no matter how many widgets it
+/// carries (N7).
 ///
 /// # Limits
 ///
 /// See the module docs: rich-text and custom-appearance widgets are out
 /// of scope; flatten fidelity is verified for simple widgets.
-pub fn fill_form(
+pub fn fill_form_with_report(
     input: &Path,
     out: &Path,
     values: &BTreeMap<String, FieldValue>,
     flatten: bool,
-) -> Result<(), EditError> {
+) -> Result<FillFormReport, EditError> {
     let mut doc = load(input)?;
     let fields = collect_fields(&doc);
     let known: HashSet<&str> = fields.iter().map(|f| f.name.as_str()).collect();
@@ -1119,6 +1149,7 @@ pub fn fill_form(
         }
     }
 
+    let mut report = FillFormReport::default();
     if flatten {
         // Bake every widget (filled or not) that has an appearance,
         // then drop the whole AcroForm: remaining widget objects
@@ -1132,12 +1163,29 @@ pub fn fill_form(
                 }
             }
         }
+        // Collect each page's baked content and append it in ONE stream
+        // per page (N7): the page is q-wrapped once by
+        // `add_page_content`, not once per widget.
+        let mut per_page: Vec<(ObjectId, Vec<u8>)> = Vec::new();
         for (widget_id, page_id, idx) in widgets {
             // Generate a missing appearance first (never drop a valued
             // field), then bake it — hidden widgets are skipped inside
-            // both steps.
+            // both steps and reported here (N16).
             ensure_widget_appearance(&mut doc, &fields[idx], widget_id);
-            flatten_widget(&mut doc, widget_id, page_id, &mut counter);
+            if widget_is_hidden(&doc, widget_id)
+                && !report.hidden_skipped.contains(&fields[idx].name)
+            {
+                report.hidden_skipped.push(fields[idx].name.clone());
+            }
+            if let Some(content) = flatten_widget(&mut doc, widget_id, page_id, &mut counter) {
+                match per_page.iter_mut().find(|(id, _)| *id == page_id) {
+                    Some((_, bytes)) => bytes.extend_from_slice(&content),
+                    None => per_page.push((page_id, content)),
+                }
+            }
+        }
+        for (page_id, content) in per_page {
+            add_page_content(&mut doc, page_id, content, false)?;
         }
         if let Ok(catalog_id) = doc.trailer.get(b"Root").and_then(Object::as_reference) {
             if let Ok(catalog) = doc.get_dictionary_mut(catalog_id) {
@@ -1147,7 +1195,20 @@ pub fn fill_form(
         doc.prune_objects();
     }
 
-    save(&mut doc, out)
+    save(&mut doc, out)?;
+    Ok(report)
+}
+
+/// Fill AcroForm fields in `input`, writing `out` (reporting-free
+/// form of [`fill_form_with_report`]).
+pub fn fill_form(
+    input: &Path,
+    out: &Path,
+    values: &BTreeMap<String, FieldValue>,
+    flatten: bool,
+) -> Result<(), EditError> {
+    fill_form_with_report(input, out, values, flatten)?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -2372,6 +2433,221 @@ mod tests {
         );
         assert_eq!(widget_as(&doc, widgets[0]), "Off", "Other widget");
         assert_eq!(widget_as(&doc, widgets[1]), "True", "True widget selected");
+        for p in [&src, &out] {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+
+    fn ap_with_text(doc: &mut Document, text: &str) -> Object {
+        let mut ap_dict = Dictionary::new();
+        ap_dict.set("Type", Object::Name(b"XObject".to_vec()));
+        ap_dict.set("Subtype", Object::Name(b"Form".to_vec()));
+        ap_dict.set(
+            "BBox",
+            Object::Array(vec![
+                Object::Integer(0),
+                Object::Integer(0),
+                Object::Integer(200),
+                Object::Integer(20),
+            ]),
+        );
+        let ap_id = crate::add_stream_object(
+            doc,
+            ap_dict,
+            format!("BT /Helv 12 Tf 4 6 Td ({text}) Tj ET\n").into_bytes(),
+        );
+        let mut ap = Dictionary::new();
+        ap.set("N", Object::Reference(ap_id));
+        Object::Dictionary(ap)
+    }
+
+    #[test]
+    fn flatten_reversed_rect_bakes_value_n8() {
+        // /Rect [300 640 72 620]: the two corners are legal in any order
+        // (PDF Rect = two opposite corners). Pre-fix flatten computed a
+        // negative width and dropped the value after detaching.
+        let mut doc = Document::with_version("1.7");
+        let content_id = crate::add_stream_object(
+            &mut doc,
+            Dictionary::new(),
+            b"BT /F1 11 Tf 72 700 Td (PageHead) Tj ET\n".to_vec(),
+        );
+        let reversed_ap = ap_with_text(&mut doc, "ReversedRectVal");
+        let reversed_id = merged_widget(
+            &mut doc,
+            "Tx",
+            "ReversedField",
+            Object::string_literal("ReversedRectVal"),
+            (300.0, 640.0, 72.0, 620.0),
+            &[("AP", reversed_ap)],
+        );
+        let normal_ap = ap_with_text(&mut doc, "NormalRectVal");
+        let normal_id = merged_widget(
+            &mut doc,
+            "Tx",
+            "NormalField",
+            Object::string_literal("NormalRectVal"),
+            (72.0, 580.0, 272.0, 600.0),
+            &[("AP", normal_ap)],
+        );
+        let src = finish_doc(
+            &mut doc,
+            "flatrevrect",
+            vec![reversed_id, normal_id],
+            vec![reversed_id, normal_id],
+            content_id,
+            None,
+        );
+        let out = temp_path("flatrevrect-out");
+        fill_form(&src, &out, &BTreeMap::new(), true).expect("flatten reversed rect");
+        let as_text = String::from_utf8_lossy(&page_content_bytes(&out)).into_owned();
+        assert!(
+            as_text.contains("NormalRectVal"),
+            "N8 control: normal rect field must bake: {as_text}"
+        );
+        assert!(
+            as_text.contains("ReversedRectVal"),
+            "N8: reversed /Rect field value was dropped on flatten: {as_text}"
+        );
+        for p in [&src, &out] {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+
+    #[test]
+    fn flatten_invisible_flag_widget_is_baked_hidden_and_noview_skipped_n16() {
+        // /F 1 (Invisible) applies only to non-widget annotations: a
+        // widget with /F 1 is visible in viewers and must bake. Only
+        // Hidden (2) and NoView (32) are hidden for widgets; /F 36
+        // (Print|NoView) is skipped as hidden. Pre-fix the mask
+        // included bit 1, so the /F 1 field was dropped.
+        let mut doc = Document::with_version("1.7");
+        let content_id = crate::add_stream_object(
+            &mut doc,
+            Dictionary::new(),
+            b"BT /F1 11 Tf 72 700 Td (PageHead) Tj ET\n".to_vec(),
+        );
+        let inv_ap = ap_with_text(&mut doc, "InvisibleFlagVal");
+        let inv_id = merged_widget(
+            &mut doc,
+            "Tx",
+            "InvisibleFlagField",
+            Object::string_literal("InvisibleFlagVal"),
+            (72.0, 640.0, 272.0, 660.0),
+            &[("AP", inv_ap), ("F", Object::Integer(1))],
+        );
+        let print_ap = ap_with_text(&mut doc, "PrintNoViewVal");
+        let print_id = merged_widget(
+            &mut doc,
+            "Tx",
+            "PrintNoViewField",
+            Object::string_literal("PrintNoViewVal"),
+            (72.0, 610.0, 272.0, 630.0),
+            &[("AP", print_ap), ("F", Object::Integer(36))],
+        );
+        let hidden_ap = ap_with_text(&mut doc, "HiddenBitVal");
+        let hidden_id = merged_widget(
+            &mut doc,
+            "Tx",
+            "HiddenBitField",
+            Object::string_literal("HiddenBitVal"),
+            (72.0, 580.0, 272.0, 600.0),
+            &[("AP", hidden_ap), ("F", Object::Integer(2))],
+        );
+        let src = finish_doc(
+            &mut doc,
+            "flatinvis",
+            vec![inv_id, print_id, hidden_id],
+            vec![inv_id, print_id, hidden_id],
+            content_id,
+            None,
+        );
+        let out = temp_path("flatinvis-out");
+        let report =
+            fill_form_with_report(&src, &out, &BTreeMap::new(), true).expect("flatten flags");
+        assert!(
+            report
+                .hidden_skipped
+                .contains(&"PrintNoViewField".to_string()),
+            "N16: /F 36 (NoView) skip must be reported, got {:?}",
+            report.hidden_skipped
+        );
+        assert!(
+            report
+                .hidden_skipped
+                .contains(&"HiddenBitField".to_string()),
+            "N16: /F 2 (Hidden) skip must be reported, got {:?}",
+            report.hidden_skipped
+        );
+        assert!(
+            !report
+                .hidden_skipped
+                .contains(&"InvisibleFlagField".to_string()),
+            "N16: /F 1 widget is visible and must NOT be reported hidden, got {:?}",
+            report.hidden_skipped
+        );
+        let as_text = String::from_utf8_lossy(&page_content_bytes(&out)).into_owned();
+        assert!(
+            as_text.contains("InvisibleFlagVal"),
+            "N16: widget with /F 1 (Invisible, non-widget-only flag) must bake: {as_text}"
+        );
+        assert!(
+            !as_text.contains("PrintNoViewVal"),
+            "N16: /F 36 (NoView) widget must not bake: {as_text}"
+        );
+        assert!(
+            !as_text.contains("HiddenBitVal"),
+            "N16: /F 2 (Hidden) widget must not bake: {as_text}"
+        );
+        for p in [&src, &out] {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+
+    #[test]
+    fn flatten_many_widgets_wraps_page_once_n7() {
+        // 40 widgets on one page must produce ONE page-level q wrap, not
+        // 40 nested q (PDF architectural limit is 28). Pre-fix each
+        // widget re-wrapped the page: 40 leading "q\n" in the content.
+        // Widget Do lines are "q <matrix> cm" (q + space), so counting
+        // the exact bytes "q\n" counts only page wraps.
+        let mut doc = Document::with_version("1.7");
+        let content_id = crate::add_stream_object(
+            &mut doc,
+            Dictionary::new(),
+            b"BT /F1 11 Tf 72 700 Td (PageHead) Tj ET\n".to_vec(),
+        );
+        let mut ids = Vec::new();
+        for i in 0..40 {
+            let marker = format!("Flat{i}");
+            let ap = ap_with_text(&mut doc, &marker);
+            let y = 700.0 - 15.0 * i as f32;
+            ids.push(merged_widget(
+                &mut doc,
+                "Tx",
+                &format!("Field{i}"),
+                Object::string_literal(marker.as_str()),
+                (72.0, y, 272.0, y + 10.0),
+                &[("AP", ap)],
+            ));
+        }
+        let src = finish_doc(&mut doc, "flatmany", ids.clone(), ids, content_id, None);
+        let out = temp_path("flatmany-out");
+        fill_form(&src, &out, &BTreeMap::new(), true).expect("flatten many");
+        let content = page_content_bytes(&out);
+        let as_text = String::from_utf8_lossy(&content).into_owned();
+        for i in 0..40 {
+            let marker = format!("Flat{i}");
+            assert!(
+                as_text.contains(&marker),
+                "N7: baked marker {marker} missing (non-vacuity guard)"
+            );
+        }
+        let wraps = content.windows(2).filter(|w| *w == b"q\n").count();
+        assert_eq!(
+            wraps, 1,
+            "N7: expected exactly 1 page-level q wrap for 40 widgets, got {wraps}: {as_text}"
+        );
         for p in [&src, &out] {
             let _ = std::fs::remove_file(p);
         }
