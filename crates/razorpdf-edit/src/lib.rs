@@ -14,8 +14,14 @@
 //! - `split` drops the document outline, because outline destinations may
 //!   point at pages that were removed. It likewise drops catalog entries
 //!   (`/StructTreeRoot`, `/OpenAction`, `/Dests`, `/Names`) and AcroForm
-//!   fields/annotations that reference removed pages, so no removed page
-//!   (or its content) is reachable from the output.
+//!   fields/annotations that reference removed pages, and prunes
+//!   page-level `/XObject` entries (including in a shared `/Resources`)
+//!   that kept pages do not draw — so removed pages' annotations/form
+//!   fields (including values) and undrawn `/XObject`s are not reachable
+//!   from the kept pages. Other resource categories reached through a
+//!   shared `/Resources` (`/Pattern`, `/Shading`, `/ExtGState`, fonts,
+//!   ...) are NOT pruned, so content held only there can still be
+//!   recovered from the output.
 //! - Encrypted inputs cannot be edited unless they open with an empty user
 //!   password; otherwise `merge`/`split`/`rotate` fail with
 //!   [`EditError::Encrypted`] saying to decrypt first (see [`decrypt`]).
@@ -727,7 +733,8 @@ fn page_annot_refs(doc: &Document, page_id: ObjectId) -> Vec<ObjectId> {
 /// widget annotations anchored to a removed page, which are removed
 /// wholesale so their appearance streams are pruned too), and drop an
 /// `/AcroForm` left with no fields. The caller prunes unreachable objects,
-/// which then removes the removed pages and their content.
+/// which then removes the removed pages (and, when unreachable, their
+/// content streams).
 fn strip_split_leftovers(doc: &mut Document, removed_pages: &HashSet<ObjectId>) {
     strip_outlines(doc);
     if removed_pages.is_empty() {
@@ -1384,8 +1391,14 @@ fn rebuild_page_tree_in_order(
 ///
 /// The document outline is dropped because its destinations may point at
 /// removed pages, as are AcroForm fields, annotations and catalog entries
-/// (`/StructTreeRoot`, `/OpenAction`, `/Dests`) referencing removed pages,
-/// so no removed page remains reachable in the output. Kept pages are
+/// (`/StructTreeRoot`, `/OpenAction`, `/Dests`) referencing removed pages.
+/// Page-level `/XObject` entries that kept pages do not draw are also
+/// pruned (including from a shared `/Resources`), so removed pages'
+/// annotations/form fields (including values) and undrawn `/XObject`s
+/// are not reachable from the kept pages. Other resource categories in
+/// a shared `/Resources` (`/Pattern`, `/Shading`, `/ExtGState`, fonts,
+/// ...) are NOT pruned, so content held only there may still be
+/// recoverable from the output. Kept pages are
 /// emitted in the order requested by the
 /// spec (so `2,1` puts page 2 first); duplicate pages are collapsed,
 /// keeping the first occurrence (see [`parse_page_range`]). Annotations on
@@ -1447,7 +1460,7 @@ pub fn split(
     }
     // Nothing may still reach a removed page (AcroForm fields, struct
     // tree, open action, link destinations, ...); the prune below then
-    // drops the removed pages and their content streams for good.
+    // drops the removed pages and their (now-unreachable) content streams.
     strip_split_leftovers(&mut doc, &removed_pages);
     doc.prune_objects();
     doc.renumber_objects();
@@ -4149,6 +4162,121 @@ mod tests {
         assert_eq!(
             kept_bytes, b"KEPTSCAN-COLLIDE",
             "N2 collision: kept form's /I1 must still resolve to the kept scan"
+        );
+        let _ = std::fs::remove_file(&src);
+        let _ = std::fs::remove_file(&out);
+    }
+
+    // ---- 0.4.2 fix C: split claim scope (P6) ----
+    // `split` prunes only page-level `/XObject` entries from a shared
+    // `/Resources`; other categories (`/Pattern`, ...) are NOT pruned.
+    // This test pins that documented residual: the pattern used only by
+    // the removed page stays reachable from the kept page, while the
+    // removed page's `/XObject` in the SAME shared resources is pruned.
+    // If `/Pattern` pruning is ever added, this test must fail and the
+    // `split` docs must be widened to match.
+    #[test]
+    fn split_does_not_prune_shared_pattern_resource_p6() {
+        let mut doc = Document::with_version("1.7");
+        let font_id = minimal_font(&mut doc);
+        let mut root = Dictionary::new();
+        root.set("Type", Object::Name(b"Pages".to_vec()));
+        let root_id = doc.add_object(Object::Dictionary(root));
+
+        // Tiling pattern stream used only by removed page 2.
+        let mut pattern_dict = Dictionary::new();
+        pattern_dict.set("Type", Object::Name(b"Pattern".to_vec()));
+        pattern_dict.set("PatternType", Object::Integer(1));
+        pattern_dict.set("PaintType", Object::Integer(1));
+        pattern_dict.set("TilingType", Object::Integer(1));
+        pattern_dict.set("BBox", mediabox(10, 10));
+        pattern_dict.set("XStep", Object::Integer(10));
+        pattern_dict.set("YStep", Object::Integer(10));
+        pattern_dict.set("Resources", Object::Dictionary(Dictionary::new()));
+        let pattern_id = doc.add_object(Object::Stream(lopdf::Stream::new(
+            pattern_dict,
+            b"PATTERN-MARKER-777\n".to_vec(),
+        )));
+        // Image XObject also used only by removed page 2.
+        let mut img_dict = Dictionary::new();
+        img_dict.set("Type", Object::Name(b"XObject".to_vec()));
+        img_dict.set("Subtype", Object::Name(b"Image".to_vec()));
+        img_dict.set("Width", Object::Integer(1));
+        img_dict.set("Height", Object::Integer(1));
+        img_dict.set("ColorSpace", Object::Name(b"DeviceGray".to_vec()));
+        img_dict.set("BitsPerComponent", Object::Integer(8));
+        let removed_scan = doc.add_object(Object::Stream(lopdf::Stream::new(
+            img_dict,
+            b"REMOVED-XOBJECT-888".to_vec(),
+        )));
+
+        // ONE shared /Resources object for both pages: Font + Pattern + XObject.
+        let mut fonts = Dictionary::new();
+        fonts.set("F1", Object::Reference(font_id));
+        let mut patterns = Dictionary::new();
+        patterns.set("Pat1", Object::Reference(pattern_id));
+        let mut xobjects = Dictionary::new();
+        xobjects.set("I2", Object::Reference(removed_scan));
+        let mut shared = Dictionary::new();
+        shared.set("Font", Object::Dictionary(fonts));
+        shared.set("Pattern", Object::Dictionary(patterns));
+        shared.set("XObject", Object::Dictionary(xobjects));
+        let shared_id = doc.add_object(Object::Dictionary(shared));
+
+        let make_page = |doc: &mut Document, content: &[u8]| -> ObjectId {
+            let content_id = add_stream_object(doc, Dictionary::new(), content.to_vec());
+            let mut page = Dictionary::new();
+            page.set("Type", Object::Name(b"Page".to_vec()));
+            page.set("Parent", Object::Reference(root_id));
+            page.set("MediaBox", mediabox(612, 792));
+            page.set("Contents", Object::Reference(content_id));
+            page.set("Resources", Object::Reference(shared_id));
+            doc.add_object(Object::Dictionary(page))
+        };
+        let p1 = make_page(&mut doc, b"BT /F1 11 Tf 72 700 Td (KEPTONE) Tj ET\n");
+        let p2 = make_page(
+            &mut doc,
+            b"/Pattern cs /Pat1 scn 0 0 10 10 re f q /I2 Do Q\n",
+        );
+
+        let src = finish_doc(&mut doc, root_id, &[p1, p2], &[], "p6-src");
+        let src_doc = Document::load(&src).expect("load src");
+        // Non-vacuous: both markers really are in the source graph.
+        assert!(
+            graph_contains_marker(&src_doc, b"PATTERN-MARKER-777"),
+            "P6: fixture source must contain the pattern marker before split"
+        );
+        assert!(
+            graph_contains_marker(&src_doc, b"REMOVED-XOBJECT-888"),
+            "P6: fixture source must contain the removed XObject marker before split"
+        );
+        let out = temp_path("p6-out");
+        let report = split(&src, "1", &out, None).expect("split keeping page 1");
+        assert_eq!(report.page_count, 1);
+        let out_doc = Document::load(&out).expect("reload split output");
+        // The pruned category really was pruned (so the pattern residual
+        // below is a scoping fact, not a split that did nothing).
+        assert!(
+            !graph_contains_marker(&out_doc, b"REMOVED-XOBJECT-888"),
+            "P6: removed page's /XObject must be pruned from shared /Resources"
+        );
+        // Documented residual: /Pattern is NOT pruned by split.
+        assert!(
+            graph_contains_marker(&out_doc, b"PATTERN-MARKER-777"),
+            "P6: /Pattern in shared /Resources is documented as NOT pruned; \
+             if this fails, /Pattern pruning was added and the split docs must be widened"
+        );
+        // The kept page's resources still carry the /Pat1 entry.
+        let out_page_id = *out_doc.get_pages().get(&1).expect("page 1");
+        let page_dict = out_doc.get_dictionary(out_page_id).expect("page dict");
+        let resources = resolve_dict(&out_doc, page_dict.get(b"Resources").expect("resources"))
+            .expect("resources dict");
+        let pattern_entries =
+            resolve_dict(&out_doc, resources.get(b"Pattern").expect("pattern dict"))
+                .expect("pattern entries");
+        assert!(
+            pattern_entries.get(b"Pat1").is_ok(),
+            "P6: kept page must still carry /Pat1 in /Pattern (documented residual)"
         );
         let _ = std::fs::remove_file(&src);
         let _ = std::fs::remove_file(&out);
