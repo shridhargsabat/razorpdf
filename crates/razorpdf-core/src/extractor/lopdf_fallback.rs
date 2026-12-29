@@ -43,7 +43,7 @@ pub fn extract_document(pdf: &[u8], _source_path: &str) -> Result<Vec<RawPageEle
     for (page_index, (_, id)) in order.iter().enumerate() {
         let page_obj = doc.get_object(*id).context("page object")?;
         let page_dict = resolve_dict(&doc, page_obj).context("page dict")?;
-        let (ml, mb, mr, mt) = media_box(page_dict);
+        let (ml, mb, mr, mt) = media_box(&doc, page_dict);
         let fonts = font_map(&doc, page_dict).unwrap_or_default();
         let content_bytes = page_content(&doc, page_dict).context("page contents")?;
         let (forms, images) = collect_xobjects(&doc, page_dict, &fonts)?;
@@ -147,9 +147,17 @@ fn resolve_dict<'a>(doc: &'a Document, obj: &'a Object) -> Result<&'a lopdf::Dic
 }
 
 /// MediaBox `[l b r t]`; defaults to US Letter on malformed input.
-fn media_box(page: &lopdf::Dictionary) -> (f32, f32, f32, f32) {
+/// Indirect references are resolved (the box itself and each element),
+/// matching the edit crate's `rect_from_object`/`page_box`: generators
+/// legitimately write `/MediaBox 5 0 R`, and falling back to Letter
+/// there shifts every coordinate on the page.
+fn media_box(doc: &Document, page: &lopdf::Dictionary) -> (f32, f32, f32, f32) {
     let fallback = (0.0, 0.0, 612.0, 792.0);
-    let Ok(arr) = page.get(b"MediaBox") else {
+    let Some(arr) = page
+        .get(b"MediaBox")
+        .ok()
+        .and_then(|a| resolve_chain(doc, a))
+    else {
         return fallback;
     };
     let Object::Array(items) = arr else {
@@ -158,11 +166,26 @@ fn media_box(page: &lopdf::Dictionary) -> (f32, f32, f32, f32) {
     if items.len() != 4 {
         return fallback;
     }
-    let nums: Vec<f32> = items.iter().filter_map(obj_f32).collect();
+    let nums: Vec<f32> = items
+        .iter()
+        .filter_map(|item| resolve_chain(doc, item).and_then(obj_f32))
+        .collect();
     if nums.len() != 4 {
         return fallback;
     }
     (nums[0], nums[1], nums[2], nums[3])
+}
+
+/// Follow a chain of `Reference`s to the underlying object, bounded so
+/// a self-referential chain terminates (then `None` → caller fallback).
+fn resolve_chain<'a>(doc: &'a Document, mut obj: &'a Object) -> Option<&'a Object> {
+    for _ in 0..=8 {
+        match obj {
+            Object::Reference(id) => obj = doc.get_object(*id).ok()?,
+            other => return Some(other),
+        }
+    }
+    None
 }
 
 #[derive(Debug, Clone, Default)]
@@ -1900,6 +1923,75 @@ mod tests {
         assert!((link.bbox.y0 - 100.0).abs() < 0.01);
         assert!((link.bbox.x1 - 170.0).abs() < 0.01);
         assert!((link.bbox.y1 - 111.0).abs() < 0.01);
+    }
+
+    /// N10 fixture: single-col PDF whose `/MediaBox` is indirect —
+    /// either the whole `[0 0 595 842]` array is a referenced object
+    /// (`/MediaBox 5 0 R`), or the array is direct but each element is
+    /// a reference. Core must resolve both to the same 595×842 (A4)
+    /// box the edit crate's `page_box`/`rect_from_object` resolves,
+    /// not fall back to Letter (612×792), which shifts every span
+    /// by 50 pt in y.
+    fn pdf_with_indirect_mediabox(elements_indirect: bool) -> Vec<u8> {
+        let bytes = test_fixtures::single_col_clean_pdf();
+        let mut doc = Document::load_mem(&bytes).expect("reload fixture");
+        let page_id = *doc.get_pages().get(&1).expect("page 1");
+        let mediabox = if elements_indirect {
+            let items: Vec<Object> = [0_i64, 0, 595, 842]
+                .into_iter()
+                .map(|v| Object::Reference(doc.add_object(Object::Integer(v))))
+                .collect();
+            Object::Array(items)
+        } else {
+            let arr = Object::Array(
+                [0_i64, 0, 595, 842]
+                    .into_iter()
+                    .map(Object::Integer)
+                    .collect(),
+            );
+            Object::Reference(doc.add_object(arr))
+        };
+        if let Ok(Object::Dictionary(page)) = doc.get_object_mut(page_id) {
+            page.set("MediaBox", mediabox);
+        }
+        let mut buf = Vec::new();
+        doc.save_to(&mut buf).expect("fixture pdf serialize");
+        buf
+    }
+
+    #[test]
+    fn indirect_mediabox_array_resolves() {
+        let pdf = pdf_with_indirect_mediabox(false);
+        let p = extract_page(&pdf, 0).expect("extract");
+        // Non-vacuous: spans extracted, and box is the indirect A4 one.
+        assert!(!p.spans.is_empty(), "span count must be non-empty");
+        assert!((p.width - 595.0).abs() < 1e-3, "width {}", p.width);
+        assert!((p.height - 842.0).abs() < 1e-3, "height {}", p.height);
+        // Title authored at PDF y=700 with a 20pt span: top-left y0 is
+        // 842 - 720 = 122 under the resolved box, 72 under Letter.
+        let title = &p.spans[0];
+        assert_eq!(title.text, "RazorPDF Benchmark Document");
+        assert!(
+            (title.bbox.y0 - 122.0).abs() < 0.05,
+            "title y0 {} != 122 (resolved-box y)",
+            title.bbox.y0
+        );
+    }
+
+    #[test]
+    fn indirect_mediabox_elements_resolve() {
+        let pdf = pdf_with_indirect_mediabox(true);
+        let p = extract_page(&pdf, 0).expect("extract");
+        assert!(!p.spans.is_empty(), "span count must be non-empty");
+        assert!((p.width - 595.0).abs() < 1e-3, "width {}", p.width);
+        assert!((p.height - 842.0).abs() < 1e-3, "height {}", p.height);
+        let title = &p.spans[0];
+        assert_eq!(title.text, "RazorPDF Benchmark Document");
+        assert!(
+            (title.bbox.y0 - 122.0).abs() < 0.05,
+            "title y0 {} != 122 (resolved-box y)",
+            title.bbox.y0
+        );
     }
 
     #[test]
