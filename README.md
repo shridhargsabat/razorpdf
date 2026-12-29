@@ -158,6 +158,9 @@ razorpdf parse scan.pdf --vlm-url http://localhost:11434/v1/chat/completions
 # Run an offline demo of the VLM fallback path using the deterministic mock provider
 razorpdf parse messy.pdf --mock-vlm
 
+# Resolve scanned pages fully offline with the local tesseract CLI (no API key, no network)
+razorpdf parse scan.pdf --ocr tesseract
+
 # Structured extraction, revision diffs, and JSONL chunk streams
 razorpdf schema invoice.pdf --schema '{"type":"object","properties":{"total":{"type":"number"}}}'
 razorpdf diff old.pdf new.pdf

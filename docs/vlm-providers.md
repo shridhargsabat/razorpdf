@@ -15,10 +15,45 @@ with `temperature: 0`, parses `choices[0].message.content` as Markdown
 | Model id | `--vlm-model` | `RAZORPDF_VLM_MODEL` | `qwen2-vl-7b-instruct` |
 | Offline demo | `--mock-vlm` | — | — |
 | Crop source | `--canvas-source auto` | `canvas_source="auto"` (Python kwarg) | synthetic canvas |
+| Offline OCR | `--ocr tesseract` | `RAZORPDF_OCR=tesseract` | none (no OCR) |
 
 Python mirrors the CLI: `razorpdf.parse_file("x.pdf", vlm_url="…",
 canvas_source="auto")` (model/key still come from `--vlm-model`'s
 counterparts: `RAZORPDF_VLM_MODEL` / `OPENAI_API_KEY`).
+
+## Offline OCR (tesseract)
+
+Scanned pages (image-only, triage `ScannedImageRegion`) can be resolved
+with **no API key and no network** by the local
+[tesseract](https://github.com/tesseract-ocr/tesseract) CLI, behind the
+same provider seam as the HTTP VLM providers above. Install it first
+(e.g. `apt install tesseract-ocr`, `brew install tesseract`), then:
+
+```bash
+razorpdf parse scan.pdf --ocr tesseract
+# or, equivalently:
+RAZORPDF_OCR=tesseract razorpdf parse scan.pdf
+# language (default `eng`; binary override: RAZORPDF_TESSERACT_PATH):
+RAZORPDF_OCR_LANG=deu razorpdf parse scan.pdf --ocr tesseract
+```
+
+Python: `razorpdf.parse_file("scan.pdf", ocr="tesseract")`.
+MCP: `parse_pdf` gains an `ocr` property (`"none"` | `"tesseract"`).
+
+Precedence and failure behaviour:
+
+- `--ocr tesseract` (or `ocr="tesseract"`) **wins over `--vlm-url` /
+  `RAZORPDF_VLM_URL`** when both are given. `--ocr none` explicitly
+  disables OCR, including an `RAZORPDF_OCR=tesseract` env setting.
+  Default (`none` everywhere) is byte-identical to pre-OCR behaviour.
+- Each region crop is decoded and re-encoded as PNG, then run through
+  `tesseract <png> stdout -l <lang> --psm 6` as an argument array (no
+  shell), under the same per-request timeout as VLM calls
+  (`timeout_secs`, default 180s); a hung child is killed.
+- Missing binary, non-zero exit, timeout, or empty output never panic
+  and never silently emit an empty region: the Markdown carries
+  `<!-- OCR skipped: <cause> -->` for that region and the rest of the
+  document still parses.
 
 ## Ollama (local, no key)
 

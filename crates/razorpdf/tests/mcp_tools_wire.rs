@@ -707,3 +707,71 @@ fn wire_redraw_pdf_page_against_mock_endpoint() {
     let pong = mcp.request("ping", serde_json::json!({}));
     assert_eq!(pong["result"], serde_json::json!({}));
 }
+
+#[test]
+fn wire_parse_pdf_ocr_tesseract_resolves_scanned_page() {
+    let path = fixture_pdf(
+        "wire-p4-scanned",
+        razorpdf_core::test_fixtures::scanned_text_pdf(),
+    );
+    let mut mcp = McpClient::spawn();
+    // Default (no ocr property): unchanged unresolved marker.
+    let plain = mcp.call_tool("parse_pdf", serde_json::json!({"path": path.clone()}));
+    assert!(!is_tool_error(&plain), "{}", tool_text(&plain));
+    let parsed: serde_json::Value = serde_json::from_str(tool_text(&plain)).expect("json");
+    let markdown = parsed["markdown"].as_str().expect("markdown");
+    assert!(
+        markdown.contains("<!-- empty unresolved VLM region -->"),
+        "default parse changed: {markdown}"
+    );
+
+    // ocr=tesseract: with the binary present the drawn word resolves;
+    // without it the report carries the explicit OCR-skipped reason.
+    // Either way the tool succeeds and the server stays alive.
+    let tesseract_present = std::process::Command::new("tesseract")
+        .arg("--version")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+    let out = mcp.call_tool(
+        "parse_pdf",
+        serde_json::json!({"path": path.clone(), "ocr": "tesseract"}),
+    );
+    assert!(!is_tool_error(&out), "{}", tool_text(&out));
+    let parsed: serde_json::Value = serde_json::from_str(tool_text(&out)).expect("json");
+    let markdown = parsed["markdown"].as_str().expect("markdown");
+    if tesseract_present {
+        assert!(
+            markdown.to_uppercase().contains("RAZOR"),
+            "expected OCR'd word, got: {markdown}"
+        );
+    } else {
+        assert!(
+            markdown.contains("<!-- OCR skipped:"),
+            "missing tesseract must surface a skipped reason, got: {markdown}"
+        );
+    }
+    assert!(!markdown.contains("empty unresolved"), "{markdown}");
+
+    // ocr=tesseract also wins over a (bogus) vlm_url: no network dial.
+    let both = mcp.call_tool(
+        "parse_pdf",
+        serde_json::json!({
+            "path": path.clone(),
+            "ocr": "tesseract",
+            "vlm_url": "http://127.0.0.1:9/unreachable"
+        }),
+    );
+    assert!(!is_tool_error(&both), "{}", tool_text(&both));
+
+    // Invalid ocr value: tool error naming the value, server alive.
+    let bad = mcp.call_tool(
+        "parse_pdf",
+        serde_json::json!({"path": path, "ocr": "tessearct"}),
+    );
+    assert!(is_tool_error(&bad), "{bad}");
+    assert!(tool_text(&bad).contains("tessearct"), "{}", tool_text(&bad));
+    let pong = mcp.request("ping", serde_json::json!({}));
+    assert_eq!(pong["result"], serde_json::json!({}));
+}

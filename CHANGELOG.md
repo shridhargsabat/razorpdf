@@ -55,6 +55,18 @@ All notable changes to razorpdf are documented here. The format follows
   text-only endpoints). `razorpdf-edit` now depends on `razorpdf-core`
   for span geometry and the page-canvas raster path instead of
   duplicating text-layout logic.
+- Offline OCR provider (`TesseractProvider` in `razorpdf-core`'s `vlm`
+  module, behind the same `VlmProvider` seam as the HTTP provider):
+  scanned regions resolve with the local `tesseract` CLI (`-l` language
+  from `RAZORPDF_OCR_LANG`, default `eng`; binary override
+  `RAZORPDF_TESSERACT_PATH`) — no network, no API key. Selected by
+  `--ocr tesseract` / `RAZORPDF_OCR=tesseract` / Python
+  `parse_file(..., ocr="tesseract")` / MCP `parse_pdf` `ocr` property;
+  the explicit flag wins over `--vlm-url` and over the env var, and
+  `--ocr none` disables OCR entirely. Missing binary, non-zero exit,
+  timeout (child killed), or empty output surface as a typed `OcrError`
+  and an explicit `<!-- OCR skipped: … -->` region in the report —
+  never a silent empty region. Default remains byte-identical.
 
 ## [0.3.0] - 2026-11-03
 

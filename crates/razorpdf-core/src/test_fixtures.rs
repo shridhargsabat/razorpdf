@@ -526,6 +526,101 @@ pub fn image_pixels_pdf() -> Vec<u8> {
     )
 }
 
+/// A one-page image-only "scanned" PDF: no text spans, one Flate RGB
+/// image covering ~67% of the page with large block text ("RAZOR" /
+/// "OCR TEXT") drawn from a tiny built-in 5×7 bitmap font (no font
+/// dependency). Triage must classify it `is_scanned_page`; OCR of the
+/// rendered page must recover the word `RAZOR`.
+pub fn scanned_text_pdf() -> Vec<u8> {
+    // 5×7 glyphs, rows top→bottom, `1` = ink.
+    fn glyph(ch: char) -> [&'static str; 7] {
+        match ch {
+            'A' => [
+                "01110", "10001", "10001", "11111", "10001", "10001", "10001",
+            ],
+            'C' => [
+                "01110", "10001", "10000", "10000", "10000", "10001", "01110",
+            ],
+            'D' => [
+                "11100", "10010", "10001", "10001", "10001", "10010", "11100",
+            ],
+            'E' => [
+                "11111", "10000", "10000", "11110", "10000", "10000", "11111",
+            ],
+            'O' => [
+                "01110", "10001", "10001", "10001", "10001", "10001", "01110",
+            ],
+            'R' => [
+                "11110", "10001", "10001", "11110", "10100", "10010", "10001",
+            ],
+            'S' => [
+                "01111", "10000", "10000", "01110", "00001", "00001", "11110",
+            ],
+            'T' => [
+                "11111", "00100", "00100", "00100", "00100", "00100", "00100",
+            ],
+            'Z' => [
+                "11111", "00001", "00010", "00100", "01000", "10000", "11111",
+            ],
+            'X' => [
+                "10001", "10001", "01010", "00100", "01010", "10001", "10001",
+            ],
+            _ => ["00000"; 7],
+        }
+    }
+    const W: usize = 1000;
+    const H: usize = 1300;
+    let mut rgb = vec![255u8; W * H * 3];
+    fn draw_line(text: &str, x0: usize, y0: usize, rgb: &mut [u8]) {
+        const W: usize = 1000;
+        const H: usize = 1300;
+        // Scale 10 (50×70px glyphs) is calibrated against tesseract:
+        // larger blocks misread (O→U, C→U); this size reads both lines.
+        const SCALE: usize = 10;
+        for (ci, ch) in text.chars().enumerate() {
+            let glyph = glyph(ch);
+            let gx = x0 + ci * 6 * SCALE;
+            for (row, bits) in glyph.iter().enumerate() {
+                for (col, b) in bits.bytes().enumerate() {
+                    if b != b'1' {
+                        continue;
+                    }
+                    for dy in 0..SCALE {
+                        for dx in 0..SCALE {
+                            let px = gx + col * SCALE + dx;
+                            let py = y0 + row * SCALE + dy;
+                            if px < W && py < H {
+                                let i = (py * W + px) * 3;
+                                rgb[i] = 0;
+                                rgb[i + 1] = 0;
+                                rgb[i + 2] = 0;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    draw_line("RAZOR", 60, 300, &mut rgb);
+    draw_line("OCR TEXT", 60, 620, &mut rgb);
+    let mut content = String::new();
+    // 500×650pt at (56,71) bottom-left: 67% of the 612×792 page.
+    content.push_str("q 500 0 0 650 56 71 cm /ImScan Do Q\n");
+    build_pdf_multi_full(
+        vec![content],
+        vec![FontSpec::helvetica("F1", false)],
+        vec![XObjectSpec::Image {
+            name: "ImScan",
+            width: W as i64,
+            height: H as i64,
+            data: flate_bytes(&rgb),
+            filter: Some("FlateDecode"),
+            colorspace: "DeviceRGB",
+            bpc: 8,
+        }],
+    )
+}
+
 /// Zlib-compress bytes (fixture image streams).
 fn flate_bytes(raw: &[u8]) -> Vec<u8> {
     use std::io::Write as _;

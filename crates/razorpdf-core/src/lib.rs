@@ -14,5 +14,5 @@ pub mod test_fixtures;
 pub mod triage;
 pub mod vlm;
 
-pub use config::{ParserConfig, VlmConfig};
+pub use config::{OcrMode, ParserConfig, VlmConfig};
 pub use models::*;

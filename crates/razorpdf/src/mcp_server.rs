@@ -25,8 +25,8 @@ use tokio::sync::Mutex;
 
 use razorpdf_core::{
     assembler, emitter, extractor, geometry, search, triage,
-    vlm::{HttpVlmProvider, MockVlmProvider, NoVlmProvider},
-    BBox, GroundedChunk, ParsedDocument, ParserConfig,
+    vlm::{HttpVlmProvider, MockVlmProvider, NoVlmProvider, TesseractProvider},
+    BBox, GroundedChunk, OcrMode, ParsedDocument, ParserConfig,
 };
 
 const PROTOCOL_VERSION: &str = "2024-11-05";
@@ -109,7 +109,8 @@ fn tools_list() -> Value {
                     "properties": {
                         "path": {"type": "string", "description": "Absolute path to the input PDF."},
                         "vlm_url": {"type": "string", "description": "OpenAI-compatible vision endpoint for messy regions (optional)."},
-                        "mock_vlm": {"type": "boolean", "description": "Resolve VLM regions with the deterministic offline mock (default false)."}
+                        "mock_vlm": {"type": "boolean", "description": "Resolve VLM regions with the deterministic offline mock (default false)."},
+                        "ocr": {"type": "string", "enum": ["none", "tesseract"], "description": "Offline OCR provider for scanned regions: 'tesseract' runs the local tesseract CLI (no network, no API key) and takes precedence over vlm_url; 'none' disables OCR including RAZORPDF_OCR. Omit to use RAZORPDF_OCR (default none)."}
                     }
                 }
             },
@@ -396,7 +397,9 @@ fn tools_list() -> Value {
     // tools are read-only, non-destructive, and side-effect idempotent; only
     // `parse_pdf` and `redraw_pdf_page` can touch the network
     // (caller-supplied `vlm_url` or the `RAZORPDF_VLM_URL` env var), so they
-    // alone are open-world. The editing tools write files: not read-only,
+    // alone are open-world. (`parse_pdf` with `ocr: "tesseract"` never dials
+    // out, but the tool-level hint stays true because the vlm_url path
+    // remains.) The editing tools write files: not read-only,
     // destructive (they create/overwrite the output); rotate/encrypt are
     // not idempotent (re-running rotates further / re-keys), the rest are.
     if let Some(tools) = list.get_mut("tools").and_then(Value::as_array_mut) {
@@ -612,10 +615,31 @@ async fn tool_parse_pdf(args: &Value) -> Result<String, String> {
     if let Some(url) = args.get("vlm_url").and_then(Value::as_str) {
         config.vlm.url = Some(url.to_string());
     }
+    // Explicit `ocr` wins over RAZORPDF_OCR; invalid values are a tool
+    // error naming the value, never a silent fallback.
+    let ocr_arg = match args.get("ocr") {
+        None => None,
+        Some(value) => Some(
+            value
+                .as_str()
+                .ok_or_else(|| "ocr must be a string: 'none' or 'tesseract'".to_string())?,
+        ),
+    };
+    config.vlm.ocr = OcrMode::resolve(ocr_arg)?;
     let doc = if arg_bool(args, "mock_vlm") {
         assembler::assemble_document(&bytes, &path, &config, Arc::new(MockVlmProvider::new()))
             .await
             .map_err(|e| e.to_string())?
+    } else if config.vlm.ocr.is_tesseract() {
+        // OCR is fully local: it takes precedence over vlm_url.
+        assembler::assemble_document(
+            &bytes,
+            &path,
+            &config,
+            Arc::new(TesseractProvider::from_config(&config.vlm)),
+        )
+        .await
+        .map_err(|e| e.to_string())?
     } else if config.vlm.url.is_some() || std::env::var("RAZORPDF_VLM_URL").is_ok() {
         let http = HttpVlmProvider::new(config.vlm.clone()).map_err(|e| e.to_string())?;
         assembler::assemble_document(&bytes, &path, &config, Arc::new(http))
