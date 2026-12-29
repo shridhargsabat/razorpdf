@@ -3,6 +3,59 @@
 All notable changes to razorpdf are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
+## [0.4.1] - 2026-12-29
+
+### Fixed
+
+- `merge` materialises inherited page attributes (`/Resources`,
+  `/MediaBox`, `/CropBox`, `/Rotate`) before moving pages, so merged
+  pages keep their fonts, size and rotation.
+- `split` removes dropped pages from the whole object graph —
+  outlines, names, form fields and other page references — so
+  removed-page content, including form values, is no longer
+  recoverable from the output.
+- Form filling stores values correctly for accented characters,
+  parentheses and newlines. Radio/checkbox selection resolves real
+  export names before boolean-style shortcuts, so numeric exports
+  (e.g. `"1"`) select the right option; booleans are rejected for
+  multi-option radios.
+- `flatten` honours each appearance stream's own resources and
+  bounding box/matrix, skips hidden widgets, and generates an
+  appearance for fields that have a value but no `/AP`.
+- Encryption works on Windows (portable randomness replaces a
+  Unix-only source that made `encrypt` always fail there).
+- Stamps and watermarks use a unique resource name per operation, so
+  applying more than one stamp to a page no longer restyles or moves
+  the first; overlay content is wrapped in `q … Q` so an existing
+  page transform cannot displace it.
+- Indirect `/Contents` arrays are resolved with a bounded per-page
+  expansion budget, so shared or self-referencing arrays cannot
+  multiply the work.
+- `replace_text` claims the nearest unclaimed occurrence instead of
+  editing a similar word on a neighbouring line, preserves layout
+  width with a spacing adjustment, skips content streams containing
+  inline images instead of corrupting them, honours the page-box
+  origin, and refuses rotated or scaled text runs instead of
+  retyping them horizontally.
+- `redraw_page` requires a real page raster (failing clearly instead
+  of sending a synthetic placeholder), OCRs the returned image so
+  replaced text does not stay searchable, places redrawn pages
+  correctly on rotated pages, and runs tesseract under a timeout
+  that kills the child process (binary selectable via
+  `RAZORPDF_TESSERACT_PATH`).
+- MCP tools accept numeric `page`/`pages` arguments instead of
+  silently treating them as "all pages", reject wrongly-typed
+  passwords instead of falling back to another one, isolate each
+  call so a panic becomes a JSON-RPC error rather than killing the
+  server, and tool annotations now correctly report open-world
+  (network-dialling) behaviour.
+- The release workflow gates publishes on tests and builds passing.
+- An invalid `RAZORPDF_OCR` value is now reported as an error
+  everywhere OCR is offered (CLI, Python, MCP) instead of being
+  silently ignored.
+- Documentation drift between the README, CLI help and actual
+  behaviour corrected.
+
 ## [0.4.0] - 2026-12-29
 
 ### Added
@@ -185,6 +238,7 @@ a progressive-disclosure MCP server, and expanded Python bindings.
 - `tests/test_py_smoke_v02.py`: 6-test wheel smoke suite covering all
   four bindings plus concurrent-parse GIL release.
 
+[0.4.1]: https://github.com/shridhargsabat/razorpdf/releases/tag/v0.4.1
 [0.4.0]: https://github.com/shridhargsabat/razorpdf/releases/tag/v0.4.0
 [0.3.0]: https://github.com/shridhargsabat/razorpdf/releases/tag/v0.3.0
 [0.2.0]: https://github.com/shridhargsabat/razorpdf/releases/tag/v0.2.0
