@@ -27,11 +27,12 @@ All notable changes to razorpdf are documented here. The format follows
   longer claimed and blanked instead. Text drawn inside Form
   XObjects is recognised as belonging to the form and is no longer
   claimed as page text.
-- `stamp` and `flatten` overlay wrapping no longer rewrites a page's
-  original content streams: the `q … Q` markers are now separate
-  streams around the untouched originals. Pages whose content uses
-  an indirect `/Filter`, an array `/DecodeParms`, or a stream shared
-  by two pages are no longer corrupted by the wrap.
+- `stamp` and `flatten` page-content wrapping avoids rewriting the
+  original content streams when they cannot be safely rewritten
+  (indirect `/Filter`, array `/DecodeParms`, a stream shared by two
+  pages), falling back to separate `q … Q` streams around the
+  untouched originals instead. Pages with those stream shapes are
+  no longer corrupted by the wrap.
 
 ## [0.4.1] - 2026-12-29
 
