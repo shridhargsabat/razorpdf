@@ -45,7 +45,9 @@ pub mod imaging;
 pub mod redraw;
 pub mod textops;
 
-pub use acroform::{fill_form, list_fields, FieldType, FieldValue, FormField};
+pub use acroform::{
+    fill_form, fill_form_with_report, list_fields, FieldType, FieldValue, FillFormReport, FormField,
+};
 pub use imaging::{stamp_image, stamp_text, watermark, StampReport, WatermarkReport};
 pub use redraw::{redraw_page, RedrawConfig, RedrawReport};
 pub use textops::{
@@ -1616,9 +1618,15 @@ pub(crate) fn escape_pdf_literal(bytes: &[u8]) -> Vec<u8> {
 /// pre-escaping here (see [`escape_pdf_literal`], which is only correct for
 /// hand-built content streams) would double-escape the stored value.
 pub(crate) fn encode_pdf_text(text: &str) -> Object {
+    // Literal only when every char is representable in PDFDocEncoding
+    // with the byte equal to its code point: ASCII printable, \t/\n/\r,
+    // and the Latin-1 range minus U+00A0 (byte 0xA0 is the Euro sign in
+    // PDFDocEncoding, not NBSP) and U+00AD (0xAD is undefined there).
+    // Controls (0x00-0x1F except \t/\n/\r, and 0x7F-0x9F) have no such
+    // PDFDocEncoding byte either, so they take the UTF-16 branch (N17).
     if text.chars().all(|c| {
         let code = c as u32;
-        code < 128 || (160..=255).contains(&code)
+        matches!(code, 0x09 | 0x0A | 0x0D | 0x20..=0x7E | 0xA1..=0xAC | 0xAE..=0xFF)
     }) {
         Object::String(winansi_bytes(text), lopdf::StringFormat::Literal)
     } else {
@@ -1938,9 +1946,57 @@ fn wrap_in_place_is_safe(doc: &Document, original: &[Object], page_id: ObjectId)
     true
 }
 
+/// Cap on unclosed `q` saves balanced by [`add_page_content`] (N17).
+/// A page leaving more saves open than this is already far outside the
+/// PDF graphics-state nesting guidance; balancing stays bounded instead
+/// of emitting an unbounded run of `Q` operators for hostile input.
+const MAX_Q_BALANCE: usize = 32;
+
+/// Count the graphics-state saves (`q` minus `Q`) left open across the
+/// given original content streams, capped at [`MAX_Q_BALANCE`]. Counting
+/// is operator-based (lopdf content decode), so `q`/`Q` bytes inside
+/// literal/hex strings or inline-image data never count. A stream that
+/// cannot be decompressed or decoded contributes nothing (the caller
+/// still appends the wrapper's own closing `Q`).
+fn open_q_depth(doc: &Document, original: &[Object]) -> usize {
+    let mut depth: i64 = 0;
+    for obj in original {
+        let Ok(id) = obj.as_reference() else {
+            continue;
+        };
+        let Ok(Object::Stream(stream)) = doc.get_object(id) else {
+            continue;
+        };
+        let Ok(raw) = stream.decompressed_content() else {
+            continue;
+        };
+        let content = match lopdf::content::Content::decode_strict(&raw) {
+            Ok(content) => content,
+            Err(_) => match lopdf::content::Content::decode(&raw) {
+                Ok(content) => content,
+                Err(_) => continue,
+            },
+        };
+        for operation in &content.operations {
+            match operation.operator.as_str() {
+                "q" => depth += 1,
+                "Q" => depth = (depth - 1).max(0),
+                _ => {}
+            }
+        }
+        if depth >= MAX_Q_BALANCE as i64 {
+            return MAX_Q_BALANCE;
+        }
+    }
+    depth.clamp(0, MAX_Q_BALANCE as i64) as usize
+}
+
 /// Wrap the original page content streams in `q … Q` IN PLACE: prepend
-/// `q` to the first original stream and append `Q` to the last (the same
-/// stream when there is only one). Only attempted when
+/// `q` to the first original stream and append `close_qs` `Q` operators
+/// to the last (the same stream when there is only one). `close_qs` is
+/// the wrapper's own `Q` plus one per `q` the original content leaves
+/// unclosed ([`open_q_depth`], capped), so a page ending in `… cm q`
+/// cannot leave the overlay scaled (N17). Only attempted when
 /// [`wrap_in_place_is_safe`] proves the rewrite cannot destroy or alter
 /// any page; otherwise returns false — leaving `doc` untouched — so the
 /// caller falls back to separate `q`/`Q` stream objects.
@@ -1948,6 +2004,7 @@ fn wrap_original_content_in_place(
     doc: &mut Document,
     original: &[Object],
     page_id: ObjectId,
+    close_qs: usize,
 ) -> bool {
     if !wrap_in_place_is_safe(doc, original, page_id) {
         return false;
@@ -1979,7 +2036,9 @@ fn wrap_original_content_in_place(
         if !first_plain.ends_with(b"\n") {
             content.push(b'\n');
         }
-        content.extend_from_slice(b"Q\n");
+        for _ in 0..close_qs {
+            content.extend_from_slice(b"Q\n");
+        }
         set_plain(doc, first_id, content);
     } else {
         let mut first_content = b"q\n".to_vec();
@@ -1989,7 +2048,9 @@ fn wrap_original_content_in_place(
         if !last_content.ends_with(b"\n") {
             last_content.push(b'\n');
         }
-        last_content.extend_from_slice(b"Q\n");
+        for _ in 0..close_qs {
+            last_content.extend_from_slice(b"Q\n");
+        }
         set_plain(doc, last_id, last_content);
     }
     true
@@ -2017,7 +2078,7 @@ pub(crate) fn add_page_content(
     page_id: ObjectId,
     content: Vec<u8>,
     prepend: bool,
-) -> ObjectId {
+) -> Result<ObjectId, EditError> {
     // Snapshot the original contents first (cloned), then flatten them
     // into stream references with any inline streams materialised.
     let contents_obj = doc
@@ -2027,30 +2088,28 @@ pub(crate) fn add_page_content(
     let mut original: Vec<Object> = Vec::new();
     if let Some(obj) = &contents_obj {
         let mut remaining = MAX_EXPANDED_CONTENT_REFS;
-        if expand_content_refs(
+        // N6: an over-budget expansion (e.g. DAG-shared content arrays
+        // multiplying exponentially) is a typed error, never a silent
+        // success. The page's `/Contents` is left untouched and no
+        // overlay stream is created; callers propagate with `?` so a
+        // stamp/flatten can never report a page done that was not.
+        expand_content_refs(
             doc,
             obj,
             &mut original,
             0,
             &mut remaining,
             MAX_EXPANDED_CONTENT_REFS,
-        )
-        .is_err()
-        {
-            // Expansion budget exceeded (e.g. DAG-shared content arrays
-            // multiplying exponentially): leave the page's `/Contents`
-            // completely untouched rather than materialising an exploded
-            // array or silently truncating the page's own content. The
-            // overlay is not added; callers ignore the returned id, so
-            // return the page id itself (no orphan stream is created).
-            return page_id;
-        }
+        )?;
     }
+    // Close the wrapper plus every `q` the original content leaves open
+    // (N17), so leftover graphics state cannot rescale the overlay.
+    let close_qs = open_q_depth(doc, &original) + 1;
     let stream_id = add_stream_object(doc, Dictionary::new(), content);
     let new_ref = Object::Reference(stream_id);
     let refs = if original.is_empty() {
         vec![new_ref]
-    } else if wrap_original_content_in_place(doc, &original, page_id) {
+    } else if wrap_original_content_in_place(doc, &original, page_id, close_qs) {
         // `q`/`Q` are now inside the first/last original streams
         // (provably safe streams only; see `wrap_in_place_is_safe`); the
         // overlay sits outside the wrapped range on its prepend/append
@@ -2067,9 +2126,14 @@ pub(crate) fn add_page_content(
     } else {
         // Unsafe to rewrite any original stream (indirect filter,
         // array decode parms, shared stream, ...): separate q/Q streams
-        // around the untouched originals.
+        // around the untouched originals. The closing stream carries
+        // one `Q` per unclosed save plus the wrapper's own (N17).
         let q_id = add_stream_object(doc, Dictionary::new(), b"q\n".to_vec());
-        let big_q_id = add_stream_object(doc, Dictionary::new(), b"Q\n".to_vec());
+        let mut close_content = Vec::new();
+        for _ in 0..close_qs {
+            close_content.extend_from_slice(b"Q\n");
+        }
+        let big_q_id = add_stream_object(doc, Dictionary::new(), close_content);
         let mut refs = Vec::with_capacity(original.len() + 3);
         if prepend {
             refs.push(new_ref);
@@ -2087,7 +2151,7 @@ pub(crate) fn add_page_content(
     if let Ok(page) = doc.get_dictionary_mut(page_id) {
         page.set("Contents", Object::Array(refs));
     }
-    stream_id
+    Ok(stream_id)
 }
 
 /// Effective page box (`/MediaBox`, else `/CropBox`, else Letter) as
@@ -2159,7 +2223,15 @@ pub(crate) fn rect_from_object(doc: &Document, obj: &Object) -> Option<[f64; 4]>
     for (i, item) in array.iter().enumerate() {
         out[i] = f64::from(item.as_float().ok()?);
     }
-    Some(out)
+    // A Rect is two opposite corners in any order (N8): normalise so
+    // reversed corners (`[300 640 72 620]`) yield positive width/height
+    // instead of being dropped by callers' `w <= 0` guards.
+    Some([
+        out[0].min(out[2]),
+        out[1].min(out[3]),
+        out[0].max(out[2]),
+        out[1].max(out[3]),
+    ])
 }
 
 /// Fill `buf` with cryptographically random bytes from the OS RNG.
@@ -3631,7 +3703,10 @@ mod tests {
         let src = finish_doc(&mut doc, root_id, &[page_id], &[], "d14dag-src");
 
         let out = temp_path("d14dag-out");
-        stamp_text(
+        // N6: exceeding the expansion budget must surface the typed
+        // error, not a silent success that reports the page as stamped.
+        // Pre-fix this returned Ok with nothing stamped (and wrote out).
+        let err = stamp_text(
             &src,
             &out,
             None,
@@ -3644,30 +3719,15 @@ mod tests {
             [0.0, 0.0, 0.0],
             "Helvetica",
         )
-        .expect("stamp_text on DAG contents must not explode");
-        let stamped = Document::load(&out).expect("reload stamped");
-        let out_page_id = *stamped.get_pages().get(&1).expect("page 1");
-        let contents = stamped
-            .get_dictionary(out_page_id)
-            .expect("page dict")
-            .get(b"Contents")
-            .expect("contents")
-            .clone();
-        match &contents {
-            Object::Array(items) => assert!(
-                items.len() <= 100_000,
-                "D14: expanded Contents must be bounded by count, got {} refs",
-                items.len()
-            ),
-            // Bounded-abort branch: original indirect contents untouched and
-            // no explosion was materialised into new objects.
-            Object::Reference(_) => assert!(
-                stamped.objects.len() < 1_000,
-                "D14: DAG stamp must not materialise an exploded object graph ({} objects)",
-                stamped.objects.len()
-            ),
-            other => panic!("D14: unexpected Contents shape {other:?}"),
-        }
+        .expect_err("N6: stamp over the content budget must fail with the typed error");
+        assert!(
+            matches!(err, EditError::ContentExpansionTooLarge { .. }),
+            "N6: expected ContentExpansionTooLarge, got {err:?}"
+        );
+        assert!(
+            !out.exists(),
+            "N6: no output file may be written when the budget error fires"
+        );
         let _ = std::fs::remove_file(&src);
         let _ = std::fs::remove_file(&out);
     }
@@ -4524,6 +4584,125 @@ mod tests {
         assert!(
             p1_streams.iter().any(|c| c.as_bytes() == SHARED),
             "N5c: page 1 must still contain the pristine shared stream: {p1_streams:?}"
+        );
+        let _ = std::fs::remove_file(&src);
+        let _ = std::fs::remove_file(&out);
+    }
+
+    #[test]
+    fn encode_pdf_text_nbsp_and_unrepresentable_chars_use_utf16_n17() {
+        // Byte 0xA0 is the Euro sign in PDFDocEncoding, NOT a non-breaking
+        // space; 0xAD is undefined there, and 0x18-0x1F/0x7F are not the
+        // corresponding Unicode code points. Those chars must go UTF-16BE
+        // with BOM so the stored /V round-trips. Pre-fix U+00A0 was stored
+        // as the single literal byte 0xA0 ("1€000" in a PDFDoc reader).
+        let cases: &[&str] = &[
+            "1\u{00A0}000",
+            "soft\u{00AD}hyphen",
+            "ctrl\u{0018}here",
+            "del\u{007F}here",
+        ];
+        for input in cases {
+            match encode_pdf_text(input) {
+                Object::String(bytes, lopdf::StringFormat::Hexadecimal) => {
+                    assert!(
+                        bytes.starts_with(&[0xFE, 0xFF]),
+                        "N17: {input:?} must be UTF-16BE with BOM, got {bytes:02X?}"
+                    );
+                    assert_eq!(
+                        decode_pdf_text(&bytes),
+                        *input,
+                        "N17: UTF-16 roundtrip for {input:?}"
+                    );
+                }
+                Object::String(bytes, format) => {
+                    panic!("N17: {input:?} must use UTF-16 hex, got {format:?} bytes {bytes:02X?}")
+                }
+                other => panic!("N17: expected String for {input:?}, got {other:?}"),
+            }
+        }
+        // Plain Latin-1 that PDFDocEncoding agrees on stays literal.
+        match encode_pdf_text("José") {
+            Object::String(bytes, lopdf::StringFormat::Literal) => {
+                assert_eq!(bytes, b"Jos\xe9", "N17: José stays a raw literal")
+            }
+            other => panic!("N17: José must stay literal, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn stamp_after_unclosed_q_content_is_balanced_n17() {
+        // Page content ends with two unclosed `q` ops (after a `cm`).
+        // The overlay must not inherit that scaled state: the wrap must
+        // close the wrapper AND both unclosed saves before the overlay.
+        // Pre-fix only one Q was appended, so at the stamp's Tj the
+        // graphics-state depth was 3 (wrapper + 2 unclosed, minus the
+        // single Q, plus the stamp's own q) instead of 1 (stamp's own q).
+        // The literal "(Qq q)" proves counting is operator-based, not a
+        // naive byte scan (its q/Q letters are string bytes).
+        let mut doc = Document::with_version("1.7");
+        let font_id = minimal_font(&mut doc);
+        let mut root = Dictionary::new();
+        root.set("Type", Object::Name(b"Pages".to_vec()));
+        let root_id = doc.add_object(Object::Dictionary(root));
+        let content_id = add_stream_object(
+            &mut doc,
+            Dictionary::new(),
+            b"BT /F1 11 Tf 72 700 Td (Qq q literal) Tj ET\n2 0 0 2 0 0 cm\nq\nq\n".to_vec(),
+        );
+        let mut fonts = Dictionary::new();
+        fonts.set("F1", Object::Reference(font_id));
+        let mut resources = Dictionary::new();
+        resources.set("Font", Object::Dictionary(fonts));
+        let mut page = Dictionary::new();
+        page.set("Type", Object::Name(b"Page".to_vec()));
+        page.set("Parent", Object::Reference(root_id));
+        page.set("MediaBox", mediabox(612, 792));
+        page.set("Contents", Object::Reference(content_id));
+        page.set("Resources", Object::Dictionary(resources));
+        let page_id = doc.add_object(Object::Dictionary(page));
+        let src = finish_doc(&mut doc, root_id, &[page_id], &[], "n17q-src");
+
+        let out = temp_path("n17q-out");
+        stamp_text(
+            &src,
+            &out,
+            None,
+            "StampText",
+            72.0,
+            200.0,
+            12.0,
+            0.0,
+            1.0,
+            [0.0, 0.0, 0.0],
+            "Helvetica",
+        )
+        .expect("stamp_text on unclosed-q page");
+        let out_doc = Document::load(&out).expect("reload stamped");
+        let out_page_id = *out_doc.get_pages().get(&1).expect("page 1");
+        let joined = ordered_page_contents(&out_doc, out_page_id).join("\n");
+        let content =
+            lopdf::content::Content::decode(joined.as_bytes()).expect("decode stamped content");
+        let mut depth: i64 = 0;
+        let mut depth_at_stamp: Option<i64> = None;
+        for op in &content.operations {
+            match op.operator.as_str() {
+                "q" => depth += 1,
+                "Q" => depth = (depth - 1).max(0),
+                "Tj" => {
+                    if let Some(Object::String(bytes, _)) = op.operands.first() {
+                        if bytes.windows(9).any(|w| w == b"StampText") {
+                            depth_at_stamp = Some(depth);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(
+            depth_at_stamp,
+            Some(1),
+            "N17: stamp Tj must sit only inside the stamp's own q (depth 1), got {depth_at_stamp:?}"
         );
         let _ = std::fs::remove_file(&src);
         let _ = std::fs::remove_file(&out);
