@@ -310,6 +310,13 @@ where
                     error = %error,
                     "VLM region failed; keeping raw-text fallback"
                 );
+                // OCR failures are surfaced in the report, never as a
+                // silent empty region: a scanned page whose tesseract
+                // is missing/hung must say so in the output itself.
+                // Other providers keep the existing raw-text fallback.
+                if error.downcast_ref::<crate::vlm::OcrError>().is_some() {
+                    resolved.insert((page, region), format!("<!-- OCR skipped: {error} -->\n"));
+                }
             }
             Err(error) => {
                 tracing::warn!(error = %error, "VLM task join failed");

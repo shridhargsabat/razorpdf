@@ -17,8 +17,8 @@ use razorpdf_core::{
     assembler,
     emitter::{self},
     extractor::extract_with_schema as core_extract_schema,
-    vlm::{cropper::CanvasSource, HttpVlmProvider, NoVlmProvider},
-    BBox, ParsedDocument, ParserConfig,
+    vlm::{cropper::CanvasSource, HttpVlmProvider, NoVlmProvider, TesseractProvider},
+    BBox, OcrMode, ParsedDocument, ParserConfig,
 };
 
 /// One BM25 hit, serialized to a Python dict via `pythonize`.
@@ -43,6 +43,11 @@ fn parse_canvas_source(canvas_source: Option<&str>) -> PyResult<Option<CanvasSou
     }
 }
 
+/// Parse the `ocr` keyword (`None` → `RAZORPDF_OCR` env → none).
+fn parse_ocr(ocr: Option<&str>) -> PyResult<OcrMode> {
+    OcrMode::resolve(ocr).map_err(PyValueError::new_err)
+}
+
 /// Shared tokio runtime for blocking on the async assembler.
 fn runtime() -> Result<&'static tokio::runtime::Runtime, String> {
     static RT: OnceLock<Result<tokio::runtime::Runtime, String>> = OnceLock::new();
@@ -59,6 +64,7 @@ fn assemble_sync(
     canvas_source: Option<CanvasSource>,
     stitch_pages: bool,
     use_cache: bool,
+    ocr: Option<OcrMode>,
 ) -> Result<ParsedDocument, String> {
     let runtime = runtime()?;
     runtime.block_on(async {
@@ -73,8 +79,21 @@ fn assemble_sync(
         if let Some(canvas) = canvas_source {
             config.vlm.canvas_source = canvas;
         }
+        if let Some(mode) = ocr {
+            config.vlm.ocr = mode;
+        }
         let bytes = std::fs::read(path).map_err(|e| format!("read {path}: {e}"))?;
-        if config.vlm.url.is_some() || std::env::var("RAZORPDF_VLM_URL").is_ok() {
+        if config.vlm.ocr.is_tesseract() {
+            // Offline OCR wins over vlm_url when both are given.
+            assembler::assemble_document(
+                &bytes,
+                path,
+                &config,
+                Arc::new(TesseractProvider::from_config(&config.vlm)),
+            )
+            .await
+            .map_err(|e| e.to_string())
+        } else if config.vlm.url.is_some() || std::env::var("RAZORPDF_VLM_URL").is_ok() {
             let http = HttpVlmProvider::new(config.vlm.clone()).map_err(|e| e.to_string())?;
             assembler::assemble_document(&bytes, path, &config, Arc::new(http))
                 .await
@@ -94,7 +113,7 @@ fn assemble_sync(
 /// `chunk_id`, `page_index`, `bbox`, `breadcrumb`, `markdown`,
 /// `token_estimate`, `parsed_by_vlm`).
 #[pyfunction]
-#[pyo3(signature = (path, vlm_url=None, canvas_source=None, stitch_pages=true, use_cache=true))]
+#[pyo3(signature = (path, vlm_url=None, canvas_source=None, stitch_pages=true, use_cache=true, ocr=None))]
 fn parse_file(
     py: Python<'_>,
     path: &str,
@@ -102,12 +121,23 @@ fn parse_file(
     canvas_source: Option<&str>,
     stitch_pages: bool,
     use_cache: bool,
+    ocr: Option<&str>,
 ) -> PyResult<Py<PyAny>> {
     let path = path.to_string();
     let vlm_url = vlm_url.map(str::to_string);
     let canvas = parse_canvas_source(canvas_source)?;
+    let ocr_mode = parse_ocr(ocr)?;
     let doc = py
-        .detach(|| assemble_sync(&path, vlm_url.as_deref(), canvas, stitch_pages, use_cache))
+        .detach(|| {
+            assemble_sync(
+                &path,
+                vlm_url.as_deref(),
+                canvas,
+                stitch_pages,
+                use_cache,
+                Some(ocr_mode),
+            )
+        })
         .map_err(PyRuntimeError::new_err)?;
     Ok(pythonize::pythonize(py, &doc)?.unbind())
 }
@@ -123,7 +153,7 @@ fn to_markdown(
 ) -> PyResult<String> {
     let path = path.to_string();
     let doc = py
-        .detach(|| assemble_sync(&path, None, None, stitch_pages, use_cache))
+        .detach(|| assemble_sync(&path, None, None, stitch_pages, use_cache, None))
         .map_err(PyRuntimeError::new_err)?;
     Ok(doc.markdown)
 }
@@ -142,7 +172,7 @@ fn search_chunks(py: Python<'_>, path: &str, query: &str, top_k: usize) -> PyRes
     let query = query.to_string();
     let (chunks, ranked) = py
         .detach(|| {
-            let doc = assemble_sync(&path, None, None, true, true)?;
+            let doc = assemble_sync(&path, None, None, true, true, None)?;
             let ranked = razorpdf_core::search::bm25_rank(&doc.chunks, &query, top_k.max(1));
             Ok::<_, String>((doc.chunks, ranked))
         })
@@ -229,7 +259,7 @@ fn extract_schema(py: Python<'_>, path: &str, schema_json: &str) -> PyResult<Py<
     let path = path.to_string();
     let result = py
         .detach(|| {
-            let doc = assemble_sync(&path, None, None, true, true)?;
+            let doc = assemble_sync(&path, None, None, true, true, None)?;
             core_extract_schema(&doc, &schema).map_err(|e| e.to_string())
         })
         .map_err(PyRuntimeError::new_err)?;
@@ -247,8 +277,8 @@ fn diff_pdfs(py: Python<'_>, old_path: &str, new_path: &str) -> PyResult<Py<PyAn
     let new_path = new_path.to_string();
     let (diff, markdown_diff) = py
         .detach(|| {
-            let old_doc = assemble_sync(&old_path, None, None, true, true)?;
-            let new_doc = assemble_sync(&new_path, None, None, true, true)?;
+            let old_doc = assemble_sync(&old_path, None, None, true, true, None)?;
+            let new_doc = assemble_sync(&new_path, None, None, true, true, None)?;
             let diff = emitter::diff_documents(&old_doc, &new_doc);
             let markdown_diff = emitter::to_markdown_diff(&diff);
             Ok::<_, String>((diff, markdown_diff))
@@ -268,7 +298,7 @@ fn to_columnar_dict(py: Python<'_>, path: &str) -> PyResult<Py<PyAny>> {
     let path = path.to_string();
     let batch = py
         .detach(|| {
-            let doc = assemble_sync(&path, None, None, true, true)?;
+            let doc = assemble_sync(&path, None, None, true, true, None)?;
             Ok::<_, String>(emitter::chunks_to_columnar_batch(&doc.chunks))
         })
         .map_err(PyRuntimeError::new_err)?;
@@ -281,7 +311,7 @@ fn to_columnar_dict(py: Python<'_>, path: &str) -> PyResult<Py<PyAny>> {
 fn to_jsonl(py: Python<'_>, path: &str) -> PyResult<String> {
     let path = path.to_string();
     py.detach(|| {
-        let doc = assemble_sync(&path, None, None, true, true)?;
+        let doc = assemble_sync(&path, None, None, true, true, None)?;
         emitter::chunks_to_jsonl(&doc.chunks).map_err(|e| e.to_string())
     })
     .map_err(PyRuntimeError::new_err)

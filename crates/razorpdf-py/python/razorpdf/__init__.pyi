@@ -8,6 +8,7 @@ def parse_file(
     canvas_source: str | None = ...,
     stitch_pages: bool = ...,
     use_cache: bool = ...,
+    ocr: str | None = ...,
 ) -> dict[str, Any]:
     """Parse a PDF into a grounded document dict.
 
@@ -15,7 +16,9 @@ def parse_file(
     `vlm_fallback_regions`, `elapsed_ms`, `markdown`, `chunks` (each with
     `chunk_id`, `page_index`, `bbox`, `breadcrumb`, `markdown`,
     `token_estimate`, `parsed_by_vlm`, `page_spans`, `footnotes`),
-    `form_fields`, `footnotes`.
+    `form_fields`, `footnotes`. `ocr` selects the offline OCR provider
+    for scanned regions: `"tesseract"` (local tesseract CLI, wins over
+    `vlm_url`), `"none"`, or `None` for `RAZORPDF_OCR`.
     """
     ...
 

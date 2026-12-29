@@ -47,6 +47,54 @@ impl Default for ParserConfig {
     }
 }
 
+/// Offline OCR provider selection for scanned regions.
+///
+/// `None` (default) leaves current behaviour untouched: regions resolve
+/// via a configured VLM endpoint or stay unresolved with raw-text
+/// fallback. `Tesseract` resolves regions with the local `tesseract`
+/// CLI instead — no network, no API key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum OcrMode {
+    /// No OCR provider (default).
+    #[default]
+    None,
+    /// Local `tesseract` CLI provider.
+    Tesseract,
+}
+
+impl OcrMode {
+    /// Parse `"none"` / `"tesseract"` (case-insensitive, trimmed).
+    pub fn parse(value: &str) -> Result<Self, String> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "none" => Ok(Self::None),
+            "tesseract" => Ok(Self::Tesseract),
+            other => Err(format!(
+                "invalid OCR mode '{other}': expected 'none' or 'tesseract'"
+            )),
+        }
+    }
+
+    /// Resolve the effective mode: an explicit flag/keyword wins,
+    /// otherwise `RAZORPDF_OCR`, otherwise [`OcrMode::None`]. An
+    /// invalid explicit value or env value is an error naming it.
+    pub fn resolve(explicit: Option<&str>) -> Result<Self, String> {
+        match explicit {
+            Some(value) => Self::parse(value),
+            None => match std::env::var("RAZORPDF_OCR") {
+                Ok(value) => Self::parse(&value),
+                Err(_) => Ok(Self::None),
+            },
+        }
+    }
+
+    /// Whether this mode selects the tesseract provider.
+    #[must_use]
+    pub fn is_tesseract(self) -> bool {
+        matches!(self, Self::Tesseract)
+    }
+}
+
 /// VLM endpoint configuration (any OpenAI-compatible Vision endpoint).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VlmConfig {
@@ -76,6 +124,16 @@ pub struct VlmConfig {
     /// Cache directory override (default: `RAZORPDF_CACHE_DIR` env var or
     /// `~/.cache/razorpdf/vlm`).
     pub cache_dir: Option<std::path::PathBuf>,
+    /// Offline OCR provider for scanned regions. Falls back to the
+    /// `RAZORPDF_OCR` env var; an explicit `--ocr` flag / `ocr=` keyword
+    /// overrides it (and takes precedence over `url`).
+    pub ocr: OcrMode,
+    /// Tesseract binary path/name (`tesseract`). Falls back to the
+    /// `RAZORPDF_TESSERACT_PATH` env var.
+    pub ocr_binary: String,
+    /// Tesseract language passed as `-l` (`eng`). Falls back to the
+    /// `RAZORPDF_OCR_LANG` env var.
+    pub ocr_language: String,
 }
 
 /// `OPENAI_BASE_URL` holds a base (…/v1); expand to the chat route.
@@ -103,6 +161,17 @@ impl Default for VlmConfig {
             canvas_source: CanvasSource::Synthetic,
             enable_vlm_cache: true,
             cache_dir: None,
+            // Invalid env values fall back to None here; entry points
+            // (CLI/MCP/Python) call `OcrMode::resolve` and surface them.
+            ocr: OcrMode::resolve(None).unwrap_or(OcrMode::None),
+            ocr_binary: std::env::var("RAZORPDF_TESSERACT_PATH")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+                .unwrap_or_else(|| "tesseract".to_string()),
+            ocr_language: std::env::var("RAZORPDF_OCR_LANG")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+                .unwrap_or_else(|| "eng".to_string()),
         }
     }
 }

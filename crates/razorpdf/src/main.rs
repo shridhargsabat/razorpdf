@@ -82,6 +82,13 @@ struct ParseArgs {
     /// Resolve VLM regions with the deterministic offline mock provider.
     #[arg(long)]
     mock_vlm: bool,
+    /// Offline OCR for scanned regions: `none` (default) or `tesseract`
+    /// (local tesseract CLI; language from RAZORPDF_OCR_LANG, default
+    /// `eng`). `--ocr tesseract` takes precedence over `--vlm-url` /
+    /// `RAZORPDF_VLM_URL` when both are given. Without the flag,
+    /// `RAZORPDF_OCR` env var selects the same modes.
+    #[arg(long, value_parser = ["none", "tesseract"])]
+    ocr: Option<String>,
     /// Page-canvas source for VLM crops: synthetic (default) or auto
     /// (`pdftoppm` when present on PATH, else synthetic).
     #[arg(long, value_parser = ["synthetic", "auto"])]
@@ -370,6 +377,7 @@ async fn main() -> Result<()> {
                 a.vlm_url.as_deref(),
                 a.vlm_model.as_deref(),
                 a.mock_vlm,
+                a.ocr.as_deref(),
                 a.canvas_source.as_deref(),
             )
             .await

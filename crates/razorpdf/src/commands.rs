@@ -6,11 +6,12 @@ use std::sync::Arc;
 use anyhow::{Context, Result};
 use razorpdf_core::{
     assembler, extractor, geometry, test_fixtures, triage,
-    vlm::{HttpVlmProvider, MockVlmProvider, NoVlmProvider},
-    ParserConfig,
+    vlm::{HttpVlmProvider, MockVlmProvider, NoVlmProvider, TesseractProvider},
+    OcrMode, ParserConfig,
 };
 
 /// Hybrid parse: assemble via fast path + VLM fallback, then emit.
+#[allow(clippy::too_many_arguments)]
 pub async fn parse(
     input: &str,
     output: Option<&str>,
@@ -18,10 +19,14 @@ pub async fn parse(
     vlm_url: Option<&str>,
     vlm_model: Option<&str>,
     mock_vlm: bool,
+    ocr: Option<&str>,
     canvas_source: Option<&str>,
 ) -> Result<()> {
     let bytes = std::fs::read(input).with_context(|| format!("read {input}"))?;
     let mut config = ParserConfig::default();
+    // Explicit --ocr wins over RAZORPDF_OCR; invalid values error here
+    // rather than silently falling back.
+    config.vlm.ocr = OcrMode::resolve(ocr).map_err(anyhow::Error::msg)?;
     if let Some(url) = vlm_url {
         config.vlm.url = Some(url.to_string());
     }
@@ -36,6 +41,19 @@ pub async fn parse(
         let doc =
             assembler::assemble_document(&bytes, input, &config, Arc::new(MockVlmProvider::new()))
                 .await?;
+        return emit(output, json, &doc);
+    }
+
+    // --ocr tesseract (or RAZORPDF_OCR=tesseract) wins over --vlm-url.
+    if config.vlm.ocr.is_tesseract() {
+        let ocr_provider = TesseractProvider::from_config(&config.vlm);
+        tracing::info!(
+            binary = ocr_provider.binary(),
+            language = ocr_provider.language(),
+            "offline OCR fallback enabled"
+        );
+        let doc =
+            assembler::assemble_document(&bytes, input, &config, Arc::new(ocr_provider)).await?;
         return emit(output, json, &doc);
     }
 
@@ -54,7 +72,7 @@ pub async fn parse(
     if doc.vlm_fallback_regions > 0 {
         eprintln!(
             "warning: {} region(s) need VLM but none is configured; raw-text fallback used \
-             (pass --vlm-url or --mock-vlm)",
+             (pass --vlm-url, --ocr tesseract or --mock-vlm)",
             doc.vlm_fallback_regions
         );
     }
