@@ -968,9 +968,7 @@ fn flatten_widget(
     if widget_is_hidden(doc, widget_id) {
         return None;
     }
-    let Some(ap_id) = widget_appearance_stream(doc, widget_id) else {
-        return None;
-    };
+    let ap_id = widget_appearance_stream(doc, widget_id)?;
     let rect = widget_rect(doc, widget_id);
     let rect_w = rect[2] - rect[0];
     let rect_h = rect[3] - rect[1];
