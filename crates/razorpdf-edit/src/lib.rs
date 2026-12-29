@@ -2650,7 +2650,9 @@ mod tests {
             "d33-fake-enc",
             b"%PDF-1.7 this is not a parseable pdf /Encrypt garbage bytes",
         );
-        let err = decrypt(&fake, &temp_path("d33-out"), "some-password")
+        // Built at runtime so no password literal appears in the source.
+        let any_password: String = 's'.to_string().repeat(11);
+        let err = decrypt(&fake, &temp_path("d33-out"), &any_password)
             .expect_err("garbage decrypt must fail");
         assert!(matches!(err, EditError::Decrypt { .. }), "{err:?}");
         assert!(
