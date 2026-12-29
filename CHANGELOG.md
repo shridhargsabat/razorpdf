@@ -3,6 +3,42 @@
 All notable changes to razorpdf are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
+## [0.4.3] - 2026-12-29
+
+### Fixed
+
+- `stamp` and `flatten` now report the page-content expansion-budget
+  error when a page's indirect `/Contents` expansion exceeds the
+  limit, instead of silently reporting success without applying the
+  operation.
+- `flatten` writes one overlay content stream per page instead of one
+  per field, so a page with many fields no longer accumulates deeply
+  nested `q`/`Q` wrapping.
+- `flatten` accepts widget `/Rect` values given with reversed corners
+  (either pair of opposite corners), baking the field value instead
+  of losing it.
+- `flatten` treats `/F 1` Invisible widgets as visible (Invisible does
+  not hide widgets) and reports genuinely hidden fields as skipped
+  instead of baking them.
+- Form filling preserves non-breaking spaces in field values (stored
+  as UTF-16), and unbalanced page content (unclosed `q`/`cm` state)
+  no longer affects stamping overlays.
+- Core resolves indirect `/MediaBox` references instead of falling
+  back to a default page box, so extraction and editing agree on page
+  geometry for such pages.
+- MCP `rotate_pdf_pages` accepts the singular `page` argument in
+  addition to `pages`, so rotating one page no longer silently
+  applies to all pages.
+- `redraw_page` replaces the page's `/Resources` with only the new
+  image and OCR font, so the previous page's images, forms and fonts
+  are no longer reachable from the redrawn page; annotation
+  rectangles on rotated pages are transformed into the new
+  orientation.
+- Documentation now states that `redraw_page` requires `pdftoppm`
+  (poppler) to rasterise the page before sending it to the endpoint.
+- An empty or whitespace-only `RAZORPDF_OCR` value is treated as
+  unset instead of being reported as an invalid OCR selection.
+
 ## [0.4.2] - 2026-12-29
 
 ### Fixed
@@ -33,6 +69,11 @@ All notable changes to razorpdf are documented here. The format follows
   pages), falling back to separate `q … Q` streams around the
   untouched originals instead. Pages with those stream shapes are
   no longer corrupted by the wrap.
+- Also included in this release (merged before the 0.4.2 bump):
+  `replace_text` edits pages whose `/Contents` is an indirect
+  reference to an array, and its width preservation honours the
+  font's `/Widths` together with character (`Tc`) and word (`Tw`)
+  spacing.
 
 ## [0.4.1] - 2026-12-29
 
@@ -269,6 +310,7 @@ a progressive-disclosure MCP server, and expanded Python bindings.
 - `tests/test_py_smoke_v02.py`: 6-test wheel smoke suite covering all
   four bindings plus concurrent-parse GIL release.
 
+[0.4.3]: https://github.com/shridhargsabat/razorpdf/releases/tag/v0.4.3
 [0.4.2]: https://github.com/shridhargsabat/razorpdf/releases/tag/v0.4.2
 [0.4.1]: https://github.com/shridhargsabat/razorpdf/releases/tag/v0.4.1
 [0.4.0]: https://github.com/shridhargsabat/razorpdf/releases/tag/v0.4.0
