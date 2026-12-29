@@ -275,7 +275,7 @@ pub fn stamp_text(
         .into_bytes();
         content.extend_from_slice(&literal[1..literal.len() - 1]);
         content.extend_from_slice(b") Tj ET Q\n");
-        add_page_content(&mut doc, page_id, content, false);
+        add_page_content(&mut doc, page_id, content, false)?;
     }
     save(&mut doc, out)?;
     Ok(StampReport {
@@ -395,7 +395,7 @@ pub fn stamp_image(
             fmt_num(y),
             String::from_utf8_lossy(&image_name),
         );
-        add_page_content(&mut doc, page_id, content.into_bytes(), false);
+        add_page_content(&mut doc, page_id, content.into_bytes(), false)?;
     }
     save(&mut doc, out)?;
     Ok(StampReport {
@@ -642,7 +642,7 @@ pub fn watermark(
             fmt_num(ty),
             String::from_utf8_lossy(&watermark_name),
         );
-        add_page_content(&mut doc, page_id, content.into_bytes(), under);
+        add_page_content(&mut doc, page_id, content.into_bytes(), under)?;
     }
     save(&mut doc, out)?;
     Ok(WatermarkReport {
