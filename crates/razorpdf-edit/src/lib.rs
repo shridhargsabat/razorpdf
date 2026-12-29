@@ -4008,7 +4008,7 @@ mod tests {
         }
         let mut encoded: Vec<u8> = Vec::new();
         let mut prev = [0u8; 4];
-        for row in plain.chunks_exact(4) {
+        for row in plain.as_chunks::<4>().0 {
             encoded.push(2); // PNG Up filter byte
             for (i, &b) in row.iter().enumerate() {
                 encoded.push(b.wrapping_sub(prev[i]));
