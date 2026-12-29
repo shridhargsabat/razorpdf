@@ -19,6 +19,8 @@ serde.workspace = true
 thiserror.workspace = true
 image.workspace = true
 base64.workspace = true
+# OS CSPRNG for encrypt keys on every platform (incl. Windows).
+getrandom.workspace = true
 # Text ops/redraw reuse core span extraction (bbox + font size) and the
 # page-canvas raster path instead of duplicating PDF text-layout logic.
 razorpdf-core = { version = "0.4", path = "../razorpdf-core" }
