@@ -948,14 +948,70 @@ pub(crate) fn materialise_inherited_page_attrs(doc: &mut Document, page_id: Obje
 /// bound over untrusted input, like [`MAX_EXPANDED_CONTENT_REFS`].
 const MAX_XOBJECT_STREAM_VISITS: usize = 10_000;
 
-/// A stream's own `/Resources` (resolved), else `fallback` (the page's).
-fn stream_resources(doc: &Document, stream: &lopdf::Stream, fallback: &Dictionary) -> Dictionary {
+/// A stream's own `/Resources` (resolved), if it has one. `None` means
+/// resource lookup falls back to the enclosing context (page, or the
+/// nearest ancestor form that has its own `/Resources`).
+fn stream_own_resources(doc: &Document, stream: &lopdf::Stream) -> Option<Dictionary> {
     stream
         .dict
         .get(b"Resources")
         .ok()
         .and_then(|res| resolve_dict(doc, res))
-        .unwrap_or_else(|| fallback.clone())
+}
+
+/// One resource namespace a content stream can be drawn in. Resource
+/// names are only meaningful within the `/Resources` of the context
+/// that draws them: a nested form with its own `/Resources` drawing
+/// `/I1` does not use the page's `/I1`. `page_scoped` is true only for
+/// the page's own resources (inherited unchanged by forms/appearances
+/// that have no `/Resources` of their own); `id` distinguishes contexts
+/// for the visit-once set, so the same stream drawn under two different
+/// contexts is evaluated in both.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum ResourceContextId {
+    Page,
+    /// Context is the own `/Resources` of the stream with this id.
+    Stream(ObjectId),
+    /// Context is the own `/Resources` of an inline stream; fresh ids
+    /// are safe because an inline stream cannot be referenced back.
+    Inline(u64),
+}
+
+#[derive(Clone)]
+struct ResourceContext {
+    dict: Dictionary,
+    page_scoped: bool,
+    id: ResourceContextId,
+}
+
+/// The context a stream's content executes in: its own resolved
+/// `/Resources` as a fresh non-page context when it has one, else the
+/// enclosing `parent` context inherited unchanged (including its
+/// page-scopedness and identity).
+fn child_context(
+    doc: &Document,
+    stream: &lopdf::Stream,
+    stream_id: Option<ObjectId>,
+    parent: &ResourceContext,
+    inline_contexts: &mut u64,
+) -> ResourceContext {
+    match stream_own_resources(doc, stream) {
+        Some(dict) => {
+            let id = match stream_id {
+                Some(stream_id) => ResourceContextId::Stream(stream_id),
+                None => {
+                    *inline_contexts += 1;
+                    ResourceContextId::Inline(*inline_contexts)
+                }
+            };
+            ResourceContext {
+                dict,
+                page_scoped: false,
+                id,
+            }
+        }
+        None => parent.clone(),
+    }
 }
 
 /// Collect every stream reachable under an annotation `/AP` value
@@ -1011,13 +1067,21 @@ fn collect_ap_streams(
     }
 }
 
-/// XObject names actually drawn by one page: every `Do` operand in the
-/// page content, recursing into form XObjects (resolved against each
-/// form's own `/Resources`), plus `Do`s in the page's annotation
-/// appearance (`/AP`) streams. A page is visit-once per stream id, so
-/// cyclic forms terminate; a stream that cannot be decompressed or
-/// strictly parsed is a typed `Parse` error — the caller must not claim
-/// the page's unused XObjects were removed when it cannot know what the
+/// Page `/XObject` names actually drawn by one page **in the page's own
+/// resource namespace**: every `Do` operand in the page content and in
+/// the page's annotation appearance (`/AP`) streams that resolves
+/// against the page `/Resources`, plus `Do`s in nested forms that have
+/// no `/Resources` of their own and therefore inherit the enclosing
+/// context (page-scoped only when that inheritance chain reaches the
+/// page). A `Do` inside a form with its own `/Resources` names an entry
+/// of *that* dictionary, never the page's, so it must not keep a
+/// same-named page entry alive (namespace collision, N2 round 2); the
+/// exception is a `Do` resolving to the exact entry object the page
+/// dict holds for that name, which is genuinely drawn either way.
+/// A stream is visit-once per (stream id, resource context), so cyclic
+/// forms terminate; a stream that cannot be decompressed or strictly
+/// parsed is a typed `Parse` error — the caller must not claim the
+/// page's unused XObjects were removed when it cannot know what the
 /// page draws.
 fn used_xobject_names(
     doc: &mut Document,
@@ -1025,7 +1089,18 @@ fn used_xobject_names(
     path: &Path,
     page_resources: &Dictionary,
 ) -> Result<HashSet<Vec<u8>>, EditError> {
-    let mut worklist: Vec<(lopdf::Stream, Option<ObjectId>, Dictionary)> = Vec::new();
+    // The page's own /XObject entries, for the exact-entry check above.
+    let page_xobjects: Option<Dictionary> = page_resources
+        .get(b"XObject")
+        .ok()
+        .and_then(|obj| resolve_dict(doc, obj));
+    let page_context = ResourceContext {
+        dict: page_resources.clone(),
+        page_scoped: true,
+        id: ResourceContextId::Page,
+    };
+    let mut inline_contexts: u64 = 0;
+    let mut worklist: Vec<(lopdf::Stream, Option<ObjectId>, ResourceContext)> = Vec::new();
     // Page content streams (indirect arrays spliced by the bounded
     // expander; an over-budget page reports the typed budget error).
     let contents_obj = doc
@@ -1049,7 +1124,7 @@ fn used_xobject_names(
             };
             match doc.get_object(id) {
                 Ok(Object::Stream(stream)) => {
-                    worklist.push((stream.clone(), Some(id), page_resources.clone()));
+                    worklist.push((stream.clone(), Some(id), page_context.clone()));
                 }
                 _ => {
                     return Err(EditError::Parse {
@@ -1087,7 +1162,8 @@ fn used_xobject_names(
                 let mut remaining = MAX_XOBJECT_STREAM_VISITS;
                 collect_ap_streams(doc, &ap, &mut streams, 0, &mut remaining)?;
                 for (stream, id) in streams {
-                    let context = stream_resources(doc, &stream, page_resources);
+                    let context =
+                        child_context(doc, &stream, id, &page_context, &mut inline_contexts);
                     worklist.push((stream, id, context));
                 }
             }
@@ -1095,11 +1171,11 @@ fn used_xobject_names(
     }
 
     let mut used: HashSet<Vec<u8>> = HashSet::new();
-    let mut visited: HashSet<ObjectId> = HashSet::new();
+    let mut visited: HashSet<(ObjectId, ResourceContextId)> = HashSet::new();
     let mut visits = 0usize;
     while let Some((stream, stream_id, context)) = worklist.pop() {
         if let Some(id) = stream_id {
-            if !visited.insert(id) {
+            if !visited.insert((id, context.id)) {
                 continue;
             }
         }
@@ -1121,6 +1197,7 @@ fn used_xobject_names(
                 source,
             })?;
         let xobjects = context
+            .dict
             .get(b"XObject")
             .ok()
             .and_then(|obj| resolve_dict(doc, obj));
@@ -1134,7 +1211,12 @@ fn used_xobject_names(
             let Ok(name) = name_obj.as_name() else {
                 continue;
             };
-            used.insert(name.to_vec());
+            // Only a `Do` in the page's own namespace keeps a page-level
+            // entry: a same-named entry of a nested form's own
+            // /Resources is a different entry and must not (N2 round 2).
+            if context.page_scoped {
+                used.insert(name.to_vec());
+            }
             let Some(xobjects) = &xobjects else {
                 continue;
             };
@@ -1142,6 +1224,16 @@ fn used_xobject_names(
                 continue;
             };
             let entry = entry.clone();
+            // A `Do` in another namespace that resolves to the exact
+            // object the page dict holds for this name draws that very
+            // object, so the page entry is genuinely used too.
+            let draws_page_entry = page_xobjects
+                .as_ref()
+                .and_then(|px| px.get(name).ok())
+                .is_some_and(|page_entry| page_entry == &entry);
+            if draws_page_entry {
+                used.insert(name.to_vec());
+            }
             let (entry_stream, entry_id) = match &entry {
                 Object::Reference(id) => match doc.get_object(*id) {
                     Ok(Object::Stream(form)) => (form.clone(), Some(*id)),
@@ -1164,7 +1256,8 @@ fn used_xobject_names(
             if !is_form {
                 continue;
             }
-            let form_context = stream_resources(doc, &entry_stream, &context);
+            let form_context =
+                child_context(doc, &entry_stream, entry_id, &context, &mut inline_contexts);
             worklist.push((entry_stream, entry_id, form_context));
         }
     }
@@ -3905,6 +3998,157 @@ mod tests {
         assert!(
             !keys.iter().any(|k| k == "I2"),
             "N2: I2 (removed page's scan) must be dropped from kept resources: {keys:?}"
+        );
+        let _ = std::fs::remove_file(&src);
+        let _ = std::fs::remove_file(&out);
+    }
+
+    #[test]
+    fn split_prunes_xobject_name_collision_across_namespaces_n2() {
+        fn image_stream(doc: &mut Document, marker: &[u8]) -> ObjectId {
+            let mut dict = Dictionary::new();
+            dict.set("Type", Object::Name(b"XObject".to_vec()));
+            dict.set("Subtype", Object::Name(b"Image".to_vec()));
+            dict.set("Width", Object::Integer(1));
+            dict.set("Height", Object::Integer(1));
+            dict.set("ColorSpace", Object::Name(b"DeviceGray".to_vec()));
+            dict.set("BitsPerComponent", Object::Integer(8));
+            doc.add_object(Object::Stream(lopdf::Stream::new(dict, marker.to_vec())))
+        }
+        let mut doc = Document::with_version("1.7");
+        let font_id = minimal_font(&mut doc);
+        let mut root = Dictionary::new();
+        root.set("Type", Object::Name(b"Pages".to_vec()));
+        let root_id = doc.add_object(Object::Dictionary(root));
+
+        let removed_scan = image_stream(&mut doc, b"REMOVEDSCAN-COLLIDE");
+        let kept_scan = image_stream(&mut doc, b"KEPTSCAN-COLLIDE");
+        // Kept form: its OWN /Resources maps /I1 to the kept scan and
+        // its stream draws /I1. That /I1 is a different namespace entry
+        // from the page-level /I1 below.
+        let mut form_xo = Dictionary::new();
+        form_xo.set("I1", Object::Reference(kept_scan));
+        let mut form_resources = Dictionary::new();
+        form_resources.set("XObject", Object::Dictionary(form_xo));
+        let mut form_dict = Dictionary::new();
+        form_dict.set("Type", Object::Name(b"XObject".to_vec()));
+        form_dict.set("Subtype", Object::Name(b"Form".to_vec()));
+        form_dict.set(
+            "BBox",
+            Object::Array(vec![
+                Object::Integer(0),
+                Object::Integer(0),
+                Object::Integer(10),
+                Object::Integer(10),
+            ]),
+        );
+        form_dict.set("Resources", Object::Dictionary(form_resources));
+        let form_id = doc.add_object(Object::Stream(lopdf::Stream::new(
+            form_dict,
+            b"q /I1 Do Q\n".to_vec(),
+        )));
+        // Shared page /Resources: page-level /I1 is the REMOVED page's
+        // scan; /Fm is the kept form above.
+        let mut fonts = Dictionary::new();
+        fonts.set("F1", Object::Reference(font_id));
+        let mut xobjects = Dictionary::new();
+        xobjects.set("Fm", Object::Reference(form_id));
+        xobjects.set("I1", Object::Reference(removed_scan));
+        let mut shared = Dictionary::new();
+        shared.set("Font", Object::Dictionary(fonts));
+        shared.set("XObject", Object::Dictionary(xobjects));
+        let shared_id = doc.add_object(Object::Dictionary(shared));
+
+        let make_page = |doc: &mut Document, content: &[u8]| -> ObjectId {
+            let content_id = add_stream_object(doc, Dictionary::new(), content.to_vec());
+            let mut page = Dictionary::new();
+            page.set("Type", Object::Name(b"Page".to_vec()));
+            page.set("Parent", Object::Reference(root_id));
+            page.set("MediaBox", mediabox(612, 792));
+            page.set("Contents", Object::Reference(content_id));
+            page.set("Resources", Object::Reference(shared_id));
+            doc.add_object(Object::Dictionary(page))
+        };
+        // Kept page draws /Fm only (never page-level /I1). Removed page
+        // draws page-level /I1.
+        let p1 = make_page(
+            &mut doc,
+            b"q /Fm Do Q BT /F1 11 Tf 72 700 Td (KEPTPAGE) Tj ET\n",
+        );
+        let p2 = make_page(&mut doc, b"q /I1 Do Q\n");
+
+        let src = finish_doc(&mut doc, root_id, &[p1, p2], &[], "n2-collision-src");
+        let src_doc = Document::load(&src).expect("load src");
+        // Non-vacuous: both scans really are in the source graph.
+        assert!(
+            graph_contains_marker(&src_doc, b"REMOVEDSCAN-COLLIDE"),
+            "N2 collision: fixture source must contain the removed scan"
+        );
+        assert!(
+            graph_contains_marker(&src_doc, b"KEPTSCAN-COLLIDE"),
+            "N2 collision: fixture source must contain the kept scan"
+        );
+        let out = temp_path("n2-collision-out");
+        let report = split(&src, "1", &out, None).expect("split keeping page 1");
+        assert_eq!(report.page_count, 1);
+        let out_doc = Document::load(&out).expect("reload split output");
+        assert!(
+            !graph_contains_marker(&out_doc, b"REMOVEDSCAN-COLLIDE"),
+            "N2 collision: removed page's page-level /I1 scan leaked \
+             (a nested form's own /I1 must not keep the page-level /I1)"
+        );
+        assert!(
+            graph_contains_marker(&out_doc, b"KEPTSCAN-COLLIDE"),
+            "N2 collision: kept form's own /I1 scan must survive"
+        );
+        // Kept page-level /XObject: /Fm kept, /I1 pruned.
+        let out_page_id = *out_doc.get_pages().get(&1).expect("page 1");
+        let page_dict = out_doc.get_dictionary(out_page_id).expect("page dict");
+        let resources = resolve_dict(&out_doc, page_dict.get(b"Resources").expect("resources"))
+            .expect("resources dict");
+        let xobjs = resolve_dict(&out_doc, resources.get(b"XObject").expect("xobject dict"))
+            .expect("xobject entries");
+        let keys: Vec<String> = xobjs
+            .iter()
+            .map(|(k, _)| String::from_utf8_lossy(k).into_owned())
+            .collect();
+        assert!(
+            keys.iter().any(|k| k == "Fm"),
+            "N2 collision: Fm must be kept: {keys:?}"
+        );
+        assert!(
+            !keys.iter().any(|k| k == "I1"),
+            "N2 collision: page-level I1 (removed scan) must be pruned: {keys:?}"
+        );
+        // The kept form's own /I1 still resolves to the kept scan bytes.
+        let fm_obj = xobjs.get(b"Fm").expect("Fm entry").clone();
+        let fm_id = fm_obj.as_reference().expect("Fm is a reference");
+        let fm_stream = match out_doc.get_object(fm_id).expect("Fm object") {
+            Object::Stream(s) => s.clone(),
+            other => panic!("N2 collision: Fm must be a form stream, got {other:?}"),
+        };
+        let fm_resources = resolve_dict(
+            &out_doc,
+            fm_stream.dict.get(b"Resources").expect("form resources"),
+        )
+        .expect("form resources dict");
+        let fm_xobjs = resolve_dict(
+            &out_doc,
+            fm_resources.get(b"XObject").expect("form xobjects"),
+        )
+        .expect("form xobject entries");
+        let kept_ref = fm_xobjs
+            .get(b"I1")
+            .expect("form /I1 entry")
+            .as_reference()
+            .expect("form /I1 is a reference");
+        let kept_bytes = match out_doc.get_object(kept_ref).expect("kept scan object") {
+            Object::Stream(s) => s.content.clone(),
+            other => panic!("N2 collision: kept scan must be a stream, got {other:?}"),
+        };
+        assert_eq!(
+            kept_bytes, b"KEPTSCAN-COLLIDE",
+            "N2 collision: kept form's /I1 must still resolve to the kept scan"
         );
         let _ = std::fs::remove_file(&src);
         let _ = std::fs::remove_file(&out);
