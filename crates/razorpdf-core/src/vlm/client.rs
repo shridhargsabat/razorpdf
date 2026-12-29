@@ -212,6 +212,45 @@ impl HttpVlmProvider {
         &self.endpoint
     }
 
+    /// Ask the endpoint to redraw `image_data_uri` per `instruction` and
+    /// return the redrawn image's coded bytes (PNG/JPEG/WebP as sent).
+    /// Errors name the cause: HTTP failure, or a response carrying no
+    /// image (the text-only-endpoint case).
+    pub async fn complete_image_edit(
+        &self,
+        image_data_uri: &str,
+        instruction: &str,
+    ) -> Result<Vec<u8>> {
+        let body = serde_json::json!({
+            "model": self.config.model,
+            "temperature": 0.0,
+            "messages": [
+                {"role": "system", "content": IMAGE_EDIT_SYSTEM_PROMPT},
+                {"role": "user", "content": [
+                    {"type": "text", "text": instruction},
+                    {"type": "image_url", "image_url": {"url": image_data_uri}},
+                ]},
+            ],
+        });
+        let mut call = self
+            .http
+            .post(&self.endpoint)
+            .timeout(Duration::from_secs(self.config.timeout_secs.max(1)))
+            .json(&body);
+        if let Some(key) = &self.api_key {
+            call = call.bearer_auth(key);
+        }
+        let resp = call.send().await.context("VLM image-edit request failed")?;
+        let status = resp.status();
+        if !status.is_success() {
+            let text = resp.text().await.unwrap_or_default();
+            let clipped: String = text.chars().take(300).collect();
+            anyhow::bail!("VLM HTTP {status}: {clipped}");
+        }
+        let value: serde_json::Value = resp.json().await.context("VLM JSON decode")?;
+        decode_image_response(&value)
+    }
+
     /// This provider's response cache (`None` when caching is disabled).
     fn cache(&self) -> Option<Blake3VlmCache> {
         self.config.enable_vlm_cache.then(|| {
@@ -287,6 +326,82 @@ impl VlmProvider for HttpVlmProvider {
         }
         Ok(response)
     }
+}
+
+/// System prompt for image-edit (redraw) requests: return an image, not text.
+pub const IMAGE_EDIT_SYSTEM_PROMPT: &str = "Redraw the provided document page image according to \
+    the user's instruction. Return ONLY the redrawn page as a single image \
+    (a data URI or image block). Do not return text, Markdown, or commentary.";
+
+/// Decode the first image carried by a chat-completions (or images-API)
+/// response value: a `data:image/...;base64,` URI in the message content
+/// (string, Markdown image, or content-part array), an `image_url` field,
+/// or a `b64_json` field. Errors when the response carries no image (the
+/// text-only-endpoint case), naming the content it did carry.
+pub fn decode_image_response(value: &serde_json::Value) -> Result<Vec<u8>> {
+    let message = &value["choices"][0]["message"];
+    let mut candidates: Vec<String> = Vec::new();
+    collect_image_candidates(message.get("content"), &mut candidates);
+    if let Some(url) = message["images"][0]["image_url"]["url"].as_str() {
+        candidates.push(url.to_string());
+    }
+    if let Some(b64) = message["images"][0]["b64_json"].as_str() {
+        candidates.push(format!("data:image/png;base64,{b64}"));
+    }
+    if let Some(b64) = value["data"][0]["b64_json"].as_str() {
+        candidates.push(format!("data:image/png;base64,{b64}"));
+    }
+    for candidate in &candidates {
+        if let Some(bytes) = decode_image_candidate(candidate) {
+            return Ok(bytes);
+        }
+    }
+    let text: String = message["content"]
+        .as_str()
+        .map(|s| s.chars().take(120).collect::<String>())
+        .unwrap_or_default();
+    anyhow::bail!("VLM response contained no image (text-only endpoint?): content starts {text:?}");
+}
+
+fn collect_image_candidates(content: Option<&serde_json::Value>, out: &mut Vec<String>) {
+    match content {
+        Some(serde_json::Value::String(text)) => {
+            // Whole-string data URI, or one embedded in Markdown/prose.
+            if let Some(start) = text.find("data:image/") {
+                let end = text[start..]
+                    .find(|c: char| c.is_whitespace() || matches!(c, ')' | '"' | '\''))
+                    .map(|i| start + i)
+                    .unwrap_or(text.len());
+                out.push(text[start..end].to_string());
+            }
+        }
+        Some(serde_json::Value::Array(parts)) => {
+            for part in parts {
+                if let Some(url) = part["image_url"]["url"].as_str() {
+                    out.push(url.to_string());
+                }
+                if let Some(b64) = part["b64_json"].as_str() {
+                    out.push(format!("data:image/png;base64,{b64}"));
+                }
+                collect_image_candidates(part.get("content"), out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn decode_image_candidate(candidate: &str) -> Option<Vec<u8>> {
+    use base64::Engine as _;
+    let b64 = candidate
+        .strip_prefix("data:")?
+        .split_once(',')?
+        .1
+        .split_whitespace()
+        .collect::<String>();
+    base64::engine::general_purpose::STANDARD
+        .decode(b64.as_bytes())
+        .ok()
+        .filter(|bytes| !bytes.is_empty())
 }
 
 /// Strip one wrapping Markdown code fence (with optional language tag).
@@ -422,6 +537,45 @@ mod tests {
         assert_eq!(out.markdown, "# Hi");
         assert_eq!(out.model, "test-model");
         server.await.expect("server");
+    }
+
+    /// `AAAA` is base64 for three zero bytes; shapes mirror real providers.
+    #[test]
+    fn decode_image_response_shapes() {
+        let cases = [
+            (
+                serde_json::json!({"choices":[{"message":{"content":"data:image/png;base64,AAAA"}}]}),
+                true,
+            ),
+            (
+                serde_json::json!({"choices":[{"message":{"content":"![x](data:image/png;base64,AAAA)"}}]}),
+                true,
+            ),
+            (
+                serde_json::json!({"choices":[{"message":{"content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,AAAA"}}]}}]}),
+                true,
+            ),
+            (
+                serde_json::json!({"choices":[{"message":{"content":"plain text only"}}]}),
+                false,
+            ),
+            (
+                serde_json::json!({"choices":[{"message":{"content":"data:image/png;base64,!!!"}}]}),
+                false,
+            ),
+        ];
+        for (value, expect_image) in cases {
+            let out = decode_image_response(&value);
+            assert_eq!(out.is_ok(), expect_image, "{value} -> {out:?}");
+            if !expect_image {
+                assert!(out.unwrap_err().to_string().contains("no image"), "{value}");
+            }
+        }
+        let bytes = decode_image_response(
+            &serde_json::json!({"choices":[{"message":{"content":"data:image/png;base64,AAAA"}}]}),
+        )
+        .expect("decode");
+        assert_eq!(bytes, vec![0u8, 0, 0]);
     }
 
     fn cache_test_dir(tag: &str) -> std::path::PathBuf {

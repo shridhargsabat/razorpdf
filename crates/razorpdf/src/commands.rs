@@ -427,6 +427,61 @@ pub fn fill_form(input: &Path, output: &Path, values_path: &Path, flatten: bool)
     }))
 }
 
+/// Parse one `--rule "find=>replace"` value (first `=>` splits; the
+/// replacement may be empty and may itself contain `=>`).
+pub fn parse_text_rule(spec: &str) -> Result<razorpdf_edit::TextRule> {
+    match spec.split_once("=>") {
+        Some((find, replace)) if !find.is_empty() => Ok(razorpdf_edit::TextRule {
+            find: find.to_string(),
+            replace: replace.to_string(),
+        }),
+        Some(_) => anyhow::bail!("invalid --rule '{spec}': find text must not be empty"),
+        None => anyhow::bail!("invalid --rule '{spec}': expected 'find=>replace'"),
+    }
+}
+
+/// Redact-and-retype text occurrences (one JSON report on stdout).
+pub fn replace_text(args: &crate::ReplaceTextArgs) -> Result<()> {
+    let mut rules = Vec::with_capacity(args.rules.len());
+    for spec in &args.rules {
+        rules.push(parse_text_rule(spec)?);
+    }
+    let options = razorpdf_edit::ReplaceTextOptions {
+        fill: parse_color(&args.fill)?,
+        text_color: parse_color(&args.text_color)?,
+        font_size: args.font_size,
+    };
+    let report = razorpdf_edit::replace_text_with_options(
+        &args.input,
+        &args.output,
+        &rules,
+        args.page.as_deref(),
+        &options,
+    )?;
+    print_report(&report)
+}
+
+/// Redraw one page via an image-capable VLM endpoint (one JSON report).
+pub async fn redraw(args: &crate::RedrawArgs) -> Result<()> {
+    let config = razorpdf_edit::RedrawConfig {
+        vlm_url: args.vlm_url.clone(),
+        vlm_model: args.vlm_model.clone(),
+        image_response: args.image_response,
+        ocr: !args.no_ocr,
+        dpi: args.dpi,
+        ..razorpdf_edit::RedrawConfig::default()
+    };
+    let report = razorpdf_edit::redraw_page(
+        &args.input,
+        &args.output,
+        args.page,
+        &args.instruction,
+        &config,
+    )
+    .await?;
+    print_report(&report)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

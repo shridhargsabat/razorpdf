@@ -9,6 +9,8 @@ from razorpdf.razorpdf import (
     form_fields,
     merge,
     parse_file,
+    redraw_page,
+    replace_text,
     rotate,
     split,
     render_citation,
@@ -38,4 +40,6 @@ __all__ = [
     "watermark",
     "form_fields",
     "fill_form",
+    "replace_text",
+    "redraw_page",
 ]

@@ -34,9 +34,16 @@ use thiserror::Error;
 
 pub mod acroform;
 pub mod imaging;
+pub mod redraw;
+pub mod textops;
 
 pub use acroform::{fill_form, list_fields, FieldType, FieldValue, FormField};
 pub use imaging::{stamp_image, stamp_text, watermark, StampReport, WatermarkReport};
+pub use redraw::{redraw_page, RedrawConfig, RedrawReport};
+pub use textops::{
+    replace_text, replace_text_with_options, OverflowedReplacement, ReplaceReport,
+    ReplaceTextOptions, Replacement, SkippedReplacement, TextRule,
+};
 
 /// Maximum nesting depth honoured when rewriting object references during a
 /// merge. Deeper objects are rejected instead of risking a stack overflow on
@@ -126,6 +133,21 @@ pub enum EditError {
     /// A field type cannot be filled by this crate (e.g. signatures).
     #[error("unsupported form field '{field}': {reason}")]
     UnsupportedField { field: String, reason: String },
+    /// A `replace_text` rule or option was invalid (empty rule list, empty
+    /// `find`, non-positive font-size override).
+    #[error("invalid text replacement: {reason}")]
+    InvalidTextRule { reason: String },
+    /// A `redraw_page` argument was invalid (empty instruction, page 0, or
+    /// the endpoint not marked image-response capable).
+    #[error("invalid redraw request: {reason}")]
+    InvalidRedraw { reason: String },
+    /// Redraw failed at the endpoint, in decoding its response, or in OCR
+    /// setup — the reason names the failing stage.
+    #[error("cannot redraw page in {path}: {reason}")]
+    Redraw { path: PathBuf, reason: String },
+    /// Text extraction (span geometry) for a text op failed.
+    #[error("cannot extract text from {path}: {reason}")]
+    Extract { path: PathBuf, reason: String },
 }
 
 /// Report returned by [`merge`].
@@ -796,7 +818,7 @@ pub(crate) fn fmt_num(value: f64) -> String {
 }
 
 /// Map one char to its WinAnsiEncoding byte, if it has one.
-fn winansi_byte(c: char) -> Option<u8> {
+pub(crate) fn winansi_byte(c: char) -> Option<u8> {
     let code = c as u32;
     if code < 128 {
         return Some(match c {

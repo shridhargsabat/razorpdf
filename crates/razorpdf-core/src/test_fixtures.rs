@@ -697,6 +697,51 @@ pub fn split_paragraph_pdf() -> Vec<u8> {
     build_pdf_multi(vec![p0, p1])
 }
 
+/// Horizontal `Status: DRAFT` line for `replace_text` tests.
+pub fn draft_status_pdf() -> Vec<u8> {
+    let mut c = String::new();
+    c.push_str(&text("F1", 14.0, 72.0, 100.0, "Status: DRAFT"));
+    c.push_str(&text("F1", 11.0, 72.0, 140.0, "Body text stays unchanged."));
+    build_pdf_multi(vec![c])
+}
+
+/// `DRAFT` drawn with a 90-degree rotated text matrix (vertical run) for
+/// `replace_text` ambiguity-guard tests: extraction yields a tall bbox.
+pub fn rotated_draft_pdf() -> Vec<u8> {
+    // Tm linear part [0 1 -1 0]: text runs bottom-to-top from (120, 300).
+    let c = "BT /F1 14 Tf 0 1 -1 0 120 300 Tm (DRAFT) Tj ET\n".to_string();
+    build_pdf_multi(vec![c])
+}
+
+/// `DRAFT` drawn with a 45-degree rotated text matrix for `replace_text`
+/// ambiguity-guard tests: extraction yields a roughly square bbox, so only
+/// the text-matrix check can catch the rotation.
+pub fn rotated45_draft_pdf() -> Vec<u8> {
+    // Tm linear part [0.7071 0.7071 -0.7071 0.7071]: runs up-right from
+    // (120, 300).
+    let c = "BT /F1 14 Tf 0.7071 0.7071 -0.7071 0.7071 120 300 Tm (DRAFT) Tj ET\n".to_string();
+    build_pdf_multi(vec![c])
+}
+
+/// `DRAFT` drawn with a 180-degree rotated text matrix for `replace_text`
+/// ambiguity-guard tests: extraction yields a horizontal-looking bbox, so
+/// only the text-matrix check can catch the rotation.
+pub fn rotated180_draft_pdf() -> Vec<u8> {
+    // Tm linear part [-1 0 0 -1]: runs left from (400, 300), upside down.
+    let c = "BT /F1 14 Tf -1 0 0 -1 400 300 Tm (DRAFT) Tj ET\n".to_string();
+    build_pdf_multi(vec![c])
+}
+
+/// `DRAFT` split across two adjacent same-line spans (`DR` + `AFT`) for
+/// `replace_text` multi-span guard tests.
+pub fn split_draft_pdf() -> Vec<u8> {
+    let mut c = String::new();
+    c.push_str(&text("F1", 14.0, 72.0, 100.0, "DR"));
+    // 2 chars at the extractor's 0.55*size advance estimate.
+    c.push_str(&text("F1", 14.0, 87.4, 100.0, "AFT"));
+    build_pdf_multi(vec![c])
+}
+
 /// All fixtures as `(name, bytes)` pairs.
 pub fn all_fixtures() -> Vec<(&'static str, Vec<u8>)> {
     vec![

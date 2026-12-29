@@ -273,8 +273,8 @@ fn wire_tools_list_carries_complete_annotations() {
     let mut mcp = McpClient::spawn();
     let listed = mcp.request("tools/list", serde_json::json!({}));
     let tools = listed["result"]["tools"].as_array().expect("tools array");
-    // Non-vacuous: the loop below must cover all nineteen tools.
-    assert_eq!(tools.len(), 19);
+    // Non-vacuous: the loop below must cover all twenty-one tools.
+    assert_eq!(tools.len(), 21);
     for tool in tools {
         let name = tool["name"].as_str().expect("tool name");
         let ann = tool
@@ -301,12 +301,18 @@ fn wire_tools_list_carries_complete_annotations() {
                 | "stamp_pdf"
                 | "add_pdf_watermark"
                 | "fill_pdf_form"
+                | "replace_pdf_text"
+                | "redraw_pdf_page"
         );
         assert_eq!(ann["readOnlyHint"], !editing, "{name} readOnlyHint");
         assert_eq!(ann["destructiveHint"], editing, "{name} destructiveHint");
         let idempotent = !matches!(name, "rotate_pdf_pages" | "encrypt_pdf");
         assert_eq!(ann["idempotentHint"], idempotent, "{name} idempotentHint");
-        assert_eq!(ann["openWorldHint"], name == "parse_pdf", "{name}");
+        assert_eq!(
+            ann["openWorldHint"],
+            matches!(name, "parse_pdf" | "redraw_pdf_page"),
+            "{name}"
+        );
     }
 }
 
@@ -320,7 +326,7 @@ fn wire_ping_and_notification_keep_session_alive() {
     let listed = mcp.request("tools/list", serde_json::json!({}));
     assert_eq!(
         listed["result"]["tools"].as_array().expect("tools").len(),
-        19
+        21
     );
 }
 
@@ -570,6 +576,134 @@ fn wire_stamp_pdf_multibyte_colour_errors_and_server_survives() {
     let listed = mcp.request("tools/list", serde_json::json!({}));
     assert_eq!(
         listed["result"]["tools"].as_array().expect("tools").len(),
-        19
+        21
     );
+}
+
+#[test]
+fn wire_replace_pdf_text_reparses_without_draft() {
+    let src = fixture_pdf(
+        "wire-p3-draft",
+        razorpdf_core::test_fixtures::draft_status_pdf(),
+    );
+    let out_path = fixture_pdf("wire-p3-final", Vec::new());
+    let mut mcp = McpClient::spawn();
+    let out = mcp.call_tool(
+        "replace_pdf_text",
+        serde_json::json!({"path": src, "output": out_path.clone(), "rules": ["DRAFT=>FINAL"]}),
+    );
+    assert!(!is_tool_error(&out), "{}", tool_text(&out));
+    let parsed: serde_json::Value = serde_json::from_str(tool_text(&out)).expect("json");
+    assert_eq!(
+        parsed["replaced"].as_array().expect("replaced").len(),
+        1,
+        "{parsed}"
+    );
+    assert_eq!(parsed["replaced"][0]["page"], 1);
+    assert!(std::path::Path::new(&out_path).exists());
+    // Re-parse the output over the wire: FINAL present, DRAFT gone.
+    let reparsed = mcp.call_tool("parse_pdf", serde_json::json!({"path": out_path}));
+    assert!(!is_tool_error(&reparsed), "{}", tool_text(&reparsed));
+    let text = tool_text(&reparsed);
+    assert!(text.contains("FINAL"), "{text}");
+    assert!(!text.contains("DRAFT"), "{text}");
+    // Server survives a malformed rule.
+    let bad = mcp.call_tool(
+        "replace_pdf_text",
+        serde_json::json!({"path": out_path.clone(), "output": out_path, "rules": ["NOSEP"]}),
+    );
+    assert!(is_tool_error(&bad));
+    let pong = mcp.request("ping", serde_json::json!({}));
+    assert_eq!(pong["result"], serde_json::json!({}));
+}
+
+/// One-shot loopback mock image-edit endpoint returning a WebP page
+/// rendered from the draft fixture itself.
+fn spawn_mock_redraw_endpoint() -> u16 {
+    use base64::Engine as _;
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpListener;
+
+    let pdf = razorpdf_core::test_fixtures::draft_status_pdf();
+    let pages = razorpdf_core::extractor::extract_document(&pdf, "mock.pdf").expect("extract");
+    let canvas = razorpdf_core::vlm::cropper::render_synthetic_canvas(&pages[0], 72);
+    let webp = razorpdf_core::vlm::cropper::encode_webp(&canvas, 80).expect("encode webp");
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&webp);
+    let payload = format!(
+        "{{\"choices\":[{{\"message\":{{\"content\":\"![redrawn](data:image/webp;base64,{b64})\"}}}}]}}"
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock");
+    let port = listener.local_addr().expect("addr").port();
+    std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().expect("accept");
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(15)))
+            .expect("timeout");
+        let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+        let mut content_len = 0usize;
+        loop {
+            let mut line = String::new();
+            if reader.read_line(&mut line).expect("header") == 0 || line == "\r\n" {
+                break;
+            }
+            if let Some(len) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                content_len = len.trim().parse().unwrap_or(0);
+            }
+        }
+        let mut body = vec![0u8; content_len];
+        reader.read_exact(&mut body).expect("body");
+        let response = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{payload}",
+            payload.len()
+        );
+        let _ = stream.write_all(response.as_bytes());
+        let _ = stream.flush();
+    });
+    port
+}
+
+#[test]
+fn wire_redraw_pdf_page_against_mock_endpoint() {
+    let src = fixture_pdf(
+        "wire-p3-redraw-src",
+        razorpdf_core::test_fixtures::draft_status_pdf(),
+    );
+    let port = spawn_mock_redraw_endpoint();
+    let out_path = fixture_pdf("wire-p3-redrawn", Vec::new());
+    let mut mcp = McpClient::spawn();
+    // Capability gate first: no image_response -> tool error, no call.
+    let gated = mcp.call_tool(
+        "redraw_pdf_page",
+        serde_json::json!({
+            "path": src.clone(), "output": out_path.clone(), "page": 1,
+            "instruction": "make it blue", "vlm_url": format!("http://127.0.0.1:{port}/chat/completions")
+        }),
+    );
+    assert!(is_tool_error(&gated), "{gated}");
+    assert!(
+        tool_text(&gated).contains("image_response"),
+        "{}",
+        tool_text(&gated)
+    );
+
+    let out = mcp.call_tool(
+        "redraw_pdf_page",
+        serde_json::json!({
+            "path": src, "output": out_path.clone(), "page": 1,
+            "instruction": "make it blue",
+            "vlm_url": format!("http://127.0.0.1:{port}/chat/completions"),
+            "vlm_model": "mock-image-model",
+            "image_response": true,
+            "ocr": false
+        }),
+    );
+    assert!(!is_tool_error(&out), "{}", tool_text(&out));
+    let parsed: serde_json::Value = serde_json::from_str(tool_text(&out)).expect("json");
+    assert_eq!(parsed["page"], 1);
+    assert_eq!(parsed["ocr"], "disabled");
+    assert!(parsed["width_px"].as_u64().expect("width") > 0, "{parsed}");
+    assert!(std::path::Path::new(&out_path).exists());
+    // Server stays alive after the network-dialling tool.
+    let pong = mcp.request("ping", serde_json::json!({}));
+    assert_eq!(pong["result"], serde_json::json!({}));
 }

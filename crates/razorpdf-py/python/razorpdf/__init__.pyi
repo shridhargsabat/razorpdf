@@ -172,5 +172,35 @@ def fill_form(
     values: dict[str, str | bool],
     flatten: bool = ...,
 ) -> dict[str, Any]:
-    """Fill AcroForm fields by name; optionally flatten widgets."""
+    """Fill AcroForm fields by name. Returns `{output, flatten, filled}`."""
+    ...
+
+def replace_text(
+    path: str,
+    output: str,
+    rules: list[str],
+    page: str | None = ...,
+    font_size: float | None = ...,
+    fill: tuple[float, float, float] | None = ...,
+) -> dict[str, Any]:
+    """Redact-and-retype text occurrences (bbox-based; rules are
+    `"find=>replace"` strings). Returns `{output, replaced, overflowed,
+    skipped}`."""
+    ...
+
+def redraw_page(
+    path: str,
+    output: str,
+    page: int,
+    instruction: str,
+    vlm_url: str | None = ...,
+    vlm_model: str | None = ...,
+    api_key: str | None = ...,
+    image_response: bool = ...,
+    ocr: bool = ...,
+    dpi: int = ...,
+) -> dict[str, Any]:
+    """Redraw one page via an image-capable VLM endpoint (experimental).
+    Returns `{output, page, ocr, ocr_detail, image_bytes, width_px,
+    height_px}`."""
     ...

@@ -55,6 +55,12 @@ enum Commands {
     Fields(FieldsArgs),
     /// Fill AcroForm fields from a JSON values file (prints a JSON report).
     FillForm(FillFormArgs),
+    /// Redact-and-retype text occurrences (bbox-based; prints a JSON report).
+    ReplaceText(ReplaceTextArgs),
+    /// EXPERIMENTAL: redraw one page via an image-capable VLM endpoint —
+    /// sends the rendered page image to the configured endpoint over the
+    /// network (prints a JSON report).
+    Redraw(RedrawArgs),
 }
 
 #[derive(clap::Args)]
@@ -286,6 +292,66 @@ struct FillFormArgs {
     flatten: bool,
 }
 
+#[derive(clap::Args)]
+struct ReplaceTextArgs {
+    /// Input PDF path.
+    input: std::path::PathBuf,
+    /// Output PDF path.
+    #[arg(short, long)]
+    output: std::path::PathBuf,
+    /// Replacement rule "find=>replace" (repeatable; at least one required).
+    #[arg(long = "rule", required = true)]
+    rules: Vec<String>,
+    /// 1-based page ranges to search, e.g. "1-3,7" (default: all pages).
+    #[arg(long)]
+    page: Option<String>,
+    /// Explicit replacement font size in points (default: fit the bbox,
+    /// shrinking from the original size; overflow is reported).
+    #[arg(long)]
+    font_size: Option<f64>,
+    /// Redaction rectangle fill: "#RRGGBB" or "r,g,b" (default #ffffff).
+    #[arg(long, default_value = "#ffffff")]
+    fill: String,
+    /// Replacement text colour: "#RRGGBB" or "r,g,b" (default black).
+    #[arg(long, default_value = "0,0,0")]
+    text_color: String,
+    /// Accept (reports are always printed as one JSON object on stdout).
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(clap::Args)]
+struct RedrawArgs {
+    /// Input PDF path.
+    input: std::path::PathBuf,
+    /// Output PDF path.
+    #[arg(short, long)]
+    output: std::path::PathBuf,
+    /// 1-based page to redraw.
+    #[arg(long, required = true)]
+    page: usize,
+    /// Instruction describing the redraw.
+    #[arg(long, required = true)]
+    instruction: String,
+    /// OpenAI-compatible chat-completions endpoint URL (may also come
+    /// from RAZORPDF_VLM_URL / OPENAI_BASE_URL).
+    #[arg(long)]
+    vlm_url: Option<String>,
+    /// VLM model id (may also come from RAZORPDF_VLM_MODEL).
+    #[arg(long)]
+    vlm_model: Option<String>,
+    /// Declare that the endpoint returns an image from chat completions
+    /// (required; text-only endpoints are refused before any call).
+    #[arg(long)]
+    image_response: bool,
+    /// Skip the tesseract OCR text-layer pass.
+    #[arg(long)]
+    no_ocr: bool,
+    /// Render DPI for the page image sent to the endpoint (default 150).
+    #[arg(long, default_value_t = 150)]
+    dpi: u32,
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
@@ -335,6 +401,8 @@ async fn main() -> Result<()> {
         Some(Commands::FillForm(a)) => {
             commands::fill_form(&a.input, &a.output, &a.values, a.flatten)
         }
+        Some(Commands::ReplaceText(a)) => commands::replace_text(&a),
+        Some(Commands::Redraw(a)) => commands::redraw(&a).await,
         Some(Commands::Mcp) => mcp_server::run().await,
         None => {
             Cli::command().print_help()?;

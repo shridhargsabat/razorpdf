@@ -6,8 +6,9 @@
 //! `extract_pdf_tables`, `get_pdf_toc`, `search_pdf_chunks`,
 //! `read_pdf_page_range`, `render_pdf_region`, `extract_pdf_schema`,
 //! `diff_pdfs`, `extract_pdf_annotations_and_forms`, and the editing tools
-//! `merge_pdfs`, `split_pdf`, `rotate_pdf_pages`, `encrypt_pdf`, and
-//! `decrypt_pdf`. Tool failures return
+//! `merge_pdfs`, `split_pdf`, `rotate_pdf_pages`, `encrypt_pdf`,
+//! `decrypt_pdf`, `replace_pdf_text`, and `redraw_pdf_page`. Tool failures
+//! return
 //! `isError` results per MCP convention; malformed traffic gets JSON-RPC
 //! protocol errors.
 
@@ -351,17 +352,53 @@ fn tools_list() -> Value {
                         "flatten": {"type": "boolean", "description": "Bake appearances into page content and remove all widgets (default false)."}
                     }
                 }
+            },
+            {
+                "name": "replace_pdf_text",
+                "description": "Redact-and-retype text occurrences: blank the matching text-showing operators, paint an opaque rectangle over each occurrence bbox, and draw the replacement as real Helvetica text at the original baseline. Bbox-based, not a layout rewrite; multi-span, rotated, and overflowing matches are reported (skipped/overflowed), never silently edited.",
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["path", "output", "rules"],
+                    "properties": {
+                        "path": {"type": "string", "description": "Absolute path to the input PDF."},
+                        "output": {"type": "string", "description": "Absolute path of the output PDF (created or overwritten)."},
+                        "rules": {"type": "array", "description": "Rules: \\\"find=>replace\\\" strings or {find, replace} objects.", "items": {"type": "string"}},
+                        "page": {"type": "string", "description": "1-based page ranges to search, e.g. \\\"1-3,7\\\" (optional; default all pages)."},
+                        "font_size": {"type": "number", "description": "Explicit replacement font size in points (optional; default fits the bbox)."},
+                        "fill": {"description": "Redaction rectangle fill: [r,g,b] floats in 0..=1 or \\\"#RRGGBB\\\" string (default white)."},
+                        "text_color": {"description": "Replacement text colour: [r,g,b] or \\\"#RRGGBB\\\" (default black)."}
+                    }
+                }
+            },
+            {
+                "name": "redraw_pdf_page",
+                "description": "EXPERIMENTAL: render one page, send it plus an instruction to a caller-supplied image-capable OpenAI-compatible chat-completions endpoint (this tool dials the network), and replace the page with the returned image, optionally adding an invisible tesseract OCR text layer. Requires image_response=true; text-only endpoints fail with a clear error.",
+                "inputSchema": {
+                    "type": "object",
+                    "required": ["path", "output", "page", "instruction"],
+                    "properties": {
+                        "path": {"type": "string", "description": "Absolute path to the input PDF."},
+                        "output": {"type": "string", "description": "Absolute path of the output PDF (created or overwritten)."},
+                        "page": {"type": "integer", "description": "1-based page number to redraw."},
+                        "instruction": {"type": "string", "description": "Instruction describing the redraw."},
+                        "vlm_url": {"type": "string", "description": "Image-capable chat-completions endpoint URL (optional if RAZORPDF_VLM_URL is set)."},
+                        "vlm_model": {"type": "string", "description": "Model id (optional)."},
+                        "image_response": {"type": "boolean", "description": "Declare the endpoint returns images (required true; default false)."},
+                        "ocr": {"type": "boolean", "description": "Re-hydrate an invisible OCR text layer with tesseract when present (default true)."},
+                        "dpi": {"type": "integer", "description": "Render DPI for the page image (default 150)."}
+                    }
+                }
             }
         ]
     });
     // MCP tool annotations (ToolAnnotations): every tool declares all four
     // hints explicitly so hosts and directories never infer them. Parsing
     // tools are read-only, non-destructive, and side-effect idempotent; only
-    // `parse_pdf` can touch the network (caller-supplied `vlm_url` or the
-    // `RAZORPDF_VLM_URL` env var), so it alone is open-world. The editing
-    // tools write files: not read-only, destructive (they create/overwrite
-    // the output); rotate/encrypt are not idempotent (re-running rotates
-    // further / re-keys), the rest are.
+    // `parse_pdf` and `redraw_pdf_page` can touch the network
+    // (caller-supplied `vlm_url` or the `RAZORPDF_VLM_URL` env var), so they
+    // alone are open-world. The editing tools write files: not read-only,
+    // destructive (they create/overwrite the output); rotate/encrypt are
+    // not idempotent (re-running rotates further / re-keys), the rest are.
     if let Some(tools) = list.get_mut("tools").and_then(Value::as_array_mut) {
         for tool in tools {
             let name = tool.get("name").and_then(Value::as_str).unwrap_or("");
@@ -375,13 +412,15 @@ fn tools_list() -> Value {
                     | "stamp_pdf"
                     | "add_pdf_watermark"
                     | "fill_pdf_form"
+                    | "replace_pdf_text"
+                    | "redraw_pdf_page"
             );
             let idempotent = !matches!(name, "rotate_pdf_pages" | "encrypt_pdf");
             tool["annotations"] = json!({
                 "readOnlyHint": !editing,
                 "destructiveHint": editing,
                 "idempotentHint": idempotent,
-                "openWorldHint": name == "parse_pdf",
+                "openWorldHint": matches!(name, "parse_pdf" | "redraw_pdf_page"),
             });
         }
     }
@@ -425,6 +464,8 @@ async fn tools_call(id: Value, params: Option<&Value>) -> Value {
         "add_pdf_watermark" => tool_add_pdf_watermark(&args).await,
         "list_pdf_form_fields" => tool_list_pdf_form_fields(&args).await,
         "fill_pdf_form" => tool_fill_pdf_form(&args).await,
+        "replace_pdf_text" => tool_replace_pdf_text(&args).await,
+        "redraw_pdf_page" => tool_redraw_pdf_page(&args).await,
         _ => return error_response(id, -32602, "Unknown tool"),
     };
     match outcome {
@@ -1129,7 +1170,11 @@ fn arg_f64(args: &Value, key: &str, default: f64) -> Result<f64, String> {
 }
 
 fn arg_color(args: &Value) -> Result<[f32; 3], String> {
-    match args.get("color") {
+    arg_color_keyed(args, "color")
+}
+
+fn arg_color_keyed(args: &Value, key: &str) -> Result<[f32; 3], String> {
+    match args.get(key) {
         None | Some(Value::Null) => Ok([0.0, 0.0, 0.0]),
         Some(Value::String(spec)) => crate::commands::parse_color(spec).map_err(|e| e.to_string()),
         Some(Value::Array(items)) => {
@@ -1146,9 +1191,9 @@ fn arg_color(args: &Value) -> Result<[f32; 3], String> {
             }
             Ok(rgb)
         }
-        Some(_) => {
-            Err("color must be an [r, g, b] array or a \"r,g,b\"/#RRGGBB string".to_string())
-        }
+        Some(_) => Err(format!(
+            "{key} must be an [r, g, b] array or a \"r,g,b\"/#RRGGBB string"
+        )),
     }
 }
 
@@ -1255,6 +1300,110 @@ async fn tool_fill_pdf_form(args: &Value) -> Result<String, String> {
     .map_err(|e| e.to_string())
 }
 
+async fn tool_replace_pdf_text(args: &Value) -> Result<String, String> {
+    let path = PathBuf::from(arg_path(args)?);
+    let output = arg_output(args)?;
+    let raw = args
+        .get("rules")
+        .and_then(Value::as_array)
+        .ok_or_else(|| "missing required argument: rules (array)".to_string())?;
+    if raw.is_empty() {
+        return Err("rules must name at least one rule".to_string());
+    }
+    let mut rules = Vec::with_capacity(raw.len());
+    for item in raw {
+        let rule = match item {
+            Value::String(spec) => {
+                crate::commands::parse_text_rule(spec).map_err(|e| e.to_string())?
+            }
+            Value::Object(obj) => {
+                let find = obj
+                    .get("find")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| "rule object missing string 'find'".to_string())?;
+                let replace = obj.get("replace").and_then(Value::as_str).unwrap_or("");
+                if find.is_empty() {
+                    return Err("rule object 'find' must not be empty".to_string());
+                }
+                razorpdf_edit::TextRule {
+                    find: find.to_string(),
+                    replace: replace.to_string(),
+                }
+            }
+            _ => {
+                return Err(
+                    "rules entries must be \"find=>replace\" strings or {find, replace} objects"
+                        .to_string(),
+                );
+            }
+        };
+        rules.push(rule);
+    }
+    let page = args.get("page").and_then(Value::as_str);
+    let font_size = match args.get("font_size") {
+        None | Some(Value::Null) => None,
+        Some(value) => Some(
+            value
+                .as_f64()
+                .filter(|v| v.is_finite())
+                .ok_or_else(|| "font_size must be a finite number".to_string())?,
+        ),
+    };
+    let fill = match args.get("fill") {
+        None | Some(Value::Null) => [1.0, 1.0, 1.0],
+        Some(_) => arg_color_keyed(args, "fill")?,
+    };
+    let text_color = match args.get("text_color") {
+        None | Some(Value::Null) => [0.0, 0.0, 0.0],
+        Some(_) => arg_color_keyed(args, "text_color")?,
+    };
+    let options = razorpdf_edit::ReplaceTextOptions {
+        fill,
+        text_color,
+        font_size,
+    };
+    let report = razorpdf_edit::replace_text_with_options(&path, &output, &rules, page, &options)
+        .map_err(|e| e.to_string())?;
+    serde_json::to_string_pretty(&report).map_err(|e| e.to_string())
+}
+
+async fn tool_redraw_pdf_page(args: &Value) -> Result<String, String> {
+    let path = PathBuf::from(arg_path(args)?);
+    let output = arg_output(args)?;
+    let page_value = args
+        .get("page")
+        .ok_or_else(|| "missing required argument: page".to_string())?;
+    let page = page_value
+        .as_u64()
+        .ok_or_else(|| "page must be a positive integer".to_string())? as usize;
+    let instruction = arg_string(args, "instruction")?;
+    let dpi = match args.get("dpi") {
+        None | Some(Value::Null) => 150,
+        Some(value) => value
+            .as_u64()
+            .ok_or_else(|| "dpi must be a positive integer".to_string())?
+            as u32,
+    };
+    let config = razorpdf_edit::RedrawConfig {
+        vlm_url: args
+            .get("vlm_url")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        vlm_model: args
+            .get("vlm_model")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        image_response: arg_bool(args, "image_response"),
+        ocr: !arg_bool(args, "no_ocr") && args.get("ocr").and_then(Value::as_bool).unwrap_or(true),
+        dpi,
+        ..razorpdf_edit::RedrawConfig::default()
+    };
+    let report = razorpdf_edit::redraw_page(&path, &output, page, &instruction, &config)
+        .await
+        .map_err(|e| e.to_string())?;
+    serde_json::to_string_pretty(&report).map_err(|e| e.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1290,7 +1439,7 @@ mod tests {
     }
 
     #[test]
-    fn list_advertises_nineteen_tools() {
+    fn list_advertises_twentyone_tools() {
         let list = tools_list();
         let names: Vec<&str> = list
             .get("tools")
@@ -1299,7 +1448,7 @@ mod tests {
             .iter()
             .filter_map(|t| t.get("name").and_then(Value::as_str))
             .collect();
-        assert_eq!(names.len(), 19);
+        assert_eq!(names.len(), 21);
         for expected in [
             "parse_pdf",
             "inspect_pdf_layout",
@@ -1320,6 +1469,8 @@ mod tests {
             "add_pdf_watermark",
             "list_pdf_form_fields",
             "fill_pdf_form",
+            "replace_pdf_text",
+            "redraw_pdf_page",
         ] {
             assert!(names.contains(&expected), "missing {expected}: {names:?}");
         }
@@ -1332,8 +1483,8 @@ mod tests {
             .get("tools")
             .and_then(Value::as_array)
             .expect("tools array");
-        // Non-vacuous: the per-tool loop below must cover all nineteen tools.
-        assert_eq!(tools.len(), 19);
+        // Non-vacuous: the per-tool loop below must cover all twenty-one tools.
+        assert_eq!(tools.len(), 21);
         for tool in tools {
             let name = tool.get("name").and_then(Value::as_str).expect("tool name");
             let ann = tool
@@ -1360,13 +1511,20 @@ mod tests {
                     | "stamp_pdf"
                     | "add_pdf_watermark"
                     | "fill_pdf_form"
+                    | "replace_pdf_text"
+                    | "redraw_pdf_page"
             );
             assert_eq!(ann["readOnlyHint"], !editing, "{name} readOnlyHint");
             assert_eq!(ann["destructiveHint"], editing, "{name} destructiveHint");
             let idempotent = !matches!(name, "rotate_pdf_pages" | "encrypt_pdf");
             assert_eq!(ann["idempotentHint"], idempotent, "{name} idempotentHint");
-            // parse_pdf alone can dial out (caller-supplied vlm_url / env).
-            assert_eq!(ann["openWorldHint"], name == "parse_pdf", "{name}");
+            // parse_pdf and redraw_pdf_page alone can dial out
+            // (caller-supplied vlm_url / env).
+            assert_eq!(
+                ann["openWorldHint"],
+                matches!(name, "parse_pdf" | "redraw_pdf_page"),
+                "{name}"
+            );
         }
     }
 
@@ -1664,6 +1822,57 @@ mod tests {
         assert!(!result_text(&out).contains("tool-user-secret"));
 
         for p in [&src, &enc, &dec] {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+
+    #[tokio::test]
+    async fn replace_and_redraw_tools_roundtrip_and_gate() {
+        let src = fixture_file("p3-src", razorpdf_core::test_fixtures::draft_status_pdf());
+        let out_path = fixture_file("p3-replaced", Vec::new());
+        let out = call_tool(
+            "replace_pdf_text",
+            json!({"path": src.clone(), "output": out_path.clone(), "rules": ["DRAFT=>FINAL"]}),
+        )
+        .await;
+        assert!(!is_error(&out), "{}", result_text(&out));
+        let parsed: Value = serde_json::from_str(result_text(&out)).expect("json");
+        assert_eq!(parsed["replaced"].as_array().expect("replaced").len(), 1);
+        let bytes = std::fs::read(&out_path).expect("read replaced");
+        let pages = extractor::extract_document(&bytes, &out_path).expect("extract");
+        let text = pages
+            .iter()
+            .flat_map(|p| p.spans.iter().map(|s| s.text.as_str()))
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(text.contains("FINAL"), "{text}");
+        assert!(!text.contains("DRAFT"), "{text}");
+
+        // Redraw capability gate: no image_response -> typed tool error,
+        // and no network call is attempted.
+        let redraw_out = fixture_file("p3-redrawn", Vec::new());
+        let gated = call_tool(
+            "redraw_pdf_page",
+            json!({"path": src.clone(), "output": redraw_out.clone(), "page": 1, "instruction": "make it blue", "vlm_url": "http://127.0.0.1:9/unused"}),
+        )
+        .await;
+        assert!(is_error(&gated));
+        assert!(
+            result_text(&gated).contains("image_response"),
+            "{}",
+            result_text(&gated)
+        );
+
+        // Malformed rule string names the rule.
+        let bad = call_tool(
+            "replace_pdf_text",
+            json!({"path": src.clone(), "output": out_path.clone(), "rules": ["NOSEP"]}),
+        )
+        .await;
+        assert!(is_error(&bad));
+        assert!(result_text(&bad).contains("NOSEP"), "{}", result_text(&bad));
+
+        for p in [&src, &out_path, &redraw_out] {
             let _ = std::fs::remove_file(p);
         }
     }
