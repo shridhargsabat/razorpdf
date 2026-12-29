@@ -100,7 +100,11 @@ impl OcrMode {
                 Ok(value) => Self::parse(&value).map_err(|_| {
                     format!("invalid RAZORPDF_OCR value '{value}': expected 'tesseract' or 'none'")
                 }),
-                Err(_) => Ok(Self::None),
+                Err(std::env::VarError::NotPresent) => Ok(Self::None),
+                Err(std::env::VarError::NotUnicode(_)) => Err(
+                    "invalid RAZORPDF_OCR value: not valid UTF-8: expected 'tesseract' or 'none'"
+                        .to_string(),
+                ),
             },
         }
     }
@@ -239,5 +243,29 @@ mod tests {
         assert_eq!(parser.vlm.ocr, OcrMode::Tesseract);
         // Non-OCR defaults are unchanged by the fallible constructor.
         assert_eq!(parser.max_chunk_tokens, 512);
+
+        // A non-UTF8 env value is not "unset": it must error too.
+        #[cfg(unix)]
+        {
+            use std::ffi::OsString;
+            use std::os::unix::ffi::OsStringExt;
+
+            std::env::set_var("RAZORPDF_OCR", OsString::from_vec(vec![0xff, 0xfe]));
+            let err = OcrMode::resolve(None).expect_err("non-UTF8 env value must error");
+            let vlm_err = VlmConfig::try_default().expect_err("non-UTF8 env value must error");
+            let parser_err =
+                ParserConfig::try_default().expect_err("non-UTF8 env value must error");
+            for err in [&err, &vlm_err, &parser_err] {
+                assert!(err.contains("RAZORPDF_OCR"), "{err}");
+                assert!(err.contains("UTF-8"), "{err}");
+                assert!(err.contains("'none'"), "{err}");
+                assert!(err.contains("'tesseract'"), "{err}");
+            }
+            std::env::remove_var("RAZORPDF_OCR");
+            assert_eq!(
+                OcrMode::resolve(None).expect("unset env value"),
+                OcrMode::None
+            );
+        }
     }
 }

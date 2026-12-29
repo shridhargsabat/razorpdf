@@ -57,7 +57,10 @@ fn runtime() -> Result<&'static tokio::runtime::Runtime, String> {
 }
 
 /// Assemble a document synchronously (no Python types touched: safe to call
-/// without the GIL).
+/// without the GIL). An explicit `Some(ocr)` wins; `None` resolves
+/// `RAZORPDF_OCR` fallibly here (not via [`ParserConfig::default`], which
+/// silently falls back to `None`), so every entry point sharing this helper
+/// errors on an invalid env value instead of ignoring it.
 fn assemble_sync(
     path: &str,
     vlm_url: Option<&str>,
@@ -68,19 +71,21 @@ fn assemble_sync(
 ) -> Result<ParsedDocument, String> {
     let runtime = runtime()?;
     runtime.block_on(async {
+        let resolved_ocr = match ocr {
+            Some(mode) => mode,
+            None => OcrMode::resolve(None)?,
+        };
         let mut config = ParserConfig {
             enable_cross_page_stitching: stitch_pages,
             ..ParserConfig::default()
         };
         config.vlm.enable_vlm_cache = use_cache;
+        config.vlm.ocr = resolved_ocr;
         if let Some(url) = vlm_url {
             config.vlm.url = Some(url.to_string());
         }
         if let Some(canvas) = canvas_source {
             config.vlm.canvas_source = canvas;
-        }
-        if let Some(mode) = ocr {
-            config.vlm.ocr = mode;
         }
         let bytes = std::fs::read(path).map_err(|e| format!("read {path}: {e}"))?;
         if config.vlm.ocr.is_tesseract() {
