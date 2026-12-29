@@ -306,7 +306,7 @@ fn wire_tools_list_carries_complete_annotations() {
         );
         assert_eq!(ann["readOnlyHint"], !editing, "{name} readOnlyHint");
         assert_eq!(ann["destructiveHint"], editing, "{name} destructiveHint");
-        let idempotent = !matches!(name, "rotate_pdf_pages" | "encrypt_pdf");
+        let idempotent = !matches!(name, "encrypt_pdf" | "redraw_pdf_page");
         assert_eq!(ann["idempotentHint"], idempotent, "{name} idempotentHint");
         assert_eq!(
             ann["openWorldHint"],
@@ -788,6 +788,222 @@ fn wire_parse_pdf_ocr_tesseract_resolves_scanned_page() {
     );
     assert!(is_tool_error(&bad), "{bad}");
     assert!(tool_text(&bad).contains("tessearct"), "{}", tool_text(&bad));
+    let pong = mcp.request("ping", serde_json::json!({}));
+    assert_eq!(pong["result"], serde_json::json!({}));
+}
+
+/// Minimal one-page PDF whose content stream carries an inline image
+/// with NO colour space (`BI /W 1 /H 1 /BPC 8 ID x EI`). lopdf unwraps
+/// the missing colour space while decoding, so extraction panics.
+fn inline_image_without_colorspace_pdf() -> Vec<u8> {
+    let content = b"q BI /W 1 /H 1 /BPC 8 ID x EI Q\n";
+    let objects: Vec<Vec<u8>> = vec![
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << >> >>"
+            .to_vec(),
+        format!(
+            "<< /Length {} >>\nstream\n{}endstream",
+            content.len(),
+            String::from_utf8_lossy(content)
+        )
+        .into_bytes(),
+    ];
+    let mut pdf = b"%PDF-1.7\n".to_vec();
+    let mut offsets = Vec::with_capacity(objects.len());
+    for (i, body) in objects.iter().enumerate() {
+        offsets.push(pdf.len());
+        pdf.extend_from_slice(format!("{} 0 obj\n", i + 1).as_bytes());
+        pdf.extend_from_slice(body);
+        pdf.extend_from_slice(b"\nendobj\n");
+    }
+    let xref_at = pdf.len();
+    pdf.extend_from_slice(format!("xref\n0 {}\n", objects.len() + 1).as_bytes());
+    pdf.extend_from_slice(b"0000000000 65535 f \n");
+    for offset in &offsets {
+        pdf.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
+    }
+    pdf.extend_from_slice(
+        format!(
+            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref_at}\n%%EOF\n",
+            objects.len() + 1
+        )
+        .as_bytes(),
+    );
+    pdf
+}
+
+#[test]
+fn wire_crafted_inline_image_errors_and_server_survives() {
+    let path = fixture_pdf("wire-crafted-bi", inline_image_without_colorspace_pdf());
+    let mut mcp = McpClient::spawn();
+    // The crafted page panics lopdf's inline-image decode; the tool must
+    // return a normal error result instead of killing the server.
+    let out = mcp.call_tool("parse_pdf", serde_json::json!({"path": path}));
+    assert!(is_tool_error(&out), "expected tool error, got {out}");
+    assert!(
+        tool_text(&out).contains("panicked") || tool_text(&out).contains("inline"),
+        "{}",
+        tool_text(&out)
+    );
+    // Server is still alive and answers the next request.
+    let listed = mcp.request("tools/list", serde_json::json!({}));
+    assert_eq!(
+        listed["result"]["tools"].as_array().expect("tools").len(),
+        21
+    );
+    let pong = mcp.request("ping", serde_json::json!({}));
+    assert_eq!(pong["result"], serde_json::json!({}));
+}
+
+#[test]
+fn wire_numeric_page_args_scope_edits_and_bad_types_error() {
+    let src = fixture_pdf(
+        "wire-numeric-src",
+        razorpdf_core::test_fixtures::split_paragraph_pdf(),
+    );
+    let mut mcp = McpClient::spawn();
+
+    // Numeric `page: 2` on stamp must stamp ONLY page 2 (never all pages).
+    let stamped = output_pdf("wire-numeric-stamped");
+    let out = mcp.call_tool(
+        "stamp_pdf",
+        serde_json::json!({
+            "path": src.clone(), "output": stamped, "text": "NUMERICSTAMP", "page": 2,
+            "x": 72.0, "y": 700.0
+        }),
+    );
+    assert!(!is_tool_error(&out), "{}", tool_text(&out));
+    let parsed: serde_json::Value = serde_json::from_str(tool_text(&out)).expect("json");
+    assert_eq!(parsed["pages"], serde_json::json!([2]), "{parsed}");
+    assert_eq!(parsed["page_count"], 2);
+
+    // Numeric `pages: 2` on rotate must rotate ONLY page 2.
+    let rotated = output_pdf("wire-numeric-rotated");
+    let out = mcp.call_tool(
+        "rotate_pdf_pages",
+        serde_json::json!({
+            "path": src.clone(), "output": rotated, "degrees": 90, "pages": 2
+        }),
+    );
+    assert!(!is_tool_error(&out), "{}", tool_text(&out));
+    let parsed: serde_json::Value = serde_json::from_str(tool_text(&out)).expect("json");
+    assert_eq!(parsed["pages"], serde_json::json!([2]), "{parsed}");
+
+    // Replace on a two-page document where BOTH pages carry DRAFT:
+    // numeric `page: 2` must replace only the page-2 occurrence.
+    let draft = fixture_pdf(
+        "wire-numeric-draft",
+        razorpdf_core::test_fixtures::draft_status_pdf(),
+    );
+    let merged = output_pdf("wire-numeric-merged");
+    let out = mcp.call_tool(
+        "merge_pdfs",
+        serde_json::json!({"paths": [draft.clone(), draft], "output": merged.clone()}),
+    );
+    assert!(!is_tool_error(&out), "{}", tool_text(&out));
+    let replaced_out = output_pdf("wire-numeric-replaced");
+    let out = mcp.call_tool(
+        "replace_pdf_text",
+        serde_json::json!({
+            "path": merged, "output": replaced_out.clone(),
+            "rules": ["DRAFT=>FINAL"], "page": 2
+        }),
+    );
+    assert!(!is_tool_error(&out), "{}", tool_text(&out));
+    let parsed: serde_json::Value = serde_json::from_str(tool_text(&out)).expect("json");
+    let replaced = parsed["replaced"].as_array().expect("replaced");
+    assert_eq!(replaced.len(), 1, "{parsed}");
+    assert_eq!(replaced[0]["page"], 2, "{parsed}");
+
+    // Wrong-typed page args are tool errors naming the argument, never a
+    // silent "all pages" fallback.
+    let bad_stamp = mcp.call_tool(
+        "stamp_pdf",
+        serde_json::json!({
+            "path": src.clone(), "output": output_pdf("wire-numeric-badstamp"),
+            "text": "X", "page": {}
+        }),
+    );
+    assert!(is_tool_error(&bad_stamp), "{bad_stamp}");
+    assert!(
+        tool_text(&bad_stamp).contains("page"),
+        "{}",
+        tool_text(&bad_stamp)
+    );
+
+    let bad_rotate = mcp.call_tool(
+        "rotate_pdf_pages",
+        serde_json::json!({
+            "path": src.clone(), "output": output_pdf("wire-numeric-badrotate"),
+            "degrees": 90, "pages": {}
+        }),
+    );
+    assert!(is_tool_error(&bad_rotate), "{bad_rotate}");
+    assert!(
+        tool_text(&bad_rotate).contains("pages"),
+        "{}",
+        tool_text(&bad_rotate)
+    );
+
+    let bad_replace = mcp.call_tool(
+        "replace_pdf_text",
+        serde_json::json!({
+            "path": src.clone(), "output": output_pdf("wire-numeric-badreplace"),
+            "rules": ["First=>Only"], "page": {}
+        }),
+    );
+    assert!(is_tool_error(&bad_replace), "{bad_replace}");
+    assert!(
+        tool_text(&bad_replace).contains("page"),
+        "{}",
+        tool_text(&bad_replace)
+    );
+
+    // A numeric owner_password must error, not silently fall back to the
+    // user password.
+    let bad_enc = mcp.call_tool(
+        "encrypt_pdf",
+        serde_json::json!({
+            "path": src.clone(), "output": output_pdf("wire-numeric-badenc"),
+            "user_password": "wire-user-secret", "owner_password": 42
+        }),
+    );
+    assert!(is_tool_error(&bad_enc), "{bad_enc}");
+    assert!(
+        tool_text(&bad_enc).contains("owner_password"),
+        "{}",
+        tool_text(&bad_enc)
+    );
+    assert!(!tool_text(&bad_enc).contains("wire-user-secret"));
+
+    // Wrong-typed single-page args on the remaining page-taking tools
+    // error instead of silently defaulting to page 1.
+    let bad_render = mcp.call_tool(
+        "render_pdf_region",
+        serde_json::json!({
+            "path": src.clone(), "page": {}, "bbox": [0.0, 0.0, 612.0, 792.0]
+        }),
+    );
+    assert!(is_tool_error(&bad_render), "{bad_render}");
+    assert!(
+        tool_text(&bad_render).contains("page"),
+        "{}",
+        tool_text(&bad_render)
+    );
+
+    let bad_range = mcp.call_tool(
+        "read_pdf_page_range",
+        serde_json::json!({"path": src.clone(), "start_page": {}}),
+    );
+    assert!(is_tool_error(&bad_range), "{bad_range}");
+    assert!(
+        tool_text(&bad_range).contains("start_page"),
+        "{}",
+        tool_text(&bad_range)
+    );
+
+    // Server is still alive after all the bad-argument calls.
     let pong = mcp.request("ping", serde_json::json!({}));
     assert_eq!(pong["result"], serde_json::json!({}));
 }
