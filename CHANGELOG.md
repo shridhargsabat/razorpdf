@@ -3,7 +3,7 @@
 All notable changes to razorpdf are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
-## Unreleased
+## [0.4.0] - 2026-12-29
 
 ### Added
 
@@ -185,5 +185,6 @@ a progressive-disclosure MCP server, and expanded Python bindings.
 - `tests/test_py_smoke_v02.py`: 6-test wheel smoke suite covering all
   four bindings plus concurrent-parse GIL release.
 
+[0.4.0]: https://github.com/shridhargsabat/razorpdf/releases/tag/v0.4.0
 [0.3.0]: https://github.com/shridhargsabat/razorpdf/releases/tag/v0.3.0
 [0.2.0]: https://github.com/shridhargsabat/razorpdf/releases/tag/v0.2.0

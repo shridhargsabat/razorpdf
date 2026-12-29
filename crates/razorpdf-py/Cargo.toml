@@ -11,8 +11,8 @@ name = "razorpdf"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-razorpdf-core = { version = "0.3", path = "../razorpdf-core" }
-razorpdf-edit = { version = "0.3", path = "../razorpdf-edit" }
+razorpdf-core = { version = "0.4", path = "../razorpdf-core" }
+razorpdf-edit = { version = "0.4", path = "../razorpdf-edit" }
 pyo3.workspace = true
 serde.workspace = true
 serde_json.workspace = true

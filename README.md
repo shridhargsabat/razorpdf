@@ -29,7 +29,7 @@ doc = razorpdf.parse_file("paper.pdf")   # -> {"markdown": ..., "chunks": [...]}
 Prefer a binary? Grab one from [Releases](https://github.com/shridhargsabat/razorpdf/releases) (Linux shown):
 
 ```bash
-curl -L -o razorpdf.tar.gz https://github.com/shridhargsabat/razorpdf/releases/download/v0.3.1/razorpdf-v0.3.1-x86_64-unknown-linux-gnu.tar.gz
+curl -L -o razorpdf.tar.gz https://github.com/shridhargsabat/razorpdf/releases/download/v0.4.0/razorpdf-v0.4.0-x86_64-unknown-linux-gnu.tar.gz
 tar xzf razorpdf.tar.gz && ./razorpdf parse paper.pdf -o paper.md --json paper.json
 ```
 
@@ -397,7 +397,7 @@ the redrawn page is image-only (the skip is reported, not hidden).
 
 | Command | Purpose |
 | :--- | :--- |
-| `razorpdf parse <pdf> [-o out.md] [--json out.json] [--vlm-url URL] [--mock-vlm]` | Hybrid parse to Markdown + grounded JSON chunks |
+| `razorpdf parse <pdf> [-o out.md] [--json out.json] [--vlm-url URL] [--mock-vlm] [--ocr <provider>]` | Hybrid parse to Markdown + grounded JSON chunks (`--ocr tesseract` resolves scanned pages offline; `--ocr none` disables OCR) |
 | `razorpdf inspect <pdf>` | Per-page spans, vectors, lines, tables, $S(R)$ scores, and fallback regions |
 | `razorpdf bench [--pages 400] [--json]` | Fast-path throughput benchmark on a synthetic multi-page document |
 | `razorpdf schema <pdf> --schema <path\|json> [-o out.json]` | Structured extraction into a JSON Schema (per-field bbox provenance) |
@@ -520,9 +520,9 @@ razorpdf/
 │   ├── razorpdf-core/            # Engine: extract -> geometry -> triage -> VLM -> emit
 │   │   ├── benches/throughput.rs # Criterion pages/sec benchmark suite
 │   │   └── examples/dump_fixtures.rs
-│   ├── razorpdf-edit/        # Structural editing: merge / split / rotate / encrypt / decrypt
-│   ├── razorpdf/             # Binary: parse / inspect / bench / schema / diff / jsonl / mcp / merge / split / rotate / encrypt / decrypt
-│   └── razorpdf-py/              # PyO3 bindings: parse_file / to_markdown / search_chunks / render_citation / extract_schema / diff_pdfs / to_columnar_dict / to_jsonl (+ GIL release, .pyi stubs)
+│   ├── razorpdf-edit/        # Editing: merge / split / rotate / encrypt / decrypt, stamps, watermark, AcroForm fill, replace_text, redraw
+│   ├── razorpdf/             # Binary: parse / inspect / bench / schema / diff / jsonl / mcp + all editing subcommands
+│   └── razorpdf-py/              # PyO3 bindings: parse_file / to_markdown / search_chunks / render_citation / extract_schema / diff_pdfs / to_columnar_dict / to_jsonl / merge / split / rotate / encrypt / decrypt / stamp / watermark / form_fields / fill_form / replace_text / redraw_page (+ GIL release, .pyi stubs)
 ├── scripts/
 │   ├── bench_wild.py             # Real-world PDF benchmark vs pypdf, pdfminer.six, pymupdf
 │   └── bench_omnidoc.py          # OmniDocBench-style harness: throughput, RSS, NED, table TEDS
@@ -534,6 +534,7 @@ razorpdf/
 * **Completed (Phases 1–6):** Core geometric extraction, recursive XY-cut layout engine, R-tree vector table reconstruction, $S(R)$ triage scorer, sub-page WebP VLM client, MCP `stdio` server, and PyO3 bindings.
 * **Completed (v0.2.0):** Corrupt-CMap/math-glyph triage routing, hyperlink + AcroForm extraction, cross-page table/paragraph stitching, header-preserving token chunking with `page_spans` provenance, visual citation overlays, blake3 VLM response cache, 7-tool progressive-disclosure MCP server (TOC/BM25/page-range/region-render), expanded Python bindings, and the OmniDocBench-style benchmark harness.
 * **Completed (v0.3.0):** Deterministic spatial JSON Schema extractor (AcroForm/inline/spatial/table tiers with bbox provenance), running header/footer stripper + footnote graph linker (`[^n]`), deterministic math-to-LaTeX reconstructor (`_{}`, `^{}`, `\frac{}{}`), columnar Arrow/Polars export + JSONL, structural PDF diff engine, 10-tool MCP server, `schema`/`diff`/`jsonl` CLI subcommands, 8-function Python API with PEP 561 stubs, and LaTeX-aware math triage.
+* **Completed (v0.4.0):** `razorpdf-edit` crate — structural editing (merge/split/rotate/AES-256 encrypt-decrypt), imaging stamps + watermark, AcroForm list/fill/flatten, bbox `replace_text`, and experimental VLM `redraw_page`, each exposed on the CLI, as MCP tools (21 total), and in Python; offline tesseract OCR behind the VLM seam (`--ocr` / `RAZORPDF_OCR`).
 * **Planned:**
   * `pdfium` render backend (`--features pdfium`)
   * Exact token counting via vendored `tiktoken` ranks (currently opt-in download + heuristic fallback)
