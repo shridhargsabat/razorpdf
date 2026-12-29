@@ -4,18 +4,26 @@
 //! with razorpdf-core span geometry (bbox + font size), the matching
 //! text-showing operators are rewritten in the content stream (so the
 //! old string leaves the text layer) with a `TJ` adjustment equal to
-//! the removed advance width (base-14 Helvetica widths) so trailing
-//! text keeps its position, an opaque rectangle is painted over the
-//! occurrence bbox, and the replacement is drawn as real text
-//! (base-14 Helvetica, `Tj`) at the original baseline. Each located
-//! occurrence is claimed by exactly one candidate (nearest unclaimed
-//! hit; equidistant hits are skipped as ambiguous). Matches that span
-//! multiple spans, run rotated/vertical, overflow their bbox, live in
-//! a content stream that cannot be round-tripped safely (strict
-//! decode failure or an inline image `BI`), or whose content-stream
-//! operator cannot be located (unsupported font encoding) are reported
-//! in [`ReplaceReport`] instead of being edited wrongly. The input
-//! file is never modified.
+//! the removed advance width so trailing text keeps its position. The
+//! advance widths are the font's own `/Widths` when present, else the
+//! base-14 family table (Helvetica/Times/Courier by `/BaseFont`),
+//! honouring `Tc`/`Tw`; the replacement rectangle and drawn text are
+//! placed from the matched operator's own origin plus its real prefix
+//! advance. Matches whose text lives inside a Form XObject (`Do`) are
+//! refused (reported skipped) rather than blanking a look-alike page
+//! operator, and a hit is only claimed when its baseline matches the
+//! candidate baseline within a small fraction of the font size — a
+//! neighbouring line's occurrence is never claimed. An opaque
+//! rectangle is painted over the occurrence and the replacement is
+//! drawn as real text (base-14 Helvetica, `Tj`) at that baseline.
+//! Each located occurrence is claimed by exactly one candidate
+//! (nearest unclaimed hit; equidistant hits are skipped as ambiguous).
+//! Matches that span multiple spans, run rotated/vertical, overflow
+//! their bbox, live in a content stream that cannot be round-tripped
+//! safely (strict decode failure or an inline image `BI`), or whose
+//! content-stream operator cannot be located (unsupported font
+//! encoding) are reported in [`ReplaceReport`] instead of being
+//! edited wrongly. The input file is never modified.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -67,9 +75,6 @@ impl Default for ReplaceTextOptions {
 const MIN_FONT_SIZE: f64 = 4.0;
 /// Resource name of the replacement font on edited pages.
 const REPLACE_FONT_NAME: &[u8] = b"RZPDRplFont";
-/// Average glyph advance estimate (fractions of font size), matching
-/// razorpdf-core's width estimate for base-14 fonts.
-const ADVANCE_ESTIMATE: f64 = 0.55;
 
 /// One completed replacement (page + top-left bbox in PDF points).
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -145,7 +150,15 @@ struct Candidate {
     find_bytes: Vec<u8>,
     replace: String,
     font_size: f64,
+    /// Span font size before any auto-fit shrink (baseline tolerance
+    /// and fit decisions are relative to the original line).
+    orig_font_size: f64,
     baseline_pdf_y: f64,
+    /// Real-width placement filled in by `blank_candidates` from the
+    /// matched operator's own origin: PDF-space (x, baseline y) of
+    /// the match start and the match's real advance width in points.
+    paint_origin_pdf: Option<(f64, f64)>,
+    paint_width_pt: f64,
 }
 
 /// Accumulator for [`collect_page_candidates`] outputs.
@@ -179,7 +192,9 @@ fn occurrences(haystack: &[u8], needle: &[u8]) -> Vec<usize> {
 }
 
 fn text_width(text: &str, size: f64) -> f64 {
-    text.chars().count() as f64 * size * ADVANCE_ESTIMATE
+    // The replacement is drawn in base-14 Helvetica, so its fitting
+    // width is the real Helvetica advance, not an average estimate.
+    removed_width_thousandths(&winansi_bytes(text)) * size / 1000.0
 }
 
 fn validate_color_named(color: [f32; 3], what: &str) -> Result<[f32; 3], EditError> {
@@ -211,11 +226,11 @@ pub fn replace_text(
 /// [`replace_text`] with explicit fill colour, text colour, and an
 /// optional font-size override.
 ///
-/// Width fitting uses the same average-advance estimate as core
-/// extraction (`chars * size * 0.55`): without an override the drawn
-/// size is `min(original, fits-bbox)`, and a replacement still wider
-/// than the bbox at [`MIN_FONT_SIZE`] points is reported in
-/// `overflowed` and left untouched.
+/// Width fitting uses real Helvetica advances for the drawn
+/// replacement against the match's real-width extent: without an
+/// override the drawn size is `min(original, fits-match)`, and a
+/// replacement still wider than the match at [`MIN_FONT_SIZE`]
+/// points is reported in `overflowed` and left untouched.
 pub fn replace_text_with_options(
     input: &Path,
     out: &Path,
@@ -321,7 +336,7 @@ pub fn replace_text_with_options(
         }
     }
     let CollectOut {
-        candidates,
+        mut candidates,
         overflowed,
         mut skipped,
     } = collect_out;
@@ -329,15 +344,34 @@ pub fn replace_text_with_options(
     // Blank the originals in the content streams; candidates whose
     // operator cannot be located (or whose text matrix is not the
     // horizontal identity) become skipped (never painted over a
-    // still-searchable original).
-    let outcomes = blank_candidates(&mut doc, input, &candidates)?;
+    // still-searchable original). Blanking also records each
+    // claimed hit's real-width paint placement on the candidate.
+    let outcomes = blank_candidates(&mut doc, input, &mut candidates)?;
     let mut replaced: Vec<Replacement> = Vec::new();
     let mut paint_by_page: HashMap<usize, Vec<&Candidate>> = HashMap::new();
     for (candidate, outcome) in candidates.iter().zip(outcomes.iter()) {
         if *outcome == BlankOutcome::Blanked {
+            // Report the operator-true bbox when blanking recorded
+            // one: real-width x-extent at the candidate's y-extent.
+            let bbox = match candidate.paint_origin_pdf {
+                Some((paint_x, _)) if candidate.paint_width_pt > 0.0 => {
+                    let box_x0 = doc
+                        .get_pages()
+                        .get(&(candidate.page as u32))
+                        .map(|&page_id| page_box(&doc, page_id)[0])
+                        .unwrap_or(0.0);
+                    [
+                        paint_x - box_x0,
+                        candidate.bbox_tl[1],
+                        paint_x + candidate.paint_width_pt - box_x0,
+                        candidate.bbox_tl[3],
+                    ]
+                }
+                _ => candidate.bbox_tl,
+            };
             replaced.push(Replacement {
                 page: candidate.page,
-                bbox: candidate.bbox_tl,
+                bbox,
                 find: candidate.find.clone(),
                 replace: candidate.replace.clone(),
                 font_size: candidate.font_size,
@@ -355,6 +389,11 @@ pub fn replace_text_with_options(
                 BlankOutcome::Ambiguous => {
                     "ambiguous match: two or more unclaimed occurrences are \
                      equally near the bbox; left untouched instead of guessing"
+                }
+                BlankOutcome::InForm => {
+                    "match lives inside a Form XObject (Do) which page \
+                     content editing cannot blank; left untouched \
+                     instead of painting over page text"
                 }
                 BlankOutcome::InlineImage => {
                     "content stream contains an inline image (BI ... EI) that \
@@ -396,14 +435,22 @@ pub fn replace_text_with_options(
                 },
             )?;
             let page_box_arr = page_box(&doc, page_id);
-            let (box_x0, box_top) = (page_box_arr[0], page_box_arr[3]);
+            let box_x0 = page_box_arr[0];
             let mut content: Vec<u8> = Vec::new();
             for candidate in page_candidates {
                 let [x0, y0, x1, y1] = candidate.bbox_tl;
+                // Placement from the matched operator's own origin
+                // plus its real prefix advance (recorded at blanking
+                // time); the estimate-based bbox is only a fallback.
+                let (rect_x, rect_w, baseline_y) = match candidate.paint_origin_pdf {
+                    Some((paint_x, paint_y)) => (paint_x, candidate.paint_width_pt, paint_y),
+                    None => (box_x0 + x0, x1 - x0, candidate.baseline_pdf_y),
+                };
                 // tl coords are relative to the box origin/top; PDF
                 // user space adds x0 and measures up from box_top.
-                let rect_x = box_x0 + x0;
-                let rect_y = box_top - y1;
+                // The rect spans baseline..baseline+height in PDF
+                // space (rect_y == baseline_y == box_top - y1).
+                let rect_y = baseline_y;
                 let rect_h = y1 - y0;
                 content.extend_from_slice(
                     format!(
@@ -413,7 +460,7 @@ pub fn replace_text_with_options(
                         fmt_num(f64::from(fill[2])),
                         fmt_num(rect_x),
                         fmt_num(rect_y),
-                        fmt_num(x1 - x0),
+                        fmt_num(rect_w),
                         fmt_num(rect_h),
                     )
                     .as_bytes(),
@@ -427,7 +474,7 @@ pub fn replace_text_with_options(
                         String::from_utf8_lossy(REPLACE_FONT_NAME),
                         fmt_num(candidate.font_size),
                         fmt_num(rect_x),
-                        fmt_num(candidate.baseline_pdf_y),
+                        fmt_num(baseline_y),
                     )
                     .into_bytes();
                     text_op
@@ -506,14 +553,35 @@ fn collect_page_candidates(
                 });
                 continue;
             }
-            // Sub-bbox proportional to the occurrence's byte range.
+            // Sub-bbox from real base-14-family advances of the span
+            // text before/inside the match (core's span width itself
+            // is a 0.55em estimate; the exact operator placement is
+            // recomputed at blanking time from the font's widths).
             let span_len = span.text.len().max(1) as f64;
-            let sub = [
-                bbox[0] + (start as f64 / span_len) * width,
-                bbox[1],
-                bbox[0] + ((start + rule.find.len()) as f64 / span_len) * width,
-                bbox[3],
-            ];
+            let family = base14_family_of(&span.font_name);
+            let prefix_width = span.text.get(..start).map(|prefix| {
+                winansi_bytes(prefix)
+                    .iter()
+                    .map(|&b| family_width(family, b))
+                    .sum::<f64>()
+                    * orig_size
+                    / 1000.0
+            });
+            let match_width = winansi_bytes(&rule.find)
+                .iter()
+                .map(|&b| family_width(family, b))
+                .sum::<f64>()
+                * orig_size
+                / 1000.0;
+            let sub = match prefix_width {
+                Some(pw) => [bbox[0] + pw, bbox[1], bbox[0] + pw + match_width, bbox[3]],
+                None => [
+                    bbox[0] + (start as f64 / span_len) * width,
+                    bbox[1],
+                    bbox[0] + ((start + rule.find.len()) as f64 / span_len) * width,
+                    bbox[3],
+                ],
+            };
             let sub_width = sub[2] - sub[0];
             let chosen = match options.font_size {
                 Some(size) => {
@@ -534,8 +602,13 @@ fn collect_page_candidates(
                     if rule.replace.is_empty() {
                         orig_size
                     } else {
-                        let fit =
-                            sub_width / (rule.replace.chars().count() as f64 * ADVANCE_ESTIMATE);
+                        let repl_thousandths =
+                            removed_width_thousandths(&winansi_bytes(&rule.replace));
+                        let fit = if repl_thousandths > 0.0 {
+                            sub_width * 1000.0 / repl_thousandths
+                        } else {
+                            orig_size
+                        };
                         let size = orig_size.min(fit);
                         if size < MIN_FONT_SIZE {
                             overflowed.push(OverflowedReplacement {
@@ -559,12 +632,15 @@ fn collect_page_candidates(
                 find_bytes: winansi_bytes(&rule.find),
                 replace: rule.replace.clone(),
                 font_size: chosen,
+                orig_font_size: orig_size,
                 // Core span bboxes start at the baseline: y1 (top-left
                 // origin, relative to the box top) is exactly the
                 // baseline, so PDF baseline y = box_top - y1. Using the
                 // box height here instead would land ~box_y0 low on
                 // pages whose MediaBox origin is not (0, 0).
                 baseline_pdf_y: box_top - bbox[3],
+                paint_origin_pdf: None,
+                paint_width_pt: 0.0,
             });
         }
     }
@@ -679,6 +755,21 @@ struct ShownText {
     /// (`CTM ∘ Tm`): axis-aligned (possibly scaled) exactly for
     /// ordinary horizontal text.
     linear: [f64; 4],
+    /// True when the operator lives inside a Form XObject invoked
+    /// with `Do` (never blanked via the page streams).
+    in_form: bool,
+    /// Per-byte advance widths (1000ths of an em) of the font in
+    /// effect at this operator (`/Widths` when present, else the
+    /// base-14 family table).
+    widths: FontWidths,
+    /// Character spacing (`Tc`) and word spacing (`Tw`) in effect,
+    /// in text-space points.
+    char_space: f64,
+    word_space: f64,
+    /// `TJ` number displacements in show order: (byte offset in
+    /// `bytes`, text-space displacement in points). The offset is
+    /// the position between bytes where the number occurs.
+    tj: Vec<(usize, f64)>,
 }
 
 /// Whether an effective text-matrix linear part is horizontal:
@@ -743,6 +834,10 @@ enum BlankOutcome {
     /// (strict decode failed, or it contains an inline image `BI`
     /// which lopdf cannot re-encode); left untouched.
     InlineImage,
+    /// The candidate's own occurrence lives inside a Form XObject
+    /// (`Do`); page-stream blanking cannot reach it, so it is
+    /// refused rather than painting over a page operator.
+    InForm,
 }
 
 /// Two hits whose distances to the candidate baseline start differ by
@@ -755,7 +850,7 @@ const AMBIGUITY_EPS_PT: f64 = 0.5;
 fn blank_candidates(
     doc: &mut lopdf::Document,
     input: &Path,
-    candidates: &[Candidate],
+    candidates: &mut [Candidate],
 ) -> Result<Vec<BlankOutcome>, EditError> {
     let mut outcomes = vec![BlankOutcome::NotLocated; candidates.len()];
     if candidates.is_empty() {
@@ -802,7 +897,20 @@ fn blank_candidates(
                 operations: Vec::new(),
             }));
         }
-        let shown = scan_shown_text(&contents);
+        let page_resources = doc
+            .get_dictionary(page_id)
+            .and_then(|dict| dict.get(b"Resources"))
+            .ok()
+            .cloned();
+        let mut shown = Vec::new();
+        let mut form_budget = MAX_FORM_EXPANSIONS;
+        scan_shown_text(
+            doc,
+            &contents,
+            page_resources.as_ref(),
+            &mut shown,
+            &mut form_budget,
+        );
         // Ranges to blank per (stream, op_index), plus the claim list:
         // (stream, op_index, byte range) already taken by an earlier
         // candidate on this page. A hit range may be blanked by
@@ -810,31 +918,50 @@ fn blank_candidates(
         let mut blanks: HashMap<(usize, usize), Vec<(usize, usize)>> = HashMap::new();
         let mut claimed: Vec<(usize, usize, (usize, usize))> = Vec::new();
         for &idx in indices {
-            let candidate = &candidates[idx];
-            let hits = locate_hits(candidate, &shown, &box_arr, &claimed);
-            let Some(first) = hits.first() else {
-                continue;
-            };
-            if hits.len() > 1 && hits[1].distance - first.distance <= AMBIGUITY_EPS_PT {
-                outcomes[idx] = BlankOutcome::Ambiguous;
-                continue;
+            // Scope the immutable candidate borrow so the recorded
+            // paint placement can be written back afterwards.
+            let mut placement: Option<((f64, f64), f64)> = None;
+            {
+                let candidate = &candidates[idx];
+                let hits = locate_hits(candidate, &shown, &box_arr, &claimed);
+                let Some(first) = hits.first() else {
+                    continue;
+                };
+                let hit = &shown[first.shown_index];
+                if hit.in_form {
+                    // The candidate's own occurrence lives in a Form
+                    // XObject: corrupting this candidate by claiming
+                    // a page operator (and painting over the form
+                    // text, which stays extractable) is exactly the
+                    // defect being refused here.
+                    outcomes[idx] = BlankOutcome::InForm;
+                    continue;
+                }
+                if hits.len() > 1 && hits[1].distance - first.distance <= AMBIGUITY_EPS_PT {
+                    outcomes[idx] = BlankOutcome::Ambiguous;
+                    continue;
+                }
+                if stream_unsafe[hit.stream] {
+                    outcomes[idx] = BlankOutcome::InlineImage;
+                    continue;
+                }
+                if is_horizontal_linear(&hit.linear) {
+                    placement = Some(hit_paint_placement(hit, first.range));
+                    claimed.push((hit.stream, hit.op_index, first.range));
+                    blanks
+                        .entry((hit.stream, hit.op_index))
+                        .or_default()
+                        .push(first.range);
+                    outcomes[idx] = BlankOutcome::Blanked;
+                } else {
+                    // Rotated/vertical/mirrored run: blanking and painting
+                    // horizontally would corrupt it — skip.
+                    outcomes[idx] = BlankOutcome::Rotated;
+                }
             }
-            let hit = &shown[first.shown_index];
-            if stream_unsafe[hit.stream] {
-                outcomes[idx] = BlankOutcome::InlineImage;
-                continue;
-            }
-            if is_horizontal_linear(&hit.linear) {
-                claimed.push((hit.stream, hit.op_index, first.range));
-                blanks
-                    .entry((hit.stream, hit.op_index))
-                    .or_default()
-                    .push(first.range);
-                outcomes[idx] = BlankOutcome::Blanked;
-            } else {
-                // Rotated/vertical/mirrored run: blanking and painting
-                // horizontally would corrupt it — skip.
-                outcomes[idx] = BlankOutcome::Rotated;
+            if let Some((origin, width_pt)) = placement {
+                candidates[idx].paint_origin_pdf = Some(origin);
+                candidates[idx].paint_width_pt = width_pt;
             }
         }
         if blanks.is_empty() {
@@ -849,7 +976,19 @@ fn blank_candidates(
             for (op_index, operation) in content.operations.iter().enumerate() {
                 match blanks.get(&(stream_idx, op_index)) {
                     Some(ranges) => {
-                        new_ops.extend(transform_showing_op(operation, ranges));
+                        // Advance arithmetic for the TJ rewrite uses
+                        // the same font widths/Tc/Tw the scan saw at
+                        // this operator.
+                        let hit = shown.iter().find(|h| {
+                            !h.in_form && h.stream == stream_idx && h.op_index == op_index
+                        });
+                        let (widths, char_space, word_space, font_size) = match hit {
+                            Some(h) => (h.widths, h.char_space, h.word_space, h.font_size),
+                            None => (helvetica_widths(), 0.0, 0.0, 0.0),
+                        };
+                        new_ops.extend(transform_showing_op(
+                            operation, ranges, &widths, char_space, word_space, font_size,
+                        ));
                         touched = true;
                     }
                     None => new_ops.push(operation.clone()),
@@ -886,9 +1025,92 @@ struct LocatedHit {
     distance: f64,
 }
 
-/// Find every shown-text occurrence matching a candidate that lies
-/// within tolerance of its bbox and is not yet claimed (no overlap
-/// with a claimed range in the same operator), nearest first.
+/// Per-byte advance widths (1000ths of an em) for codes 0..=255.
+type FontWidths = [f64; 256];
+
+/// Bounds for recursive Form XObject scanning: depth cap plus a
+/// total expansion budget per page (a form invoking itself or a
+/// wide `Do` tree must terminate, and each level shrinks depth).
+const MAX_FORM_EXPANSIONS: usize = 200;
+const MAX_FORM_DEPTH: usize = 10;
+
+/// Text-space advance of one shown byte: glyph width at the font
+/// size, plus `Tc`, plus `Tw` for a space (single-byte codes only).
+fn byte_advance_text_space(
+    byte: u8,
+    widths: &FontWidths,
+    font_size: f64,
+    char_space: f64,
+    word_space: f64,
+) -> f64 {
+    widths[usize::from(byte)] * font_size / 1000.0
+        + char_space
+        + if byte == b' ' { word_space } else { 0.0 }
+}
+
+/// (prefix, match) advances in text space for `range` of a hit:
+/// glyph advances of the bytes before/inside the range plus the
+/// `TJ` number displacements at or before the range start (prefix)
+/// and strictly inside it (match). A displacement exactly at the
+/// range end belongs to the following text, not the match.
+fn range_advances(hit: &ShownText, range: (usize, usize)) -> (f64, f64) {
+    let end = range.1.min(hit.bytes.len());
+    let start = range.0.min(end);
+    let mut prefix = 0.0;
+    for &b in &hit.bytes[..start] {
+        prefix += byte_advance_text_space(
+            b,
+            &hit.widths,
+            hit.font_size,
+            hit.char_space,
+            hit.word_space,
+        );
+    }
+    let mut matched = 0.0;
+    for &b in &hit.bytes[start..end] {
+        matched += byte_advance_text_space(
+            b,
+            &hit.widths,
+            hit.font_size,
+            hit.char_space,
+            hit.word_space,
+        );
+    }
+    for &(offset, displacement) in &hit.tj {
+        if offset <= start {
+            prefix += displacement;
+        } else if offset < end {
+            matched += displacement;
+        }
+    }
+    (prefix, matched)
+}
+
+/// Real-width paint placement for a claimed hit: PDF-space match
+/// start (operator origin advanced by the real prefix) and the
+/// match's real advance width in points.
+fn hit_paint_placement(hit: &ShownText, range: (usize, usize)) -> ((f64, f64), f64) {
+    let (prefix, matched) = range_advances(hit, range);
+    let origin = (
+        hit.origin.0 + hit.linear[0] * prefix,
+        hit.origin.1 + hit.linear[1] * prefix,
+    );
+    let width_pt = hit.linear[0].hypot(hit.linear[1]) * matched;
+    (origin, width_pt)
+}
+
+/// Find every shown-text occurrence matching a candidate, nearest
+/// first. Horizontal hits (page or form) are accepted only when
+/// their baseline matches the candidate baseline within a small
+/// fraction of the original font size — a neighbouring line's
+/// occurrence (one leading away) is never accepted, however near
+/// in x. The x window stays generous because the candidate bbox
+/// comes from core's 0.55em estimate while `approx_x` uses real
+/// widths; the slack grows with the prefix length (bounded by the
+/// per-character estimate error plus `Tc`/`Tw` effects), and the
+/// nearest-distance ordering plus the ambiguity guard do the
+/// discrimination. Non-horizontal hits are also returned (within
+/// the old bbox window) so the caller can classify them rotated.
 fn locate_hits(
     candidate: &Candidate,
     shown: &[ShownText],
@@ -900,31 +1122,48 @@ fn locate_hits(
     // y up from the box top.
     let (px0, px1) = (box_arr[0] + x0, box_arr[0] + x1);
     let (ry_low, ry_high) = (box_arr[3] - y1, box_arr[3] - y0);
-    let tol = candidate.font_size.max(2.0) + 2.0;
+    let orig_size = if candidate.orig_font_size > 0.0 {
+        candidate.orig_font_size
+    } else {
+        candidate.font_size
+    };
+    let tol_y = (0.35 * orig_size).max(1.0);
+    let tol_box = orig_size.max(2.0) + 2.0;
     let mut hits = Vec::new();
     for (shown_index, hit) in shown.iter().enumerate() {
         for start in occurrences(&hit.bytes, &candidate.find_bytes) {
             let range = (start, start + candidate.find_bytes.len());
-            let overlaps_claim = claimed.iter().any(|&(stream, op_index, (cs, ce))| {
-                stream == hit.stream && op_index == hit.op_index && range.0 < ce && cs < range.1
-            });
+            let overlaps_claim = !hit.in_form
+                && claimed.iter().any(|&(stream, op_index, (cs, ce))| {
+                    stream == hit.stream && op_index == hit.op_index && range.0 < ce && cs < range.1
+                });
             if overlaps_claim {
                 continue;
             }
-            // Advance along the run's own baseline direction so a
-            // rotated hit is still located (then classified by its
-            // text matrix) instead of missing the bbox test entirely.
-            let advance = start as f64 * hit.font_size * ADVANCE_ESTIMATE;
-            let approx_x = hit.origin.0 + hit.linear[0] * advance;
-            let approx_y = hit.origin.1 + hit.linear[1] * advance;
-            if approx_x >= px0 - tol
-                && approx_x <= px1 + tol
-                && approx_y >= ry_low - tol
-                && approx_y <= ry_high + tol
-            {
+            // Real-width advance along the run's own baseline
+            // direction (TJ numbers and Tc/Tw included) so a
+            // rotated hit is still located, then classified by its
+            // text matrix, instead of missing the test entirely.
+            let (prefix_advance, _) = range_advances(hit, range);
+            let approx_x = hit.origin.0 + hit.linear[0] * prefix_advance;
+            let approx_y = hit.origin.1 + hit.linear[1] * prefix_advance;
+            let x_tol = 2.0 * orig_size
+                + start as f64 * (0.5 * orig_size + hit.char_space.abs() + hit.word_space.abs());
+            let horizontal = is_horizontal_linear(&hit.linear);
+            let tight = horizontal
+                && (approx_y - ry_low).abs() <= tol_y
+                && approx_x >= px0 - x_tol
+                && approx_x <= px1 + x_tol;
+            let rotated_fallback = !horizontal
+                && approx_x >= px0 - tol_box
+                && approx_x <= px1 + tol_box
+                && approx_y >= ry_low - tol_box
+                && approx_y <= ry_high + tol_box;
+            if tight || rotated_fallback {
                 // Distance to the expected baseline-start point
                 // (bbox x0, baseline y): the correct occurrence sits
-                // ~0 away, a neighbouring line one leading away.
+                // ~0 away (modulo estimate error in x), a form or
+                // neighbouring occurrence farther.
                 let distance = (approx_x - px0).hypot(approx_y - ry_low);
                 hits.push(LocatedHit {
                     shown_index,
@@ -1014,7 +1253,250 @@ fn helvetica_width(byte: u8) -> u32 {
     }
 }
 
-/// Advance width of `bytes` in thousandths of an em (Helvetica AFM).
+/// Base-14 family a font belongs to, by `/BaseFont` name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Base14Family {
+    Helvetica,
+    Times,
+    Courier,
+}
+
+fn base14_family_of(base_font: &str) -> Base14Family {
+    let lower = base_font.to_lowercase();
+    if lower.contains("courier") || lower.contains("mono") {
+        Base14Family::Courier
+    } else if lower.contains("times") {
+        Base14Family::Times
+    } else {
+        Base14Family::Helvetica
+    }
+}
+
+/// Times-Roman (base-14) advance width of one byte, thousandths of
+/// an em (AFM widths for printable ASCII; other bytes fall back to
+/// 500, the average digit width).
+fn times_width(byte: u8) -> u32 {
+    match byte {
+        b' ' => 250,
+        b'!' => 333,
+        b'"' => 408,
+        b'#' => 500,
+        b'$' => 500,
+        b'%' => 833,
+        b'&' => 778,
+        b'\'' => 180,
+        b'(' | b')' => 333,
+        b'*' => 389,
+        b'+' => 584,
+        b',' | b'.' => 250,
+        b'/' => 278,
+        b'0'..=b'9' => 500,
+        b':' => 278,
+        b';' => 278,
+        b'<' | b'=' | b'>' => 584,
+        b'?' => 444,
+        b'@' => 921,
+        b'A' => 722,
+        b'B' => 667,
+        b'C' => 667,
+        b'D' => 722,
+        b'E' => 611,
+        b'F' => 556,
+        b'G' => 722,
+        b'H' => 722,
+        b'I' => 333,
+        b'J' => 389,
+        b'K' => 722,
+        b'L' => 611,
+        b'M' => 889,
+        b'N' => 722,
+        b'O' => 778,
+        b'P' => 556,
+        b'Q' => 778,
+        b'R' => 667,
+        b'S' => 556,
+        b'T' => 611,
+        b'U' => 722,
+        b'V' => 667,
+        b'W' => 944,
+        b'X' | b'Y' => 667,
+        b'Z' => 611,
+        b'[' | b'\\' | b']' => 278,
+        b'^' => 469,
+        b'_' => 500,
+        b'`' => 333,
+        b'a' => 500,
+        b'b' => 500,
+        b'c' => 444,
+        b'd' => 556,
+        b'e' => 444,
+        b'f' => 333,
+        b'g' => 500,
+        b'h' => 556,
+        b'i' => 278,
+        b'j' => 278,
+        b'k' => 500,
+        b'l' => 278,
+        b'm' => 778,
+        b'n' => 556,
+        b'o' => 500,
+        b'p' => 556,
+        b'q' => 556,
+        b'r' => 333,
+        b's' => 389,
+        b't' => 278,
+        b'u' => 556,
+        b'v' => 500,
+        b'w' => 722,
+        b'x' => 500,
+        b'y' => 500,
+        b'z' => 444,
+        b'{' => 480,
+        b'|' => 200,
+        b'}' => 480,
+        b'~' => 541,
+        _ => 500,
+    }
+}
+
+fn family_width(family: Base14Family, byte: u8) -> f64 {
+    match family {
+        Base14Family::Helvetica => f64::from(helvetica_width(byte)),
+        Base14Family::Times => f64::from(times_width(byte)),
+        // Courier is monospaced: every glyph is 600 wide.
+        Base14Family::Courier => 600.0,
+    }
+}
+
+fn helvetica_widths() -> FontWidths {
+    std::array::from_fn(|i| f64::from(helvetica_width(i as u8)))
+}
+
+fn family_widths(family: Base14Family) -> FontWidths {
+    std::array::from_fn(|i| family_width(family, i as u8))
+}
+
+/// Resolve an indirect reference (one hop at a time is enough here;
+/// unresolved references yield themselves).
+fn resolve_ref<'a>(doc: &'a lopdf::Document, obj: &'a Object) -> &'a Object {
+    match obj {
+        Object::Reference(id) => doc.get_object(*id).unwrap_or(obj),
+        _ => obj,
+    }
+}
+
+/// Advance widths for one font dictionary: the font's own `/Widths`
+/// (codes from `/FirstChar`) when present, else its base-14 family
+/// table. Type0 fonts take the family from their descendant.
+fn font_widths_for_dict(doc: &lopdf::Document, dict: &Dictionary) -> FontWidths {
+    let subtype = dict
+        .get(b"Subtype")
+        .ok()
+        .map(|o| resolve_ref(doc, o))
+        .and_then(|o| {
+            if let Object::Name(name) = o {
+                Some(String::from_utf8_lossy(name).into_owned())
+            } else {
+                None
+            }
+        })
+        .unwrap_or_default();
+    let effective: &Dictionary = if subtype == "Type0" {
+        dict.get(b"DescendantFonts")
+            .ok()
+            .map(|o| resolve_ref(doc, o))
+            .and_then(|o| {
+                if let Object::Array(items) = o {
+                    items.first().map(|item| resolve_ref(doc, item))
+                } else {
+                    None
+                }
+            })
+            .and_then(|o| {
+                if let Object::Dictionary(inner) = o {
+                    Some(inner)
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(dict)
+    } else {
+        dict
+    };
+    let base_font = effective
+        .get(b"BaseFont")
+        .ok()
+        .map(|o| resolve_ref(doc, o))
+        .and_then(|o| {
+            if let Object::Name(name) = o {
+                Some(String::from_utf8_lossy(name).into_owned())
+            } else {
+                None
+            }
+        })
+        .unwrap_or_default();
+    let mut widths = family_widths(base14_family_of(&base_font));
+    let first_char = effective
+        .get(b"FirstChar")
+        .ok()
+        .map(|o| resolve_ref(doc, o))
+        .map_or(0.0, num) as usize;
+    if let Some(Object::Array(items)) = effective.get(b"Widths").ok().map(|o| resolve_ref(doc, o)) {
+        for (i, item) in items.iter().enumerate() {
+            let code = first_char + i;
+            if code >= widths.len() {
+                break;
+            }
+            let value = match resolve_ref(doc, item) {
+                Object::Integer(v) => *v as f64,
+                Object::Real(v) => f64::from(*v),
+                _ => continue,
+            };
+            if value.is_finite() && value >= 0.0 {
+                widths[code] = value;
+            }
+        }
+    }
+    widths
+}
+
+/// Name -> cloned object map for one resource category dictionary
+/// (`/Font`, `/XObject`, ...), resolving the category reference.
+fn resource_category_map(
+    doc: &lopdf::Document,
+    resources: &Object,
+    category: &[u8],
+) -> HashMap<Vec<u8>, Object> {
+    let mut out = HashMap::new();
+    let Object::Dictionary(res_dict) = resolve_ref(doc, resources) else {
+        return out;
+    };
+    let Some(category_obj) = res_dict.get(category).ok() else {
+        return out;
+    };
+    let Object::Dictionary(cat_dict) = resolve_ref(doc, category_obj) else {
+        return out;
+    };
+    for (name, obj) in cat_dict.iter() {
+        out.insert(name.clone(), obj.clone());
+    }
+    out
+}
+
+/// Resource-name -> advance-widths map for a resources object.
+fn font_widths_map(doc: &lopdf::Document, resources: &Object) -> HashMap<Vec<u8>, FontWidths> {
+    let mut out = HashMap::new();
+    for (name, obj) in resource_category_map(doc, resources, b"Font") {
+        let resolved = resolve_ref(doc, &obj);
+        if let Object::Dictionary(font_dict) = resolved {
+            out.insert(name, font_widths_for_dict(doc, font_dict));
+        }
+    }
+    out
+}
+
+/// Advance width of `bytes` in thousandths of an em (Helvetica AFM,
+/// the font the replacement text is drawn in).
 fn removed_width_thousandths(bytes: &[u8]) -> f64 {
     bytes.iter().map(|&b| f64::from(helvetica_width(b))).sum()
 }
@@ -1028,11 +1510,19 @@ fn removed_width_thousandths(bytes: &[u8]) -> f64 {
 /// Kept segments become `TJ` string parts; between segments across a
 /// removed range a single integer adjustment is emitted whose
 /// displacement (negative integer = advance, in thousandths of an
-/// em) equals the removed glyph widths plus any original `TJ`
-/// adjustments that fell inside the removed range. Original `TJ`
+/// em) equals the removed glyph widths plus `Tc`/`Tw` on the removed
+/// characters, on top of any original `TJ` adjustments that fell
+/// inside the removed range. Original `TJ`
 /// numbers inside kept regions are preserved verbatim. `'` expands
 /// to `T*` + `TJ`; `"` expands to `Tw`/`Tc` + `T*` + `TJ`.
-fn transform_showing_op(op: &Operation, ranges_in: &[(usize, usize)]) -> Vec<Operation> {
+fn transform_showing_op(
+    op: &Operation,
+    ranges_in: &[(usize, usize)],
+    widths: &FontWidths,
+    char_space: f64,
+    word_space: f64,
+    font_size: f64,
+) -> Vec<Operation> {
     // Sort and merge overlapping/adjacent ranges.
     let mut ranges: Vec<(usize, usize)> = ranges_in.to_vec();
     ranges.sort_unstable();
@@ -1113,7 +1603,16 @@ fn transform_showing_op(op: &Operation, ranges_in: &[(usize, usize)]) -> Vec<Ope
                     let blank_hi = re.min(seg_end);
                     if blank_lo < blank_hi {
                         let removed = &bytes[blank_lo - seg_start..blank_hi - seg_start];
-                        *pending.get_or_insert(0.0) += removed_width_thousandths(removed);
+                        let mut segment_thousandths: f64 =
+                            removed.iter().map(|&b| widths[usize::from(b)]).sum();
+                        if font_size.is_finite() && font_size > 0.0 {
+                            let spacing: f64 = removed
+                                .iter()
+                                .map(|&b| char_space + if b == b' ' { word_space } else { 0.0 })
+                                .sum();
+                            segment_thousandths += spacing * 1000.0 / font_size;
+                        }
+                        *pending.get_or_insert(0.0) += segment_thousandths;
                     }
                     cursor = cursor.max(re.min(seg_end));
                 }
@@ -1162,82 +1661,250 @@ fn blank_operand_index(op: &Operation) -> usize {
     }
 }
 
-/// Scan decoded streams for text-showing ops, tracking CTM/Tm/Tlm.
-fn scan_shown_text(contents: &[Content]) -> Vec<ShownText> {
-    let mut out = Vec::new();
-    let mut ctm = IDENTITY;
-    let mut stack: Vec<Matrix> = Vec::new();
-    let mut tm = IDENTITY;
-    let mut tlm = IDENTITY;
-    let mut font_size: f64 = 0.0;
-    let mut leading: f64 = 0.0;
-    for (stream_idx, content) in contents.iter().enumerate() {
-        for (op_index, op) in content.operations.iter().enumerate() {
-            match op.operator.as_str() {
-                "q" => stack.push(ctm),
-                "Q" => {
-                    if let Some(saved) = stack.pop() {
-                        ctm = saved;
-                    }
-                }
-                "cm" if op.operands.len() >= 6 => {
-                    let m = [
-                        num(&op.operands[0]),
-                        num(&op.operands[1]),
-                        num(&op.operands[2]),
-                        num(&op.operands[3]),
-                        num(&op.operands[4]),
-                        num(&op.operands[5]),
-                    ];
-                    ctm = concat(&ctm, &m);
-                }
-                "BT" => {
-                    tm = IDENTITY;
-                    tlm = IDENTITY;
-                }
-                "Tf" if op.operands.len() >= 2 => {
-                    font_size = num(&op.operands[1]);
-                }
-                "TL" if !op.operands.is_empty() => {
-                    leading = num(&op.operands[0]);
-                }
-                "Tm" if op.operands.len() >= 6 => {
-                    tm = [
-                        num(&op.operands[0]),
-                        num(&op.operands[1]),
-                        num(&op.operands[2]),
-                        num(&op.operands[3]),
-                        num(&op.operands[4]),
-                        num(&op.operands[5]),
-                    ];
-                    tlm = tm;
-                }
-                "Td" | "TD" if op.operands.len() >= 2 => {
-                    if op.operator == "TD" {
-                        leading = -num(&op.operands[1]);
-                    }
-                    tlm = concat(&tlm, &translate(num(&op.operands[0]), num(&op.operands[1])));
-                    tm = tlm;
-                }
-                "T*" => {
-                    tlm = concat(&tlm, &translate(0.0, -leading));
-                    tm = tlm;
-                }
-                "'" | "\"" => {
-                    tlm = concat(&tlm, &translate(0.0, -leading));
-                    tm = tlm;
-                    record_shown(&mut out, stream_idx, op_index, op, &tm, &ctm, font_size);
-                    advance(&mut tm, op, font_size);
-                }
-                "Tj" | "TJ" => {
-                    record_shown(&mut out, stream_idx, op_index, op, &tm, &ctm, font_size);
-                    advance(&mut tm, op, font_size);
-                }
-                _ => {}
-            }
+/// Mutable graphics/text state threaded through one content scan.
+struct ScanState {
+    ctm: Matrix,
+    stack: Vec<Matrix>,
+    tm: Matrix,
+    tlm: Matrix,
+    font_size: f64,
+    leading: f64,
+    font_name: Vec<u8>,
+    char_space: f64,
+    word_space: f64,
+}
+
+impl ScanState {
+    fn new(ctm: Matrix) -> Self {
+        Self {
+            ctm,
+            stack: Vec::new(),
+            tm: IDENTITY,
+            tlm: IDENTITY,
+            font_size: 0.0,
+            leading: 0.0,
+            font_name: Vec::new(),
+            char_space: 0.0,
+            word_space: 0.0,
         }
     }
-    out
+
+    fn widths(&self, fonts: &HashMap<Vec<u8>, FontWidths>) -> FontWidths {
+        fonts
+            .get(&self.font_name)
+            .copied()
+            .unwrap_or_else(helvetica_widths)
+    }
+}
+
+/// Scan decoded page streams for text-showing ops, tracking
+/// CTM/Tm/Tlm, the current font (for `/Widths`), and `Tc`/`Tw`.
+/// `Do` invocations of Form XObjects are scanned recursively
+/// (depth- and budget-capped) with a fresh text state and the
+/// form's `/Matrix` composed onto the invoker CTM, so form-located
+/// text can be told apart from page text; those hits are flagged
+/// `in_form` and never blanked via the page streams.
+fn scan_shown_text(
+    doc: &lopdf::Document,
+    contents: &[Content],
+    resources: Option<&Object>,
+    out: &mut Vec<ShownText>,
+    budget: &mut usize,
+) {
+    let fonts = resources.map_or_else(HashMap::new, |r| font_widths_map(doc, r));
+    let xobjects =
+        resources.map_or_else(HashMap::new, |r| resource_category_map(doc, r, b"XObject"));
+    let mut state = ScanState::new(IDENTITY);
+    for (stream_idx, content) in contents.iter().enumerate() {
+        scan_ops(
+            doc,
+            stream_idx,
+            &content.operations,
+            &fonts,
+            &xobjects,
+            resources,
+            false,
+            0,
+            budget,
+            &mut state,
+            out,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn scan_ops(
+    doc: &lopdf::Document,
+    stream_idx: usize,
+    operations: &[Operation],
+    fonts: &HashMap<Vec<u8>, FontWidths>,
+    xobjects: &HashMap<Vec<u8>, Object>,
+    resources: Option<&Object>,
+    in_form: bool,
+    depth: usize,
+    budget: &mut usize,
+    state: &mut ScanState,
+    out: &mut Vec<ShownText>,
+) {
+    for (op_index, op) in operations.iter().enumerate() {
+        match op.operator.as_str() {
+            "q" => state.stack.push(state.ctm),
+            "Q" => {
+                if let Some(saved) = state.stack.pop() {
+                    state.ctm = saved;
+                }
+            }
+            "cm" if op.operands.len() >= 6 => {
+                let m = [
+                    num(&op.operands[0]),
+                    num(&op.operands[1]),
+                    num(&op.operands[2]),
+                    num(&op.operands[3]),
+                    num(&op.operands[4]),
+                    num(&op.operands[5]),
+                ];
+                state.ctm = concat(&state.ctm, &m);
+            }
+            "BT" => {
+                state.tm = IDENTITY;
+                state.tlm = IDENTITY;
+            }
+            "Tf" if op.operands.len() >= 2 => {
+                if let Object::Name(name) = &op.operands[0] {
+                    state.font_name = name.clone();
+                }
+                state.font_size = num(&op.operands[1]);
+            }
+            "Tc" if !op.operands.is_empty() => {
+                state.char_space = num(&op.operands[0]);
+            }
+            "Tw" if !op.operands.is_empty() => {
+                state.word_space = num(&op.operands[0]);
+            }
+            "TL" if !op.operands.is_empty() => {
+                state.leading = num(&op.operands[0]);
+            }
+            "Tm" if op.operands.len() >= 6 => {
+                state.tm = [
+                    num(&op.operands[0]),
+                    num(&op.operands[1]),
+                    num(&op.operands[2]),
+                    num(&op.operands[3]),
+                    num(&op.operands[4]),
+                    num(&op.operands[5]),
+                ];
+                state.tlm = state.tm;
+            }
+            "Td" | "TD" if op.operands.len() >= 2 => {
+                if op.operator == "TD" {
+                    state.leading = -num(&op.operands[1]);
+                }
+                state.tlm = concat(
+                    &state.tlm,
+                    &translate(num(&op.operands[0]), num(&op.operands[1])),
+                );
+                state.tm = state.tlm;
+            }
+            "T*" => {
+                state.tlm = concat(&state.tlm, &translate(0.0, -state.leading));
+                state.tm = state.tlm;
+            }
+            "'" | "\"" => {
+                state.tlm = concat(&state.tlm, &translate(0.0, -state.leading));
+                state.tm = state.tlm;
+                record_shown(out, stream_idx, op_index, op, state, in_form, fonts);
+                advance(state, op, fonts);
+            }
+            "Tj" | "TJ" => {
+                record_shown(out, stream_idx, op_index, op, state, in_form, fonts);
+                advance(state, op, fonts);
+            }
+            "Do" if !op.operands.is_empty() => {
+                scan_form_xobject(doc, op, &state.ctm, xobjects, resources, depth, budget, out);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Scan one Form XObject invoked by `Do` (see `scan_shown_text`).
+/// Image XObjects and undecodable forms are skipped; the invoker's
+/// text state is untouched (a form executes in its own state).
+#[allow(clippy::too_many_arguments)]
+fn scan_form_xobject(
+    doc: &lopdf::Document,
+    op: &Operation,
+    invoker_ctm: &Matrix,
+    xobjects: &HashMap<Vec<u8>, Object>,
+    resources: Option<&Object>,
+    depth: usize,
+    budget: &mut usize,
+    out: &mut Vec<ShownText>,
+) {
+    if depth >= MAX_FORM_DEPTH || *budget == 0 {
+        return;
+    }
+    let Some(Object::Name(name)) = op.operands.first() else {
+        return;
+    };
+    let Some(obj) = xobjects.get(name) else {
+        return;
+    };
+    let Object::Stream(stream) = resolve_ref(doc, obj) else {
+        return;
+    };
+    let is_form = matches!(
+        stream.dict.get(b"Subtype").ok().map(|o| resolve_ref(doc, o)),
+        Some(Object::Name(subtype)) if subtype.as_slice() == b"Form"
+    );
+    if !is_form {
+        return;
+    }
+    let matrix = match stream.dict.get(b"Matrix").ok().map(|o| resolve_ref(doc, o)) {
+        Some(Object::Array(items)) if items.len() >= 6 => [
+            num(&items[0]),
+            num(&items[1]),
+            num(&items[2]),
+            num(&items[3]),
+            num(&items[4]),
+            num(&items[5]),
+        ],
+        _ => IDENTITY,
+    };
+    let Some(content) = stream
+        .decompressed_content()
+        .ok()
+        .and_then(|bytes| Content::decode_strict(&bytes).ok())
+    else {
+        return;
+    };
+    *budget -= 1;
+    let form_resources: Option<Object> = stream
+        .dict
+        .get(b"Resources")
+        .ok()
+        .cloned()
+        .or_else(|| resources.cloned());
+    let fonts = form_resources
+        .as_ref()
+        .map_or_else(HashMap::new, |r| font_widths_map(doc, r));
+    let nested_xobjects = form_resources
+        .as_ref()
+        .map_or_else(HashMap::new, |r| resource_category_map(doc, r, b"XObject"));
+    let mut form_state = ScanState::new(concat(invoker_ctm, &matrix));
+    scan_ops(
+        doc,
+        usize::MAX,
+        &content.operations,
+        &fonts,
+        &nested_xobjects,
+        form_resources.as_ref(),
+        true,
+        depth + 1,
+        budget,
+        &mut form_state,
+        out,
+    );
 }
 
 fn shown_bytes(op: &Operation) -> Vec<u8> {
@@ -1262,17 +1929,59 @@ fn shown_bytes(op: &Operation) -> Vec<u8> {
     }
 }
 
-fn shown_advance(op: &Operation, font_size: f64) -> f64 {
-    let bytes = shown_bytes(op);
-    let mut advance = bytes.len() as f64 * font_size * ADVANCE_ESTIMATE;
+/// `TJ` number displacements of an operator: (byte offset,
+/// text-space displacement in points) in show order.
+fn tj_displacements(op: &Operation, font_size: f64) -> Vec<(usize, f64)> {
+    let mut out = Vec::new();
+    if op.operator != "TJ" {
+        return out;
+    }
+    let Some(Object::Array(parts)) = op.operands.first() else {
+        return out;
+    };
+    let mut offset = 0usize;
+    for part in parts {
+        match part {
+            Object::String(bytes, _) => offset += bytes.len(),
+            Object::Integer(_) | Object::Real(_) => {
+                out.push((offset, -num(part) / 1000.0 * font_size));
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+fn shown_advance(
+    op: &Operation,
+    font_size: f64,
+    widths: &FontWidths,
+    char_space: f64,
+    word_space: f64,
+) -> f64 {
+    let mut advance = 0.0;
     if op.operator == "TJ" {
         if let Some(Object::Array(parts)) = op.operands.first() {
             for part in parts {
-                if let Object::Integer(v) = part {
-                    advance -= (*v as f64 / 1000.0) * font_size;
+                match part {
+                    Object::String(bytes, _) => {
+                        for &b in bytes {
+                            advance += byte_advance_text_space(
+                                b, widths, font_size, char_space, word_space,
+                            );
+                        }
+                    }
+                    Object::Integer(_) | Object::Real(_) => {
+                        advance -= num(part) / 1000.0 * font_size;
+                    }
+                    _ => {}
                 }
             }
+            return advance;
         }
+    }
+    for b in shown_bytes(op) {
+        advance += byte_advance_text_space(b, widths, font_size, char_space, word_space);
     }
     advance
 }
@@ -1282,16 +1991,18 @@ fn record_shown(
     stream: usize,
     op_index: usize,
     op: &Operation,
-    tm: &Matrix,
-    ctm: &Matrix,
-    font_size: f64,
+    state: &ScanState,
+    in_form: bool,
+    fonts: &HashMap<Vec<u8>, FontWidths>,
 ) {
     let bytes = shown_bytes(op);
     if bytes.is_empty() {
         return;
     }
-    let (ox, oy) = apply(tm, 0.0, 0.0);
-    let origin = apply(ctm, ox, oy);
+    let (ox, oy) = apply(&state.tm, 0.0, 0.0);
+    let origin = apply(&state.ctm, ox, oy);
+    let ctm = &state.ctm;
+    let tm = &state.tm;
     // Effective linear part: CTM ∘ Tm (same composition as the origin).
     let linear = [
         ctm[0] * tm[0] + ctm[2] * tm[1],
@@ -1304,14 +2015,26 @@ fn record_shown(
         op_index,
         bytes,
         origin,
-        font_size,
+        font_size: state.font_size,
         linear,
+        in_form,
+        widths: state.widths(fonts),
+        char_space: state.char_space,
+        word_space: state.word_space,
+        tj: tj_displacements(op, state.font_size),
     });
 }
 
-fn advance(tm: &mut Matrix, op: &Operation, font_size: f64) {
-    let adv = shown_advance(op, font_size);
-    *tm = concat(tm, &translate(adv, 0.0));
+fn advance(state: &mut ScanState, op: &Operation, fonts: &HashMap<Vec<u8>, FontWidths>) {
+    let widths = state.widths(fonts);
+    let adv = shown_advance(
+        op,
+        state.font_size,
+        &widths,
+        state.char_space,
+        state.word_space,
+    );
+    state.tm = concat(&state.tm, &translate(adv, 0.0));
 }
 
 #[cfg(test)]
@@ -1911,12 +2634,14 @@ mod tests {
                 replace_text(&src, &out, &[rule("DRAFT", "FINAL")], None).expect("replace");
             assert_eq!(report.replaced.len(), 1, "{tag}: {report:?}");
             let (x, y) = tm_before_text(&out, b"FINAL");
-            // "DRAFT" starts after "Status: " (8 chars at the core
-            // 0.55*14 estimate = 61.6pt) from the line start at PDF
-            // x=122, so the replacement Tm x is 183.6, baseline 752.
+            // "DRAFT" starts after "Status: " at its real Helvetica
+            // width (8 glyphs = 3391 thousandths * 14pt = 47.474pt)
+            // from the line start at PDF x=122, so the replacement
+            // Tm x is 169.474, baseline 752. (The old 0.55em estimate
+            // placed it at 183.6, over the following text.)
             assert!(
-                (x - 183.6).abs() < 0.5 && (y - 752.0).abs() < 0.5,
-                "{tag}: replacement Tm must map to DRAFT start (183.6, 752), got ({x}, {y})"
+                (x - 169.474).abs() < 0.5 && (y - 752.0).abs() < 0.5,
+                "{tag}: replacement Tm must map to DRAFT start (169.474, 752), got ({x}, {y})"
             );
             let (ox, oy) = tm_before_text(&out, b"Status:");
             assert!(
@@ -1931,6 +2656,330 @@ mod tests {
             let _ = std::fs::remove_file(&src);
             let _ = std::fs::remove_file(&out);
         }
+    }
+
+    fn paint_rects(path: &Path) -> Vec<[f64; 4]> {
+        let bytes = all_page_content(path);
+        let parsed = Content::decode_strict(&bytes).expect("decode output content");
+        let mut rects = Vec::new();
+        for op in &parsed.operations {
+            if op.operator == "re" && op.operands.len() >= 4 {
+                rects.push([
+                    num(&op.operands[0]),
+                    num(&op.operands[1]),
+                    num(&op.operands[2]),
+                    num(&op.operands[3]),
+                ]);
+            }
+        }
+        rects
+    }
+
+    #[test]
+    fn n3_rect_and_text_origin_use_real_helvetica_widths() {
+        // N3: the painted rect and the drawn FINAL must sit at the
+        // REAL Helvetica advance positions, not the core 0.55em
+        // estimate. Hand-computed (1000ths em, origin x=72):
+        //  - "Status: " (14pt) = 3391 -> x=119.474; DRAFT = 3333 ->
+        //    width 46.662 (estimate would paint 133.6..172.1).
+        //  - "Please find the attached invoice " (12pt) = 14397 ->
+        //    x=244.764; DRAFT width 39.996 (estimate: 289.8..322.8).
+        let cases: [(&str, i64, f64, f64); 2] = [
+            ("Status: DRAFT version 2", 14, 119.474, 46.662),
+            (
+                "Please find the attached invoice DRAFT for final review",
+                12,
+                244.764,
+                39.996,
+            ),
+        ];
+        for (line, size, exp_x, exp_w) in cases {
+            let content = format!("BT /F1 {size} Tf 1 0 0 1 72 652 Tm ({line}) Tj ET\n");
+            let src = write_pdf("n3-src", &build_custom_pdf(content.as_bytes(), None, false));
+            assert!(extracted(&src).contains("DRAFT"), "fixture: {line}");
+            let out = temp_path("n3-out");
+            let report =
+                replace_text(&src, &out, &[rule("DRAFT", "FINAL")], None).expect("replace");
+            assert_eq!(report.replaced.len(), 1, "{line}: {report:?}");
+            assert!(report.skipped.is_empty(), "{line}: {report:?}");
+            let rects = paint_rects(&out);
+            assert_eq!(rects.len(), 1, "{line}: paint rects {rects:?}");
+            let [rx, ry, rw, rh] = rects[0];
+            assert!(
+                (rx - exp_x).abs() < 0.6 && (rw - exp_w).abs() < 0.6,
+                "{line}: rect x/w must be real-width ({exp_x}, {exp_w}), got ({rx}, {rw})"
+            );
+            assert!(
+                (ry - 652.0).abs() < 0.6 && (rh - size as f64).abs() < 0.6,
+                "{line}: rect y/h must be (652, {size}), got ({ry}, {rh})"
+            );
+            let (tx, ty) = tm_before_text(&out, b"FINAL");
+            assert!(
+                (tx - exp_x).abs() < 0.6 && (ty - 652.0).abs() < 0.6,
+                "{line}: FINAL Tm must be ({exp_x}, 652), got ({tx}, {ty})"
+            );
+            let text = extracted(&out);
+            assert!(text.contains("FINAL"), "{line}: {text}");
+            assert!(!text.contains("DRAFT"), "{line}: {text}");
+            let _ = std::fs::remove_file(&src);
+            let _ = std::fs::remove_file(&out);
+        }
+    }
+
+    fn build_pdf_with_font(content: &[u8], base_font: &[u8], widths: Option<Vec<i64>>) -> Vec<u8> {
+        let mut doc = lopdf::Document::with_version("1.7");
+        let mut font = lopdf::Dictionary::new();
+        font.set("Type", Object::Name(b"Font".to_vec()));
+        font.set("Subtype", Object::Name(b"Type1".to_vec()));
+        font.set("BaseFont", Object::Name(base_font.to_vec()));
+        if let Some(w) = widths {
+            font.set("FirstChar", Object::Integer(32));
+            font.set("LastChar", Object::Integer(32 + w.len() as i64 - 1));
+            font.set(
+                "Widths",
+                Object::Array(w.iter().map(|v| Object::Integer(*v)).collect()),
+            );
+        }
+        let font_id = doc.add_object(Object::Dictionary(font));
+        let mut font_map = lopdf::Dictionary::new();
+        font_map.set("F1", Object::Reference(font_id));
+        let mut resources = lopdf::Dictionary::new();
+        resources.set("Font", Object::Dictionary(font_map));
+        let content_id = doc.add_object(Object::Stream(lopdf::Stream::new(
+            lopdf::Dictionary::new(),
+            content.to_vec(),
+        )));
+        let mut pages_node = lopdf::Dictionary::new();
+        pages_node.set("Type", Object::Name(b"Pages".to_vec()));
+        pages_node.set("Count", Object::Integer(1));
+        let pages_id = doc.add_object(Object::Dictionary(pages_node));
+        let mut page = lopdf::Dictionary::new();
+        page.set("Type", Object::Name(b"Page".to_vec()));
+        page.set("Parent", Object::Reference(pages_id));
+        page.set("Contents", Object::Reference(content_id));
+        page.set("Resources", Object::Dictionary(resources));
+        page.set(
+            "MediaBox",
+            Object::Array(vec![
+                Object::Integer(0),
+                Object::Integer(0),
+                Object::Integer(612),
+                Object::Integer(792),
+            ]),
+        );
+        let page_id = doc.add_object(Object::Dictionary(page));
+        if let Ok(Object::Dictionary(node)) = doc.get_object_mut(pages_id) {
+            node.set("Kids", Object::Array(vec![Object::Reference(page_id)]));
+        }
+        let mut catalog = lopdf::Dictionary::new();
+        catalog.set("Type", Object::Name(b"Catalog".to_vec()));
+        catalog.set("Pages", Object::Reference(pages_id));
+        let catalog_id = doc.add_object(Object::Dictionary(catalog));
+        doc.trailer.set("Root", Object::Reference(catalog_id));
+        let mut buf = Vec::new();
+        doc.save_to(&mut buf).expect("build font-variant pdf");
+        buf
+    }
+
+    #[test]
+    fn n3_custom_font_widths_drive_rect_and_origin() {
+        // N3 /Widths + Courier family: every glyph 300 thousandths
+        // here, so at 14pt "Status: " = 8*300*14/1000 = 33.6 ->
+        // x=105.6 and DRAFT width = 21.0. A Helvetica-only width
+        // table (or the 0.55 estimate) puts both elsewhere.
+        let content = b"BT /F1 14 Tf 1 0 0 1 72 652 Tm (Status: DRAFT version 2) Tj ET\n";
+        let widths: Vec<i64> = (32..=126).map(|_| 300).collect();
+        let src = write_pdf(
+            "n3w-src",
+            &build_pdf_with_font(content, b"Helvetica", Some(widths)),
+        );
+        assert!(extracted(&src).contains("DRAFT"));
+        let out = temp_path("n3w-out");
+        let report = replace_text(&src, &out, &[rule("DRAFT", "FINAL")], None).expect("replace");
+        assert_eq!(report.replaced.len(), 1, "{report:?}");
+        let rects = paint_rects(&out);
+        assert_eq!(rects.len(), 1, "rects {rects:?}");
+        assert!(
+            (rects[0][0] - 105.6).abs() < 0.6 && (rects[0][2] - 21.0).abs() < 0.6,
+            "rect must use the font /Widths (105.6, 21.0), got {:?}",
+            rects[0]
+        );
+        let (tx, ty) = tm_before_text(&out, b"FINAL");
+        assert!(
+            (tx - 105.6).abs() < 0.6 && (ty - 652.0).abs() < 0.6,
+            "FINAL Tm must use /Widths origin (105.6, 652), got ({tx}, {ty})"
+        );
+        let _ = std::fs::remove_file(&src);
+        let _ = std::fs::remove_file(&out);
+    }
+
+    #[test]
+    fn n3_courier_family_and_tc_use_real_advances() {
+        // Courier (no /Widths): every glyph 600 thousandths, so at
+        // 14pt "Status: " = 67.2 -> x=139.2, DRAFT width 42.0.
+        let content = b"BT /F1 14 Tf 1 0 0 1 72 652 Tm (Status: DRAFT version 2) Tj ET\n";
+        let src = write_pdf(
+            "n3courier-src",
+            &build_pdf_with_font(content, b"Courier", None),
+        );
+        assert!(extracted(&src).contains("DRAFT"));
+        let out = temp_path("n3courier-out");
+        let report = replace_text(&src, &out, &[rule("DRAFT", "FINAL")], None).expect("replace");
+        assert_eq!(report.replaced.len(), 1, "{report:?}");
+        let rects = paint_rects(&out);
+        assert_eq!(rects.len(), 1, "rects {rects:?}");
+        assert!(
+            (rects[0][0] - 139.2).abs() < 0.6 && (rects[0][2] - 42.0).abs() < 0.6,
+            "Courier rect must be (139.2, 42.0), got {:?}",
+            rects[0]
+        );
+
+        // Tc=2 on Helvetica: prefix advance gains 2pt per glyph ->
+        // x = 72 + 47.474 + 16 = 135.474; DRAFT width gains 10 ->
+        // 56.662, and the TJ adjustment must carry the same Tc on
+        // the removed glyphs: -(3333 + 10/14*1000) = -4047.
+        let content_tc = b"BT /F1 14 Tf 2 Tc 1 0 0 1 72 652 Tm (Status: DRAFT version 2) Tj ET\n";
+        let src = write_pdf("n3tc-src", &build_custom_pdf(content_tc, None, false));
+        assert!(extracted(&src).contains("DRAFT"));
+        let out = temp_path("n3tc-out");
+        let report = replace_text(&src, &out, &[rule("DRAFT", "FINAL")], None).expect("replace");
+        assert_eq!(report.replaced.len(), 1, "{report:?}");
+        let rects = paint_rects(&out);
+        assert_eq!(rects.len(), 1, "rects {rects:?}");
+        assert!(
+            (rects[0][0] - 135.474).abs() < 0.6 && (rects[0][2] - 56.662).abs() < 0.6,
+            "Tc rect must be (135.474, 56.662), got {:?}",
+            rects[0]
+        );
+        let (tx, _ty) = tm_before_text(&out, b"FINAL");
+        assert!(
+            (tx - 135.474).abs() < 0.6,
+            "FINAL Tm x must include Tc prefix, got {tx}"
+        );
+        let bytes = all_page_content(&out);
+        let parsed = Content::decode_strict(&bytes).expect("decode output content");
+        let mut adj_found = false;
+        for op in &parsed.operations {
+            if op.operator == "TJ" && shown_bytes(op).windows(7).any(|w| w == b"version") {
+                if let Some(Object::Array(parts)) = op.operands.first() {
+                    adj_found = parts.iter().any(|p| matches!(p, Object::Integer(-4047)));
+                }
+            }
+        }
+        assert!(adj_found, "TJ adjustment must include Tc (-4047)");
+        let _ = std::fs::remove_file(&src);
+        let _ = std::fs::remove_file(&out);
+    }
+
+    #[test]
+    fn n4_form_match_is_refused_page_match_is_replaced() {
+        // N4: a Form XObject drawn first shows (DRAFT) at baseline
+        // 640; the page content shows (DRAFT) at 654.4, same x, 12pt.
+        // Core extracts both. The form candidate must NOT claim the
+        // page operator: the page text is replaced (FINAL at the
+        // page baseline), the form text is reported skipped and
+        // stays extractable exactly once.
+        let mut doc = lopdf::Document::with_version("1.7");
+        let mut font = lopdf::Dictionary::new();
+        font.set("Type", Object::Name(b"Font".to_vec()));
+        font.set("Subtype", Object::Name(b"Type1".to_vec()));
+        font.set("BaseFont", Object::Name(b"Helvetica".to_vec()));
+        let font_id = doc.add_object(Object::Dictionary(font));
+        let mut form_font_map = lopdf::Dictionary::new();
+        form_font_map.set("F1", Object::Reference(font_id));
+        let mut form_resources = lopdf::Dictionary::new();
+        form_resources.set("Font", Object::Dictionary(form_font_map));
+        let mut form_dict = lopdf::Dictionary::new();
+        form_dict.set("Type", Object::Name(b"XObject".to_vec()));
+        form_dict.set("Subtype", Object::Name(b"Form".to_vec()));
+        form_dict.set(
+            "BBox",
+            Object::Array(vec![
+                Object::Integer(0),
+                Object::Integer(0),
+                Object::Integer(612),
+                Object::Integer(792),
+            ]),
+        );
+        form_dict.set("Resources", Object::Dictionary(form_resources));
+        let form_id = doc.add_object(Object::Stream(lopdf::Stream::new(
+            form_dict,
+            b"BT /F1 12 Tf 1 0 0 1 72 640 Tm (DRAFT) Tj ET\n".to_vec(),
+        )));
+        let mut font_map = lopdf::Dictionary::new();
+        font_map.set("F1", Object::Reference(font_id));
+        let mut xobject_map = lopdf::Dictionary::new();
+        xobject_map.set("Fm1", Object::Reference(form_id));
+        let mut resources = lopdf::Dictionary::new();
+        resources.set("Font", Object::Dictionary(font_map));
+        resources.set("XObject", Object::Dictionary(xobject_map));
+        let content_id = doc.add_object(Object::Stream(lopdf::Stream::new(
+            lopdf::Dictionary::new(),
+            b"q /Fm1 Do Q\nBT /F1 12 Tf 1 0 0 1 72 654.4 Tm (DRAFT) Tj ET\n".to_vec(),
+        )));
+        let mut pages_node = lopdf::Dictionary::new();
+        pages_node.set("Type", Object::Name(b"Pages".to_vec()));
+        pages_node.set("Count", Object::Integer(1));
+        let pages_id = doc.add_object(Object::Dictionary(pages_node));
+        let mut page = lopdf::Dictionary::new();
+        page.set("Type", Object::Name(b"Page".to_vec()));
+        page.set("Parent", Object::Reference(pages_id));
+        page.set("Contents", Object::Reference(content_id));
+        page.set("Resources", Object::Dictionary(resources));
+        page.set(
+            "MediaBox",
+            Object::Array(vec![
+                Object::Integer(0),
+                Object::Integer(0),
+                Object::Integer(612),
+                Object::Integer(792),
+            ]),
+        );
+        let page_id = doc.add_object(Object::Dictionary(page));
+        if let Ok(Object::Dictionary(node)) = doc.get_object_mut(pages_id) {
+            node.set("Kids", Object::Array(vec![Object::Reference(page_id)]));
+        }
+        let mut catalog = lopdf::Dictionary::new();
+        catalog.set("Type", Object::Name(b"Catalog".to_vec()));
+        catalog.set("Pages", Object::Reference(pages_id));
+        let catalog_id = doc.add_object(Object::Dictionary(catalog));
+        doc.trailer.set("Root", Object::Reference(catalog_id));
+        let mut buf = Vec::new();
+        doc.save_to(&mut buf).expect("build form fixture");
+        let src = write_pdf("n4-src", &buf);
+        let before = span_texts(&src);
+        assert_eq!(before.len(), 2, "fixture spans: {before:?}");
+        assert!(before.iter().all(|s| s.contains("DRAFT")), "{before:?}");
+
+        let out = temp_path("n4-out");
+        let report = replace_text(&src, &out, &[rule("DRAFT", "FINAL")], None).expect("replace");
+        assert_eq!(report.replaced.len(), 1, "only the page DRAFT: {report:?}");
+        // Page baseline 654.4 in a 792-high box -> tl y1 = 137.6.
+        assert!(
+            (report.replaced[0].bbox[3] - 137.6).abs() < 1.0,
+            "replaced bbox must be the page line (tl y1 137.6), got {:?}",
+            report.replaced[0].bbox
+        );
+        assert_eq!(report.skipped.len(), 1, "{report:?}");
+        assert!(
+            report.skipped[0].reason.contains("Form XObject"),
+            "form match must be refused as form-resident, got: {}",
+            report.skipped[0].reason
+        );
+        let (tx, ty) = tm_before_text(&out, b"FINAL");
+        assert!(
+            (tx - 72.0).abs() < 0.6 && (ty - 654.4).abs() < 0.6,
+            "FINAL must be drawn at the page baseline (72, 654.4), got ({tx}, {ty})"
+        );
+        let text = extracted(&out);
+        assert!(text.contains("FINAL"), "{text}");
+        assert_eq!(
+            text.matches("DRAFT").count(),
+            1,
+            "only the form DRAFT may remain extractable: {text}"
+        );
+        let _ = std::fs::remove_file(&src);
+        let _ = std::fs::remove_file(&out);
     }
 
     #[test]
