@@ -43,6 +43,11 @@ MCP: `parse_pdf` gains an `ocr` property (`"none"` | `"tesseract"`).
 Limits: tesseract output is plain text only (no layout/heading recovery
 from OCR), and only installed language packs work (non-`eng` needs the
 corresponding `-l` language pack installed, e.g. `tesseract-ocr-deu`).
+The published Docker image (see `Dockerfile`) ships neither
+`tesseract` nor poppler (`pdftoppm`), so `--ocr tesseract` and
+`--canvas-source auto` do not work inside the container — install
+those tools on the host, or use an HTTP VLM endpoint from the
+container instead.
 
 Precedence and failure behaviour:
 

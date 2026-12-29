@@ -62,6 +62,126 @@ def test_to_markdown():
     assert "| Milk | 2 | 3.10 |" in md
 
 
+def test_to_markdown_invalid_ocr_env_raises():
+    import razorpdf
+
+    previous = os.environ.get("RAZORPDF_OCR")
+    os.environ["RAZORPDF_OCR"] = "tessearct"
+    try:
+        razorpdf.to_markdown(fixture("bordered_table"))
+    except ValueError as exc:
+        message = str(exc)
+        assert "RAZORPDF_OCR" in message, message
+        assert "tessearct" in message, message
+        assert "'none'" in message and "'tesseract'" in message, message
+    else:
+        raise AssertionError("expected ValueError for invalid RAZORPDF_OCR")
+    finally:
+        if previous is None:
+            os.environ.pop("RAZORPDF_OCR", None)
+        else:
+            os.environ["RAZORPDF_OCR"] = previous
+
+
+def _neighbour_calls(path):
+    import razorpdf
+
+    return {
+        "search_chunks": lambda: razorpdf.search_chunks(path, "Quarterly"),
+        "extract_schema": lambda: razorpdf.extract_schema(
+            path, '{"type": "object", "properties": {"title": {"type": "string"}}}'
+        ),
+        "diff_pdfs": lambda: razorpdf.diff_pdfs(path, path),
+        "to_columnar_dict": lambda: razorpdf.to_columnar_dict(path),
+        "to_jsonl": lambda: razorpdf.to_jsonl(path),
+    }
+
+
+def _with_ocr_env(value, fn):
+    previous = os.environ.get("RAZORPDF_OCR")
+    os.environ["RAZORPDF_OCR"] = value
+    try:
+        return fn()
+    finally:
+        if previous is None:
+            os.environ.pop("RAZORPDF_OCR", None)
+        else:
+            os.environ["RAZORPDF_OCR"] = previous
+
+
+def test_neighbours_invalid_ocr_env_raises():
+    import razorpdf
+
+    path = fixture("bordered_table")
+    for name, call in _neighbour_calls(path).items():
+        def check(call=call):
+            try:
+                call()
+            except (ValueError, RuntimeError) as exc:
+                message = str(exc)
+                assert "RAZORPDF_OCR" in message, (name, message)
+                assert "tessearct" in message, (name, message)
+                assert "'none'" in message and "'tesseract'" in message, (name, message)
+            else:
+                raise AssertionError(f"{name}: expected error for invalid RAZORPDF_OCR")
+
+        _with_ocr_env("tessearct", check)
+
+    # Empty is invalid too and must not be silently treated as unset.
+    def check_empty():
+        razorpdf.to_jsonl(path)
+
+    try:
+        _with_ocr_env("", check_empty)
+    except (ValueError, RuntimeError) as exc:
+        assert "RAZORPDF_OCR" in str(exc) and "'tesseract'" in str(exc), exc
+    else:
+        raise AssertionError("to_jsonl: expected error for empty RAZORPDF_OCR")
+
+
+def test_neighbours_valid_or_explicit_ocr_env_ok():
+    import razorpdf
+
+    path = fixture("bordered_table")
+    # A valid env value leaves the neighbours untouched.
+    jsonl = _with_ocr_env("none", lambda: razorpdf.to_jsonl(path))
+    assert isinstance(jsonl, str)
+    assert _with_ocr_env(" NONE ", lambda: razorpdf.to_jsonl(path)) == jsonl
+    # An explicit ocr= still wins over an invalid env value.
+    doc = _with_ocr_env(
+        "tessearct",
+        lambda: razorpdf.parse_file(path, ocr="none"),
+    )
+    assert doc["total_pages"] == 1
+
+
+def test_non_utf8_ocr_env_raises():
+    import razorpdf
+
+    if not hasattr(os, "environb"):
+        return
+    previous = os.environb.get(b"RAZORPDF_OCR")
+    os.environb[b"RAZORPDF_OCR"] = b"\xff\xfe"
+    try:
+        for name, call in (
+            ("to_markdown", lambda: razorpdf.to_markdown(fixture("bordered_table"))),
+            ("to_jsonl", lambda: razorpdf.to_jsonl(fixture("bordered_table"))),
+        ):
+            try:
+                call()
+            except (ValueError, RuntimeError) as exc:
+                message = str(exc)
+                assert "RAZORPDF_OCR" in message, (name, message)
+                assert "'none'" in message and "'tesseract'" in message, (name, message)
+            else:
+                raise AssertionError(f"{name}: expected error for non-UTF8 RAZORPDF_OCR")
+    finally:
+        if previous is None:
+            os.environb.pop(b"RAZORPDF_OCR", None)
+        else:
+            os.environb[b"RAZORPDF_OCR"] = previous
+
+
 def test_messy_without_vlm_keeps_raw_text():
     import razorpdf
 
@@ -111,6 +231,10 @@ def main():
     tests = [
         test_parse_file_shape,
         test_to_markdown,
+        test_to_markdown_invalid_ocr_env_raises,
+        test_neighbours_invalid_ocr_env_raises,
+        test_neighbours_valid_or_explicit_ocr_env_ok,
+        test_non_utf8_ocr_env_raises,
         test_messy_without_vlm_keeps_raw_text,
         test_missing_file_raises,
         test_canvas_source_kwarg,

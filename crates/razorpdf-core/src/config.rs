@@ -32,6 +32,12 @@ pub struct ParserConfig {
 
 impl Default for ParserConfig {
     fn default() -> Self {
+        Self::build(VlmConfig::default())
+    }
+}
+
+impl ParserConfig {
+    fn build(vlm: VlmConfig) -> Self {
         Self {
             xy_bin_pt: 2.0,
             xy_tau_y_mult: 1.2,
@@ -42,8 +48,17 @@ impl Default for ParserConfig {
             vlm_region_pad_pt: 8.0,
             enable_cross_page_stitching: true,
             max_chunk_tokens: 512,
-            vlm: VlmConfig::default(),
+            vlm,
         }
+    }
+
+    /// Fallible default: like [`Default`], but surfaces an invalid
+    /// `RAZORPDF_OCR` env value as an error naming the accepted values
+    /// (`'tesseract'` or `'none'`) instead of silently falling back to
+    /// [`OcrMode::None`]. Entry points that consume the environment
+    /// should prefer this (or [`OcrMode::resolve`]) over `default()`.
+    pub fn try_default() -> Result<Self, String> {
+        Ok(Self::build(VlmConfig::try_default()?))
     }
 }
 
@@ -82,8 +97,14 @@ impl OcrMode {
         match explicit {
             Some(value) => Self::parse(value),
             None => match std::env::var("RAZORPDF_OCR") {
-                Ok(value) => Self::parse(&value),
-                Err(_) => Ok(Self::None),
+                Ok(value) => Self::parse(&value).map_err(|_| {
+                    format!("invalid RAZORPDF_OCR value '{value}': expected 'tesseract' or 'none'")
+                }),
+                Err(std::env::VarError::NotPresent) => Ok(Self::None),
+                Err(std::env::VarError::NotUnicode(_)) => Err(
+                    "invalid RAZORPDF_OCR value: not valid UTF-8: expected 'tesseract' or 'none'"
+                        .to_string(),
+                ),
             },
         }
     }
@@ -146,6 +167,16 @@ pub fn openai_base_url_endpoint() -> Option<String> {
 
 impl Default for VlmConfig {
     fn default() -> Self {
+        // `Default` cannot fail, so an invalid `RAZORPDF_OCR` falls back
+        // to `None` here; entry points that consume the environment
+        // call `OcrMode::resolve` / `VlmConfig::try_default` and
+        // surface the error instead of silently ignoring the value.
+        Self::build(OcrMode::resolve(None).unwrap_or(OcrMode::None))
+    }
+}
+
+impl VlmConfig {
+    fn build(ocr: OcrMode) -> Self {
         Self {
             url: std::env::var("RAZORPDF_VLM_URL")
                 .ok()
@@ -161,9 +192,7 @@ impl Default for VlmConfig {
             canvas_source: CanvasSource::Synthetic,
             enable_vlm_cache: true,
             cache_dir: None,
-            // Invalid env values fall back to None here; entry points
-            // (CLI/MCP/Python) call `OcrMode::resolve` and surface them.
-            ocr: OcrMode::resolve(None).unwrap_or(OcrMode::None),
+            ocr,
             ocr_binary: std::env::var("RAZORPDF_TESSERACT_PATH")
                 .ok()
                 .filter(|v| !v.trim().is_empty())
@@ -172,6 +201,71 @@ impl Default for VlmConfig {
                 .ok()
                 .filter(|v| !v.trim().is_empty())
                 .unwrap_or_else(|| "eng".to_string()),
+        }
+    }
+
+    /// Fallible default: like [`Default`], but an invalid
+    /// `RAZORPDF_OCR` env value is an error naming the accepted values
+    /// (`'tesseract'` or `'none'`) rather than a silent [`OcrMode::None`]
+    /// fallback.
+    pub fn try_default() -> Result<Self, String> {
+        Ok(Self::build(OcrMode::resolve(None)?))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // One sequential test for all env-mutating cases: parallel test
+    // threads must never set/remove `RAZORPDF_OCR` concurrently.
+    #[test]
+    fn razorpdf_ocr_env_validation() {
+        std::env::set_var("RAZORPDF_OCR", "tessearct");
+        let err = OcrMode::resolve(None).expect_err("invalid env value must error");
+        let vlm_err = VlmConfig::try_default().expect_err("invalid env value must error");
+        let parser_err = ParserConfig::try_default().expect_err("invalid env value must error");
+        // An explicit value always wins and never consults the env.
+        let explicit = OcrMode::resolve(Some("none")).expect("explicit wins over env");
+        for err in [&err, &vlm_err, &parser_err] {
+            assert!(err.contains("RAZORPDF_OCR"), "{err}");
+            assert!(err.contains("tessearct"), "{err}");
+            assert!(err.contains("'none'"), "{err}");
+            assert!(err.contains("'tesseract'"), "{err}");
+        }
+        assert_eq!(explicit, OcrMode::None);
+
+        std::env::set_var("RAZORPDF_OCR", "tesseract");
+        let vlm = VlmConfig::try_default().expect("valid env value");
+        let parser = ParserConfig::try_default().expect("valid env value");
+        std::env::remove_var("RAZORPDF_OCR");
+        assert_eq!(vlm.ocr, OcrMode::Tesseract);
+        assert_eq!(parser.vlm.ocr, OcrMode::Tesseract);
+        // Non-OCR defaults are unchanged by the fallible constructor.
+        assert_eq!(parser.max_chunk_tokens, 512);
+
+        // A non-UTF8 env value is not "unset": it must error too.
+        #[cfg(unix)]
+        {
+            use std::ffi::OsString;
+            use std::os::unix::ffi::OsStringExt;
+
+            std::env::set_var("RAZORPDF_OCR", OsString::from_vec(vec![0xff, 0xfe]));
+            let err = OcrMode::resolve(None).expect_err("non-UTF8 env value must error");
+            let vlm_err = VlmConfig::try_default().expect_err("non-UTF8 env value must error");
+            let parser_err =
+                ParserConfig::try_default().expect_err("non-UTF8 env value must error");
+            for err in [&err, &vlm_err, &parser_err] {
+                assert!(err.contains("RAZORPDF_OCR"), "{err}");
+                assert!(err.contains("UTF-8"), "{err}");
+                assert!(err.contains("'none'"), "{err}");
+                assert!(err.contains("'tesseract'"), "{err}");
+            }
+            std::env::remove_var("RAZORPDF_OCR");
+            assert_eq!(
+                OcrMode::resolve(None).expect("unset env value"),
+                OcrMode::None
+            );
         }
     }
 }
