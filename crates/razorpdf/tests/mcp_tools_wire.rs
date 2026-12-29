@@ -1007,3 +1007,27 @@ fn wire_numeric_page_args_scope_edits_and_bad_types_error() {
     let pong = mcp.request("ping", serde_json::json!({}));
     assert_eq!(pong["result"], serde_json::json!({}));
 }
+
+#[test]
+fn wire_rotate_singular_page_key_rotates_only_that_page() {
+    // N11: `{"page": 2}` must rotate ONLY page 2. Pre-fix `tool_rotate_pdf_pages`
+    // read only `pages`, so the singular key was ignored and the report was
+    // `pages: [1, 2]` (every page rotated) instead of `[2]`.
+    let src = fixture_pdf(
+        "wire-rotate-page-src",
+        razorpdf_core::test_fixtures::split_paragraph_pdf(),
+    );
+    let rotated = output_pdf("wire-rotate-page-rotated");
+    let mut mcp = McpClient::spawn();
+    let out = mcp.call_tool(
+        "rotate_pdf_pages",
+        serde_json::json!({
+            "path": src, "output": rotated, "degrees": 90, "page": 2
+        }),
+    );
+    assert!(!is_tool_error(&out), "{}", tool_text(&out));
+    let parsed: serde_json::Value = serde_json::from_str(tool_text(&out)).expect("json");
+    assert_eq!(parsed["pages"], serde_json::json!([2]), "{parsed}");
+    assert_eq!(parsed["page_count"], 2, "{parsed}");
+    assert_eq!(parsed["degrees"], 90, "{parsed}");
+}
