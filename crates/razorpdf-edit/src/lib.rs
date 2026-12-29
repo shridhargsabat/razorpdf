@@ -708,12 +708,23 @@ fn field_subtree_survives(
     survives
 }
 
+/// Referenced ids in a page's `/Annots` array (inline or indirect).
+fn page_annot_refs(doc: &Document, page_id: ObjectId) -> Vec<ObjectId> {
+    match doc
+        .get_dictionary(page_id)
+        .and_then(|dict| dict.get(b"Annots"))
+    {
+        Ok(annots) => resolved_ref_array(doc, annots),
+        Err(_) => Vec::new(),
+    }
+}
+
 /// After rebuilding the kept page tree in [`split`], make sure nothing in
 /// the document can still reach a removed page: drop catalog entries that
 /// may point at removed pages (`/StructTreeRoot`, `/OpenAction`, `/Dests`,
 /// plus the outline/`/Names` handling of [`strip_outlines`]), scrub every
 /// remaining reference to a removed page (including AcroForm fields and
-/// widget annotations whose `/P` is a removed page, which are removed
+/// widget annotations anchored to a removed page, which are removed
 /// wholesale so their appearance streams are pruned too), and drop an
 /// `/AcroForm` left with no fields. The caller prunes unreachable objects,
 /// which then removes the removed pages and their content.
@@ -722,11 +733,29 @@ fn strip_split_leftovers(doc: &mut Document, removed_pages: &HashSet<ObjectId>) 
     if removed_pages.is_empty() {
         return;
     }
-    // Fields/widgets anchored to a removed page (`/P` -> removed page) are
-    // removed as objects, not just unlinked: filtering them out of
-    // `/Fields`, `/Kids` and `/Annots` arrays makes them (and their
-    // appearance streams) unreachable for the caller's prune.
+    // Fields/widgets anchored to a removed page are removed as objects,
+    // not just unlinked: filtering them out of `/Fields`, `/Kids` and
+    // `/Annots` arrays makes them (and their appearance streams)
+    // unreachable for the caller's prune. The primary anchor is the
+    // page's `/Annots` list — widget annotations do not always carry
+    // `/P` — minus anything a KEPT page lists in its `/Annots` (a stale
+    // `/P` on a kept page's widget must not delete it). `/P` pointing at
+    // a removed page is only a fallback for objects no kept page lists.
+    let kept_annots: HashSet<ObjectId> = doc
+        .get_pages()
+        .values()
+        .copied()
+        .filter(|id| !removed_pages.contains(id))
+        .flat_map(|page_id| page_annot_refs(doc, page_id))
+        .collect();
     let mut removed: HashSet<ObjectId> = removed_pages.clone();
+    for page_id in removed_pages {
+        for annot_id in page_annot_refs(doc, *page_id) {
+            if !kept_annots.contains(&annot_id) {
+                removed.insert(annot_id);
+            }
+        }
+    }
     for (id, obj) in &doc.objects {
         let dict = match obj {
             Object::Dictionary(dict) => Some(dict),
@@ -735,7 +764,7 @@ fn strip_split_leftovers(doc: &mut Document, removed_pages: &HashSet<ObjectId>) 
         };
         if let Some(dict) = dict {
             if let Ok(page_ref) = dict.get(b"P").and_then(Object::as_reference) {
-                if removed_pages.contains(&page_ref) {
+                if removed_pages.contains(&page_ref) && !kept_annots.contains(id) {
                     removed.insert(*id);
                 }
             }
@@ -914,6 +943,298 @@ pub(crate) fn materialise_inherited_page_attrs(doc: &mut Document, page_id: Obje
     }
 }
 
+/// Maximum number of content/form/annotation-appearance streams parsed
+/// while computing the XObject names one kept page uses (N2). Countable
+/// bound over untrusted input, like [`MAX_EXPANDED_CONTENT_REFS`].
+const MAX_XOBJECT_STREAM_VISITS: usize = 10_000;
+
+/// A stream's own `/Resources` (resolved), else `fallback` (the page's).
+fn stream_resources(doc: &Document, stream: &lopdf::Stream, fallback: &Dictionary) -> Dictionary {
+    stream
+        .dict
+        .get(b"Resources")
+        .ok()
+        .and_then(|res| resolve_dict(doc, res))
+        .unwrap_or_else(|| fallback.clone())
+}
+
+/// Collect every stream reachable under an annotation `/AP` value
+/// (appearance dicts nest states; streams can be inline or indirect).
+/// Depth- and count-bounded over untrusted input.
+fn collect_ap_streams(
+    doc: &Document,
+    obj: &Object,
+    out: &mut Vec<(lopdf::Stream, Option<ObjectId>)>,
+    depth: usize,
+    remaining: &mut usize,
+) -> Result<(), EditError> {
+    if depth > MAX_OBJECT_DEPTH {
+        return Ok(());
+    }
+    if *remaining == 0 {
+        return Err(EditError::ContentExpansionTooLarge {
+            limit: MAX_XOBJECT_STREAM_VISITS,
+        });
+    }
+    *remaining -= 1;
+    match obj {
+        Object::Reference(id) => match doc.get_object(*id) {
+            Ok(Object::Stream(stream)) => {
+                out.push((stream.clone(), Some(*id)));
+                Ok(())
+            }
+            Ok(other) => {
+                let other = other.clone();
+                collect_ap_streams(doc, &other, out, depth + 1, remaining)
+            }
+            Err(_) => Ok(()),
+        },
+        Object::Stream(stream) => {
+            out.push((stream.clone(), None));
+            Ok(())
+        }
+        Object::Dictionary(dict) => {
+            let values: Vec<Object> = dict.iter().map(|(_, v)| v.clone()).collect();
+            for value in &values {
+                collect_ap_streams(doc, value, out, depth + 1, remaining)?;
+            }
+            Ok(())
+        }
+        Object::Array(items) => {
+            let items = items.clone();
+            for item in &items {
+                collect_ap_streams(doc, item, out, depth + 1, remaining)?;
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+/// XObject names actually drawn by one page: every `Do` operand in the
+/// page content, recursing into form XObjects (resolved against each
+/// form's own `/Resources`), plus `Do`s in the page's annotation
+/// appearance (`/AP`) streams. A page is visit-once per stream id, so
+/// cyclic forms terminate; a stream that cannot be decompressed or
+/// strictly parsed is a typed `Parse` error — the caller must not claim
+/// the page's unused XObjects were removed when it cannot know what the
+/// page draws.
+fn used_xobject_names(
+    doc: &mut Document,
+    page_id: ObjectId,
+    path: &Path,
+    page_resources: &Dictionary,
+) -> Result<HashSet<Vec<u8>>, EditError> {
+    let mut worklist: Vec<(lopdf::Stream, Option<ObjectId>, Dictionary)> = Vec::new();
+    // Page content streams (indirect arrays spliced by the bounded
+    // expander; an over-budget page reports the typed budget error).
+    let contents_obj = doc
+        .get_dictionary(page_id)
+        .ok()
+        .and_then(|dict| dict.get(b"Contents").ok().cloned());
+    if let Some(contents) = &contents_obj {
+        let mut refs: Vec<Object> = Vec::new();
+        let mut remaining = MAX_EXPANDED_CONTENT_REFS;
+        expand_content_refs(
+            doc,
+            contents,
+            &mut refs,
+            0,
+            &mut remaining,
+            MAX_EXPANDED_CONTENT_REFS,
+        )?;
+        for reference in refs {
+            let Ok(id) = reference.as_reference() else {
+                continue;
+            };
+            match doc.get_object(id) {
+                Ok(Object::Stream(stream)) => {
+                    worklist.push((stream.clone(), Some(id), page_resources.clone()));
+                }
+                _ => {
+                    return Err(EditError::Parse {
+                        path: path.to_path_buf(),
+                        source: lopdf::Error::ObjectType {
+                            expected: "stream",
+                            found: "non-stream content reference",
+                        },
+                    });
+                }
+            }
+        }
+    }
+    // Annotation appearance streams of this page.
+    let annot_items: Vec<Object> = match doc
+        .get_dictionary(page_id)
+        .and_then(|dict| dict.get(b"Annots"))
+        .ok()
+        .cloned()
+    {
+        Some(Object::Array(items)) => items,
+        Some(Object::Reference(id)) => match doc.get_object(id).cloned() {
+            Ok(Object::Array(items)) => items,
+            Ok(other) => vec![other],
+            Err(_) => Vec::new(),
+        },
+        Some(other) => vec![other],
+        None => Vec::new(),
+    };
+    for item in &annot_items {
+        if let Some(annot) = resolve_dict(doc, item) {
+            if let Ok(ap) = annot.get(b"AP") {
+                let ap = ap.clone();
+                let mut streams: Vec<(lopdf::Stream, Option<ObjectId>)> = Vec::new();
+                let mut remaining = MAX_XOBJECT_STREAM_VISITS;
+                collect_ap_streams(doc, &ap, &mut streams, 0, &mut remaining)?;
+                for (stream, id) in streams {
+                    let context = stream_resources(doc, &stream, page_resources);
+                    worklist.push((stream, id, context));
+                }
+            }
+        }
+    }
+
+    let mut used: HashSet<Vec<u8>> = HashSet::new();
+    let mut visited: HashSet<ObjectId> = HashSet::new();
+    let mut visits = 0usize;
+    while let Some((stream, stream_id, context)) = worklist.pop() {
+        if let Some(id) = stream_id {
+            if !visited.insert(id) {
+                continue;
+            }
+        }
+        visits += 1;
+        if visits > MAX_XOBJECT_STREAM_VISITS {
+            return Err(EditError::ContentExpansionTooLarge {
+                limit: MAX_XOBJECT_STREAM_VISITS,
+            });
+        }
+        let raw = stream
+            .decompressed_content()
+            .map_err(|source| EditError::Parse {
+                path: path.to_path_buf(),
+                source,
+            })?;
+        let content =
+            lopdf::content::Content::decode_strict(&raw).map_err(|source| EditError::Parse {
+                path: path.to_path_buf(),
+                source,
+            })?;
+        let xobjects = context
+            .get(b"XObject")
+            .ok()
+            .and_then(|obj| resolve_dict(doc, obj));
+        for operation in &content.operations {
+            if operation.operator != "Do" {
+                continue;
+            }
+            let Some(name_obj) = operation.operands.first() else {
+                continue;
+            };
+            let Ok(name) = name_obj.as_name() else {
+                continue;
+            };
+            used.insert(name.to_vec());
+            let Some(xobjects) = &xobjects else {
+                continue;
+            };
+            let Ok(entry) = xobjects.get(name) else {
+                continue;
+            };
+            let entry = entry.clone();
+            let (entry_stream, entry_id) = match &entry {
+                Object::Reference(id) => match doc.get_object(*id) {
+                    Ok(Object::Stream(form)) => (form.clone(), Some(*id)),
+                    _ => continue,
+                },
+                Object::Stream(form) => (form.clone(), None),
+                _ => continue,
+            };
+            // Only form XObjects have content to recurse into; images
+            // and PostScript XObjects are drawn, not parsed.
+            let is_form = match entry_stream.dict.get(b"Subtype") {
+                Ok(Object::Name(subtype)) => subtype.as_slice() == b"Form",
+                Ok(Object::Reference(id)) => matches!(
+                    doc.get_object(*id),
+                    Ok(Object::Name(subtype)) if subtype.as_slice() == b"Form"
+                ),
+                Ok(_) => false,
+                Err(_) => true,
+            };
+            if !is_form {
+                continue;
+            }
+            let form_context = stream_resources(doc, &entry_stream, &context);
+            worklist.push((entry_stream, entry_id, form_context));
+        }
+    }
+    Ok(used)
+}
+
+/// Drop `/XObject` entries of one kept page that the page never draws
+/// (content, nested forms and annotation appearances — see
+/// [`used_xobject_names`]). A `/Resources` dict shared with other pages
+/// is cloned (as a fresh object when indirect) before pruning, so other
+/// pages keep their own view; the caller's prune then removes the
+/// dropped scans/forms for good.
+fn prune_unused_page_xobjects(
+    doc: &mut Document,
+    page_id: ObjectId,
+    path: &Path,
+) -> Result<(), EditError> {
+    let resources_obj = match doc.get_dictionary(page_id) {
+        Ok(dict) => dict.get(b"Resources").ok().cloned(),
+        Err(_) => None,
+    };
+    let Some(resources_obj) = resources_obj else {
+        return Ok(());
+    };
+    let Some(resources) = resolve_dict(doc, &resources_obj) else {
+        return Ok(());
+    };
+    let Some(xobject_obj) = resources.get(b"XObject").ok().cloned() else {
+        return Ok(());
+    };
+    let Some(xobjects) = resolve_dict(doc, &xobject_obj) else {
+        return Ok(());
+    };
+    if xobjects.iter().count() == 0 {
+        return Ok(());
+    }
+    let used = used_xobject_names(doc, page_id, path, &resources)?;
+    let mut pruned = xobjects.clone();
+    let mut changed = false;
+    for key in xobjects.iter().map(|(k, _)| k.clone()).collect::<Vec<_>>() {
+        if !used.contains(&key) {
+            pruned.remove(&key);
+            changed = true;
+        }
+    }
+    if !changed {
+        return Ok(());
+    }
+    let mut new_resources = resources.clone();
+    if pruned.iter().count() == 0 {
+        new_resources.remove(b"XObject");
+    } else {
+        new_resources.set("XObject", Object::Dictionary(pruned));
+    }
+    match &resources_obj {
+        Object::Reference(_) => {
+            let new_id = doc.add_object(Object::Dictionary(new_resources));
+            if let Ok(page) = doc.get_dictionary_mut(page_id) {
+                page.set("Resources", Object::Reference(new_id));
+            }
+        }
+        _ => {
+            if let Ok(page) = doc.get_dictionary_mut(page_id) {
+                page.set("Resources", Object::Dictionary(new_resources));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Rebuild a flat page tree whose kids are `ordered_ids` in that exact
 /// order, re-parent every page to it, and point the catalog `/Pages` at it.
 /// Unwanted pages and the old intermediate nodes become unreachable and are
@@ -1019,6 +1340,18 @@ pub fn split(
         .filter(|id| !ordered_ids.contains(id))
         .collect();
     rebuild_page_tree_in_order(&mut doc, input, &ordered_ids)?;
+    // Kept pages must not retain XObjects only removed pages draw,
+    // through a shared `/Resources` dict (or their own): drop every
+    // `/XObject` name the kept page never draws. A page whose content
+    // cannot be parsed fails here with the typed cause instead of
+    // silently keeping the removed pages' scans. Skipped entirely when
+    // nothing was removed (no leak to fix; keep-all splits keep their
+    // previous behaviour for exotic content).
+    if !removed_pages.is_empty() {
+        for page_id in &ordered_ids {
+            prune_unused_page_xobjects(&mut doc, *page_id, input)?;
+        }
+    }
     // Nothing may still reach a removed page (AcroForm fields, struct
     // tree, open action, link destinations, ...); the prune below then
     // drops the removed pages and their content streams for good.
@@ -1347,15 +1680,172 @@ fn expand_content_refs(
     }
 }
 
+/// Count occurrences of `target` references anywhere in the document
+/// graph (all objects), within a countable visit budget; `None` when the
+/// budget is exhausted (callers then treat the stream as unsafe to touch).
+fn count_reference_occurrences(doc: &Document, target: ObjectId) -> Option<usize> {
+    fn walk(
+        obj: &Object,
+        target: ObjectId,
+        depth: usize,
+        remaining: &mut usize,
+        count: &mut usize,
+    ) -> bool {
+        if depth > MAX_OBJECT_DEPTH || *remaining == 0 {
+            return false;
+        }
+        *remaining -= 1;
+        match obj {
+            Object::Reference(id) => {
+                if *id == target {
+                    *count += 1;
+                }
+                true
+            }
+            Object::Array(items) => items
+                .iter()
+                .all(|item| walk(item, target, depth + 1, remaining, count)),
+            Object::Dictionary(dict) => dict
+                .iter()
+                .all(|(_, value)| walk(value, target, depth + 1, remaining, count)),
+            Object::Stream(stream) => stream
+                .dict
+                .iter()
+                .all(|(_, value)| walk(value, target, depth + 1, remaining, count)),
+            _ => true,
+        }
+    }
+    let mut count = 0usize;
+    let mut remaining = MAX_EXPANDED_CONTENT_REFS;
+    for obj in doc.objects.values() {
+        if !walk(obj, target, 0, &mut remaining, &mut count) {
+            return None;
+        }
+    }
+    Some(count)
+}
+
+/// Collect the stream ids a `/Contents` value expands to in `doc`
+/// (read-only: inline streams contribute no id, indirect arrays are
+/// spliced). Returns false when the visit budget is exhausted.
+fn content_stream_refs_counted(
+    doc: &Document,
+    obj: &Object,
+    out: &mut Vec<ObjectId>,
+    depth: usize,
+    remaining: &mut usize,
+) -> bool {
+    if depth > MAX_OBJECT_DEPTH || *remaining == 0 {
+        return false;
+    }
+    *remaining -= 1;
+    match obj {
+        Object::Reference(id) => match doc.get_object(*id) {
+            Ok(Object::Stream(_)) => {
+                out.push(*id);
+                true
+            }
+            Ok(Object::Array(items)) => {
+                let items = items.clone();
+                items
+                    .iter()
+                    .all(|item| content_stream_refs_counted(doc, item, out, depth + 1, remaining))
+            }
+            _ => true,
+        },
+        Object::Array(items) => {
+            let items = items.clone();
+            items
+                .iter()
+                .all(|item| content_stream_refs_counted(doc, item, out, depth + 1, remaining))
+        }
+        _ => true,
+    }
+}
+
+/// Whether rewriting the first/last original streams of `page_id` in
+/// place is provably safe: every candidate stream must (a) have no
+/// filter or a single direct name filter — never an indirect
+/// `/Filter` and never a multi-filter array; (b) have no `/DecodeParms`, or a direct
+/// dictionary one — never an array (lopdf skips the predictor then and
+/// returns garbage); and (c) be referenced ONLY by this page's
+/// `/Contents` — no other page (including via a shared contents array)
+/// and no other object anywhere may reference it, or the rewrite would
+/// silently alter that other user. Anything else uses separate
+/// `q`/`Q` streams around the untouched originals.
+fn wrap_in_place_is_safe(doc: &Document, original: &[Object], page_id: ObjectId) -> bool {
+    let first_id = original.first().and_then(|obj| obj.as_reference().ok());
+    let last_id = original.last().and_then(|obj| obj.as_reference().ok());
+    let (Some(first_id), Some(last_id)) = (first_id, last_id) else {
+        return false;
+    };
+    let mut candidates = vec![first_id];
+    if last_id != first_id {
+        candidates.push(last_id);
+    }
+    for candidate in &candidates {
+        let stream = match doc.get_object(*candidate) {
+            Ok(Object::Stream(stream)) => stream,
+            _ => return false,
+        };
+        match stream.dict.get(b"Filter") {
+            Err(_) => {}
+            Ok(Object::Name(_)) => {}
+            _ => return false,
+        }
+        match stream.dict.get(b"DecodeParms") {
+            Err(_) => {}
+            Ok(Object::Dictionary(_)) => {}
+            _ => return false,
+        }
+        // No other page may draw this stream (shared stream / shared
+        // contents array).
+        let mut remaining = MAX_EXPANDED_CONTENT_REFS;
+        for other_page in doc.get_pages().values() {
+            if *other_page == page_id {
+                continue;
+            }
+            let contents = doc
+                .get_dictionary(*other_page)
+                .ok()
+                .and_then(|dict| dict.get(b"Contents").ok().cloned());
+            if let Some(contents) = &contents {
+                let mut refs: Vec<ObjectId> = Vec::new();
+                if !content_stream_refs_counted(doc, contents, &mut refs, 0, &mut remaining)
+                    || refs.contains(candidate)
+                {
+                    return false;
+                }
+            }
+        }
+        // And nothing else in the whole graph may reference it beyond
+        // this page's own `/Contents` occurrences.
+        let this_count = original
+            .iter()
+            .filter(|obj| matches!(obj, Object::Reference(id) if id == candidate))
+            .count();
+        match count_reference_occurrences(doc, *candidate) {
+            Some(global) if global == this_count => {}
+            _ => return false,
+        }
+    }
+    true
+}
+
 /// Wrap the original page content streams in `q … Q` IN PLACE: prepend
 /// `q` to the first original stream and append `Q` to the last (the same
-/// stream when there is only one). Returns false — leaving `doc`
-/// untouched — when any of those streams cannot be decompressed (e.g. an
-/// exotic filter), so the caller can fall back to separate `q`/`Q`
-/// stream objects. Wrapping in place adds no objects; a stream shared by
-/// several pages simply accumulates balanced extra `q`/`Q` pairs, which
-/// is harmless for every page that uses it.
-fn wrap_original_content_in_place(doc: &mut Document, original: &[Object]) -> bool {
+/// stream when there is only one). Only attempted when
+/// [`wrap_in_place_is_safe`] proves the rewrite cannot destroy or alter
+/// any page; otherwise returns false — leaving `doc` untouched — so the
+/// caller falls back to separate `q`/`Q` stream objects.
+fn wrap_original_content_in_place(
+    doc: &mut Document,
+    original: &[Object],
+    page_id: ObjectId,
+) -> bool {
+    if !wrap_in_place_is_safe(doc, original, page_id) {
+        return false;
+    }
     let first_id = original.first().and_then(|obj| obj.as_reference().ok());
     let last_id = original.last().and_then(|obj| obj.as_reference().ok());
     let (Some(first_id), Some(last_id)) = (first_id, last_id) else {
@@ -1404,10 +1894,18 @@ fn wrap_original_content_in_place(doc: &mut Document, original: &[Object]) -> bo
 ///
 /// The page's original content is wrapped in `q … Q` so any unbalanced
 /// graphics state it leaves behind (a stray `cm`, flip or scale) cannot
-/// displace or rescale the appended/prepended overlay. A `/Contents` that
-/// is an indirect reference to an array is resolved and spliced flat, and
-/// inline-stream contents are materialised into their own objects first so
-/// nothing is lost.
+/// displace or rescale the appended/prepended overlay. The wrap usually
+/// prepends/appends `q`/`Q` inside the first/last original streams, but
+/// ONLY when [`wrap_in_place_is_safe`] proves that rewrite safe (direct
+/// filter / dictionary decode parms, stream referenced solely by this
+/// page); every other case — indirect `/Filter`, array `/DecodeParms`,
+/// a stream shared with another page — uses separate `q`/`Q` stream
+/// objects around the untouched originals, because `set_plain_content`
+/// drops `/Filter` and `/DecodeParms` and lopdf's lenient
+/// `decompressed_content` returns raw bytes for those stream shapes. A
+/// `/Contents` that is an indirect reference to an array is resolved
+/// and spliced flat, and inline-stream contents are materialised into
+/// their own objects first so nothing is lost.
 pub(crate) fn add_page_content(
     doc: &mut Document,
     page_id: ObjectId,
@@ -1446,9 +1944,11 @@ pub(crate) fn add_page_content(
     let new_ref = Object::Reference(stream_id);
     let refs = if original.is_empty() {
         vec![new_ref]
-    } else if wrap_original_content_in_place(doc, &original) {
-        // `q`/`Q` are now inside the first/last original streams; the
-        // overlay sits outside the wrapped range on its prepend/append side.
+    } else if wrap_original_content_in_place(doc, &original, page_id) {
+        // `q`/`Q` are now inside the first/last original streams
+        // (provably safe streams only; see `wrap_in_place_is_safe`); the
+        // overlay sits outside the wrapped range on its prepend/append
+        // side.
         let mut refs = Vec::with_capacity(original.len() + 1);
         if prepend {
             refs.push(new_ref);
@@ -1459,7 +1959,9 @@ pub(crate) fn add_page_content(
         }
         refs
     } else {
-        // Fallback (undecompressible original stream): separate q/Q streams.
+        // Unsafe to rewrite any original stream (indirect filter,
+        // array decode parms, shared stream, ...): separate q/Q streams
+        // around the untouched originals.
         let q_id = add_stream_object(doc, Dictionary::new(), b"q\n".to_vec());
         let big_q_id = add_stream_object(doc, Dictionary::new(), b"Q\n".to_vec());
         let mut refs = Vec::with_capacity(original.len() + 3);
@@ -3124,5 +3626,534 @@ mod tests {
             "D14: produced refs must be bounded by the budget, got {}",
             out.len()
         );
+    }
+
+    // ---- 0.4.2 fix A: N1 / N2 / N5 (independent review of 0.4.1) ----
+
+    fn graph_contains_marker(doc: &Document, marker: &[u8]) -> bool {
+        doc.objects
+            .values()
+            .any(|obj| object_contains_marker(obj, marker))
+    }
+
+    #[test]
+    fn split_drops_widget_without_p_on_removed_page_n1() {
+        const MARKER: &[u8] = b"SSN-MARKER-999";
+        let mut doc = Document::with_version("1.7");
+        let font_id = minimal_font(&mut doc);
+        let mut root = Dictionary::new();
+        root.set("Type", Object::Name(b"Pages".to_vec()));
+        let root_id = doc.add_object(Object::Dictionary(root));
+        let p1 = text_page(&mut doc, font_id, root_id, "KEPTONE");
+        let p2 = text_page(&mut doc, font_id, root_id, "PAGE2TEXT");
+        // Merged text field/widget on page 2 with NO /P (N1 trigger).
+        let mut field = Dictionary::new();
+        field.set("Type", Object::Name(b"Annot".to_vec()));
+        field.set("Subtype", Object::Name(b"Widget".to_vec()));
+        field.set("FT", Object::Name(b"Tx".to_vec()));
+        field.set("T", Object::string_literal("SecretField"));
+        field.set("V", Object::string_literal("SSN-MARKER-999"));
+        field.set(
+            "Rect",
+            Object::Array(vec![
+                Object::Integer(72),
+                Object::Integer(600),
+                Object::Integer(300),
+                Object::Integer(620),
+            ]),
+        );
+        let field_id = doc.add_object(Object::Dictionary(field));
+        if let Ok(page) = doc.get_dictionary_mut(p2) {
+            page.set("Annots", Object::Array(vec![Object::Reference(field_id)]));
+        }
+        let mut acro = Dictionary::new();
+        acro.set("Fields", Object::Array(vec![Object::Reference(field_id)]));
+        let src = finish_doc(
+            &mut doc,
+            root_id,
+            &[p1, p2],
+            &[("AcroForm", Object::Dictionary(acro))],
+            "n1-src",
+        );
+        // Non-vacuous: the source really carries the marker value.
+        let src_doc = Document::load(&src).expect("load src");
+        assert!(
+            graph_contains_marker(&src_doc, MARKER),
+            "N1: fixture source must contain the marker before split"
+        );
+        let out = temp_path("n1-out");
+        let report = split(&src, "1", &out, None).expect("split keeping page 1");
+        assert_eq!(report.page_count, 1);
+        let out_doc = Document::load(&out).expect("reload split output");
+        assert!(
+            !graph_contains_marker(&out_doc, MARKER),
+            "N1: /V marker of a /P-less widget on a removed page leaked into split output"
+        );
+        let fields = list_fields(&out).expect("list_fields on split output");
+        assert!(
+            fields.iter().all(|f| f.name != "SecretField"),
+            "N1: removed-page field must not be in /Fields: {fields:?}"
+        );
+        let _ = std::fs::remove_file(&src);
+        let _ = std::fs::remove_file(&out);
+    }
+
+    #[test]
+    fn split_keeps_widget_with_stale_p_on_kept_page_n1() {
+        const MARKER: &[u8] = b"KEPTFIELDVAL";
+        let mut doc = Document::with_version("1.7");
+        let font_id = minimal_font(&mut doc);
+        let mut root = Dictionary::new();
+        root.set("Type", Object::Name(b"Pages".to_vec()));
+        let root_id = doc.add_object(Object::Dictionary(root));
+        let p1 = text_page(&mut doc, font_id, root_id, "KEPTONE");
+        let p2 = text_page(&mut doc, font_id, root_id, "PAGE2TEXT");
+        // Widget listed in the KEPT page's /Annots, but its /P is stale
+        // (points at the removed page 2). It must survive (N1 reverse).
+        let mut field = Dictionary::new();
+        field.set("Type", Object::Name(b"Annot".to_vec()));
+        field.set("Subtype", Object::Name(b"Widget".to_vec()));
+        field.set("FT", Object::Name(b"Tx".to_vec()));
+        field.set("T", Object::string_literal("KeptField"));
+        field.set("V", Object::string_literal("KEPTFIELDVAL"));
+        field.set("P", Object::Reference(p2));
+        field.set(
+            "Rect",
+            Object::Array(vec![
+                Object::Integer(72),
+                Object::Integer(600),
+                Object::Integer(300),
+                Object::Integer(620),
+            ]),
+        );
+        let field_id = doc.add_object(Object::Dictionary(field));
+        if let Ok(page) = doc.get_dictionary_mut(p1) {
+            page.set("Annots", Object::Array(vec![Object::Reference(field_id)]));
+        }
+        let mut acro = Dictionary::new();
+        acro.set("Fields", Object::Array(vec![Object::Reference(field_id)]));
+        let src = finish_doc(
+            &mut doc,
+            root_id,
+            &[p1, p2],
+            &[("AcroForm", Object::Dictionary(acro))],
+            "n1b-src",
+        );
+        let src_doc = Document::load(&src).expect("load src");
+        assert!(
+            graph_contains_marker(&src_doc, MARKER),
+            "N1b: fixture source must contain the kept marker"
+        );
+        let out = temp_path("n1b-out");
+        let report = split(&src, "1", &out, None).expect("split keeping page 1");
+        assert_eq!(report.page_count, 1);
+        let fields = list_fields(&out).expect("list_fields on split output");
+        let kept = fields
+            .iter()
+            .find(|f| f.name == "KeptField")
+            .expect("N1b: widget on kept page with stale /P must survive in /Fields");
+        assert_eq!(
+            kept.value.as_deref(),
+            Some("KEPTFIELDVAL"),
+            "N1b: {fields:?}"
+        );
+        let out_doc = Document::load(&out).expect("reload split output");
+        assert!(
+            graph_contains_marker(&out_doc, MARKER),
+            "N1b: kept field value must remain in the output graph"
+        );
+        let _ = std::fs::remove_file(&src);
+        let _ = std::fs::remove_file(&out);
+    }
+
+    #[test]
+    fn split_prunes_shared_resources_xobjects_n2() {
+        fn image_stream(doc: &mut Document, marker: &[u8]) -> ObjectId {
+            let mut dict = Dictionary::new();
+            dict.set("Type", Object::Name(b"XObject".to_vec()));
+            dict.set("Subtype", Object::Name(b"Image".to_vec()));
+            dict.set("Width", Object::Integer(1));
+            dict.set("Height", Object::Integer(1));
+            dict.set("ColorSpace", Object::Name(b"DeviceGray".to_vec()));
+            dict.set("BitsPerComponent", Object::Integer(8));
+            doc.add_object(Object::Stream(lopdf::Stream::new(dict, marker.to_vec())))
+        }
+        let mut doc = Document::with_version("1.7");
+        let font_id = minimal_font(&mut doc);
+        let mut root = Dictionary::new();
+        root.set("Type", Object::Name(b"Pages".to_vec()));
+        let root_id = doc.add_object(Object::Dictionary(root));
+
+        let scan1 = image_stream(&mut doc, b"SCANONE-111");
+        let scan2 = image_stream(&mut doc, b"SCANTWO-222");
+        let scan3 = image_stream(&mut doc, b"SCANTHREE-333");
+        // Form XObject used by page 1; inside it, /Inner draws scan 1.
+        let mut form_xo = Dictionary::new();
+        form_xo.set("Inner", Object::Reference(scan1));
+        let mut form_res_inner = Dictionary::new();
+        form_res_inner.set("XObject", Object::Dictionary(form_xo));
+        let mut form_resources = Dictionary::new();
+        form_resources.set("Font", Object::Dictionary(Dictionary::new()));
+        let mut form_dict = Dictionary::new();
+        form_dict.set("Type", Object::Name(b"XObject".to_vec()));
+        form_dict.set("Subtype", Object::Name(b"Form".to_vec()));
+        form_dict.set(
+            "BBox",
+            Object::Array(vec![
+                Object::Integer(0),
+                Object::Integer(0),
+                Object::Integer(10),
+                Object::Integer(10),
+            ]),
+        );
+        form_dict.set("Resources", Object::Dictionary(form_res_inner));
+        let _ = form_resources;
+        let form_id = doc.add_object(Object::Stream(lopdf::Stream::new(
+            form_dict,
+            b"q /Inner Do Q\n".to_vec(),
+        )));
+        // ONE shared /Resources object for all three pages.
+        let mut fonts = Dictionary::new();
+        fonts.set("F1", Object::Reference(font_id));
+        let mut xobjects = Dictionary::new();
+        xobjects.set("Fm", Object::Reference(form_id));
+        xobjects.set("I1", Object::Reference(scan1));
+        xobjects.set("I2", Object::Reference(scan2));
+        xobjects.set("I3", Object::Reference(scan3));
+        let mut shared = Dictionary::new();
+        shared.set("Font", Object::Dictionary(fonts));
+        shared.set("XObject", Object::Dictionary(xobjects));
+        let shared_id = doc.add_object(Object::Dictionary(shared));
+
+        let make_page = |doc: &mut Document, content: &[u8]| -> ObjectId {
+            let content_id = add_stream_object(doc, Dictionary::new(), content.to_vec());
+            let mut page = Dictionary::new();
+            page.set("Type", Object::Name(b"Page".to_vec()));
+            page.set("Parent", Object::Reference(root_id));
+            page.set("MediaBox", mediabox(612, 792));
+            page.set("Contents", Object::Reference(content_id));
+            page.set("Resources", Object::Reference(shared_id));
+            doc.add_object(Object::Dictionary(page))
+        };
+        let p1 = make_page(
+            &mut doc,
+            b"q /Fm Do Q BT /F1 11 Tf 72 700 Td (PAGEONE) Tj ET\n",
+        );
+        let p2 = make_page(&mut doc, b"q /I2 Do Q\n");
+        let p3 = make_page(&mut doc, b"q /I3 Do Q\n");
+        // Annotation on KEPT page 1 whose appearance draws /I3: I3 must
+        // survive even though page 1's own content never draws it. (The
+        // appearance stream is indirect: inline streams in a dictionary
+        // do not survive a save/load round-trip.)
+        let ap_stream_id = doc.add_object(Object::Stream(lopdf::Stream::new(
+            Dictionary::new(),
+            b"/I3 Do\n".to_vec(),
+        )));
+        let mut ap = Dictionary::new();
+        ap.set("N", Object::Reference(ap_stream_id));
+        let mut annot = Dictionary::new();
+        annot.set("Type", Object::Name(b"Annot".to_vec()));
+        annot.set("Subtype", Object::Name(b"Stamp".to_vec()));
+        annot.set("Rect", mediabox(100, 100));
+        annot.set("AP", Object::Dictionary(ap));
+        let annot_id = doc.add_object(Object::Dictionary(annot));
+        if let Ok(page) = doc.get_dictionary_mut(p1) {
+            page.set("Annots", Object::Array(vec![Object::Reference(annot_id)]));
+        }
+
+        let src = finish_doc(&mut doc, root_id, &[p1, p2, p3], &[], "n2-src");
+        let src_doc = Document::load(&src).expect("load src");
+        assert!(
+            graph_contains_marker(&src_doc, b"SCANTWO-222"),
+            "N2: fixture source must contain scan 2 before split"
+        );
+        let out = temp_path("n2-out");
+        let report = split(&src, "1", &out, None).expect("split keeping page 1");
+        assert_eq!(report.page_count, 1);
+        let out_doc = Document::load(&out).expect("reload split output");
+        assert!(
+            !graph_contains_marker(&out_doc, b"SCANTWO-222"),
+            "N2: removed page 2's scan leaked through the shared /Resources"
+        );
+        assert!(
+            graph_contains_marker(&out_doc, b"SCANONE-111"),
+            "N2: kept page's scan (via nested form) must remain reachable"
+        );
+        assert!(
+            graph_contains_marker(&out_doc, b"SCANTHREE-333"),
+            "N2: annotation-used XObject on the kept page must remain reachable"
+        );
+        // The kept page's /XObject names: Fm and I3 kept, I2 dropped.
+        let out_page_id = *out_doc.get_pages().get(&1).expect("page 1");
+        let page_dict = out_doc.get_dictionary(out_page_id).expect("page dict");
+        let resources = resolve_dict(&out_doc, page_dict.get(b"Resources").expect("resources"))
+            .expect("resources dict");
+        let xobjs = resolve_dict(&out_doc, resources.get(b"XObject").expect("xobject dict"))
+            .expect("xobject entries");
+        let keys: Vec<String> = xobjs
+            .iter()
+            .map(|(k, _)| String::from_utf8_lossy(k).into_owned())
+            .collect();
+        assert!(
+            keys.iter().any(|k| k == "Fm"),
+            "N2: Fm must be kept: {keys:?}"
+        );
+        assert!(
+            keys.iter().any(|k| k == "I3"),
+            "N2: I3 (annot-used) must be kept: {keys:?}"
+        );
+        assert!(
+            !keys.iter().any(|k| k == "I2"),
+            "N2: I2 (removed page's scan) must be dropped from kept resources: {keys:?}"
+        );
+        let _ = std::fs::remove_file(&src);
+        let _ = std::fs::remove_file(&out);
+    }
+
+    #[test]
+    fn stamp_never_rewrites_indirect_filter_stream_n5a() {
+        let mut doc = Document::with_version("1.7");
+        let font_id = minimal_font(&mut doc);
+        let mut root = Dictionary::new();
+        root.set("Type", Object::Name(b"Pages".to_vec()));
+        let root_id = doc.add_object(Object::Dictionary(root));
+        let filter_name_id = doc.add_object(Object::Name(b"FlateDecode".to_vec()));
+        let plain = format!(
+            "BT /F1 11 Tf 72 700 Td (OriginIndText) Tj ET\n%{}\n",
+            "a".repeat(300)
+        )
+        .into_bytes();
+        let mut stream = lopdf::Stream::new(Dictionary::new(), plain);
+        stream.compress().expect("compress fixture stream");
+        stream.dict.set("Filter", Object::Reference(filter_name_id));
+        let content_id = doc.add_object(Object::Stream(stream));
+        let mut fonts = Dictionary::new();
+        fonts.set("F1", Object::Reference(font_id));
+        let mut resources = Dictionary::new();
+        resources.set("Font", Object::Dictionary(fonts));
+        let mut page = Dictionary::new();
+        page.set("Type", Object::Name(b"Page".to_vec()));
+        page.set("Parent", Object::Reference(root_id));
+        page.set("MediaBox", mediabox(612, 792));
+        page.set("Contents", Object::Reference(content_id));
+        page.set("Resources", Object::Dictionary(resources));
+        let page_id = doc.add_object(Object::Dictionary(page));
+        let src = finish_doc(&mut doc, root_id, &[page_id], &[], "n5a-src");
+        // Non-vacuous: source stream really has the indirect /Filter.
+        let src_doc = Document::load(&src).expect("load src");
+        let src_page = *src_doc.get_pages().get(&1).expect("src page 1");
+        let src_contents = ordered_page_contents(&src_doc, src_page);
+        assert!(
+            !src_contents.iter().any(|c| c == "q\n"),
+            "N5a: fixture must not already contain a separate q stream"
+        );
+
+        let out = temp_path("n5a-out");
+        stamp_text(
+            &src,
+            &out,
+            None,
+            "StampN5A",
+            72.0,
+            200.0,
+            12.0,
+            0.0,
+            1.0,
+            [0.0, 0.0, 0.0],
+            "Helvetica",
+        )
+        .expect("stamp_text");
+        let out_doc = Document::load(&out).expect("reload stamped");
+        let out_page = *out_doc.get_pages().get(&1).expect("page 1");
+        let streams = ordered_page_contents(&out_doc, out_page);
+        assert!(
+            streams.iter().any(|c| c == "q\n") && streams.iter().any(|c| c == "Q\n"),
+            "N5a: original must be wrapped by SEPARATE q/Q streams, got {streams:?}"
+        );
+        let indirect_filter_survives = out_doc.objects.values().any(|obj| {
+            matches!(obj, Object::Stream(s)
+                if matches!(s.dict.get(b"Filter"), Ok(Object::Reference(_))))
+        });
+        assert!(
+            indirect_filter_survives,
+            "N5a: original stream's indirect /Filter must not be dropped by set_plain_content"
+        );
+        // The stamp stream itself is present and intact in the page's
+        // contents. (Core text extraction of an indirect-/Filter page
+        // is outside this change's scope — the preserved original is
+        // asserted structurally above.)
+        assert!(
+            streams.iter().any(|c| c.contains("StampN5A")),
+            "N5a: stamp stream must be present in contents: {streams:?}"
+        );
+        let _ = std::fs::remove_file(&src);
+        let _ = std::fs::remove_file(&out);
+    }
+
+    #[test]
+    fn stamp_never_rewrites_array_decodeparms_stream_n5b() {
+        let mut doc = Document::with_version("1.7");
+        let font_id = minimal_font(&mut doc);
+        let mut root = Dictionary::new();
+        root.set("Type", Object::Name(b"Pages".to_vec()));
+        let root_id = doc.add_object(Object::Dictionary(root));
+        // Valid PNG-Up (Predictor 12) encoded content, Columns=4.
+        let mut plain = format!(
+            "BT /F1 11 Tf 72 700 Td (ArrayParmsText) Tj ET\n%{}\n",
+            "s".repeat(300)
+        )
+        .into_bytes();
+        while plain.len() % 4 != 0 {
+            plain.push(b' ');
+        }
+        let mut encoded: Vec<u8> = Vec::new();
+        let mut prev = [0u8; 4];
+        for row in plain.chunks_exact(4) {
+            encoded.push(2); // PNG Up filter byte
+            for (i, &b) in row.iter().enumerate() {
+                encoded.push(b.wrapping_sub(prev[i]));
+            }
+            prev.copy_from_slice(row);
+        }
+        let mut stream = lopdf::Stream::new(Dictionary::new(), encoded);
+        stream.compress().expect("compress fixture stream");
+        let mut parms = Dictionary::new();
+        parms.set("Predictor", Object::Integer(12));
+        parms.set("Columns", Object::Integer(4));
+        stream.dict.set(
+            "DecodeParms",
+            Object::Array(vec![Object::Dictionary(parms)]),
+        );
+        let content_id = doc.add_object(Object::Stream(stream));
+        let mut fonts = Dictionary::new();
+        fonts.set("F1", Object::Reference(font_id));
+        let mut resources = Dictionary::new();
+        resources.set("Font", Object::Dictionary(fonts));
+        let mut page = Dictionary::new();
+        page.set("Type", Object::Name(b"Page".to_vec()));
+        page.set("Parent", Object::Reference(root_id));
+        page.set("MediaBox", mediabox(612, 792));
+        page.set("Contents", Object::Reference(content_id));
+        page.set("Resources", Object::Dictionary(resources));
+        let page_id = doc.add_object(Object::Dictionary(page));
+        let src = finish_doc(&mut doc, root_id, &[page_id], &[], "n5b-src");
+
+        let out = temp_path("n5b-out");
+        stamp_text(
+            &src,
+            &out,
+            None,
+            "StampN5B",
+            72.0,
+            200.0,
+            12.0,
+            0.0,
+            1.0,
+            [0.0, 0.0, 0.0],
+            "Helvetica",
+        )
+        .expect("stamp_text");
+        let out_doc = Document::load(&out).expect("reload stamped");
+        let out_page = *out_doc.get_pages().get(&1).expect("page 1");
+        let streams = ordered_page_contents(&out_doc, out_page);
+        assert!(
+            streams.iter().any(|c| c == "q\n") && streams.iter().any(|c| c == "Q\n"),
+            "N5b: original must be wrapped by SEPARATE q/Q streams, got {streams:?}"
+        );
+        let array_parms_survive = out_doc.objects.values().any(|obj| {
+            matches!(obj, Object::Stream(s)
+                if matches!(s.dict.get(b"DecodeParms"), Ok(Object::Array(_)))
+                    && s.dict.get(b"Filter").is_ok())
+        });
+        assert!(
+            array_parms_survive,
+            "N5b: original stream's array /DecodeParms + /Filter must be preserved"
+        );
+        let _ = std::fs::remove_file(&src);
+        let _ = std::fs::remove_file(&out);
+    }
+
+    #[test]
+    fn stamp_does_not_rewrite_stream_shared_across_pages_n5c() {
+        const SHARED: &[u8] = b"1 0 0 1 10 20 cm\nBT /F1 11 Tf 72 700 Td (SharedText) Tj ET\n";
+        let mut doc = Document::with_version("1.7");
+        let font_id = minimal_font(&mut doc);
+        let mut root = Dictionary::new();
+        root.set("Type", Object::Name(b"Pages".to_vec()));
+        let root_id = doc.add_object(Object::Dictionary(root));
+        let shared_id = add_stream_object(&mut doc, Dictionary::new(), SHARED.to_vec());
+        let b_id = add_stream_object(
+            &mut doc,
+            Dictionary::new(),
+            b"BT /F1 11 Tf 72 700 Td (PageTwoB) Tj ET\n".to_vec(),
+        );
+        let make_resources = |doc: &mut Document| {
+            let mut fonts = Dictionary::new();
+            fonts.set("F1", Object::Reference(font_id));
+            let mut resources = Dictionary::new();
+            resources.set("Font", Object::Dictionary(fonts));
+            let _ = doc;
+            Object::Dictionary(resources)
+        };
+        let mut p1 = Dictionary::new();
+        p1.set("Type", Object::Name(b"Page".to_vec()));
+        p1.set("Parent", Object::Reference(root_id));
+        p1.set("MediaBox", mediabox(612, 792));
+        p1.set("Contents", Object::Reference(shared_id));
+        p1.set("Resources", make_resources(&mut doc));
+        let p1_id = doc.add_object(Object::Dictionary(p1));
+        let mut p2 = Dictionary::new();
+        p2.set("Type", Object::Name(b"Page".to_vec()));
+        p2.set("Parent", Object::Reference(root_id));
+        p2.set("MediaBox", mediabox(612, 792));
+        p2.set(
+            "Contents",
+            Object::Array(vec![Object::Reference(shared_id), Object::Reference(b_id)]),
+        );
+        p2.set("Resources", make_resources(&mut doc));
+        let p2_id = doc.add_object(Object::Dictionary(p2));
+        let src = finish_doc(&mut doc, root_id, &[p1_id, p2_id], &[], "n5c-src");
+
+        let out = temp_path("n5c-out");
+        // Stamp ONLY page 1; page 2 shares the H stream and must be untouched.
+        stamp_text(
+            &src,
+            &out,
+            Some("1"),
+            "StampN5C",
+            72.0,
+            200.0,
+            12.0,
+            0.0,
+            1.0,
+            [0.0, 0.0, 0.0],
+            "Helvetica",
+        )
+        .expect("stamp_text page 1");
+        let out_doc = Document::load(&out).expect("reload stamped");
+        let out_p2 = *out_doc.get_pages().get(&2).expect("page 2");
+        let p2_streams = ordered_page_contents(&out_doc, out_p2);
+        assert_eq!(
+            p2_streams.len(),
+            2,
+            "N5c: page 2 contents must keep [H B] shape: {p2_streams:?}"
+        );
+        assert_eq!(
+            p2_streams[0].as_bytes(),
+            SHARED,
+            "N5c: shared stream H must be byte-identical for page 2 (in-place q/Q rewrote it)"
+        );
+        let out_p1 = *out_doc.get_pages().get(&1).expect("page 1");
+        let p1_streams = ordered_page_contents(&out_doc, out_p1);
+        assert!(
+            p1_streams.iter().any(|c| c == "q\n") && p1_streams.iter().any(|c| c == "Q\n"),
+            "N5c: page 1 original must be wrapped by SEPARATE q/Q streams: {p1_streams:?}"
+        );
+        assert!(
+            p1_streams.iter().any(|c| c.as_bytes() == SHARED),
+            "N5c: page 1 must still contain the pristine shared stream: {p1_streams:?}"
+        );
+        let _ = std::fs::remove_file(&src);
+        let _ = std::fs::remove_file(&out);
     }
 }
