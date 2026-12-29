@@ -52,6 +52,15 @@ pub use textops::{
 /// hostile input.
 pub(crate) const MAX_OBJECT_DEPTH: usize = 128;
 
+/// Maximum total expanded `/Contents` references honoured per page when
+/// flattening indirect content arrays in `add_page_content`. Counts every
+/// array visit, not only produced refs, so a doubling DAG of shared arrays
+/// (~25 objects expanding to millions of refs) is cut off after a bounded,
+/// countable amount of work instead of multiplying exponentially. 100k is
+/// far above any real page (which uses a handful of content streams) yet
+/// still completes in milliseconds.
+const MAX_EXPANDED_CONTENT_REFS: usize = 100_000;
+
 /// Parent-chain walk bound when inheriting `/Rotate` from a page-tree node.
 pub(crate) const MAX_ROTATE_WALK: usize = 32;
 
@@ -108,6 +117,11 @@ pub enum EditError {
     /// An object tree nested deeper than [`MAX_OBJECT_DEPTH`].
     #[error("object nesting too deep in {path} (limit {MAX_OBJECT_DEPTH})")]
     NestingTooDeep { path: PathBuf },
+    /// Flattening a page's `/Contents` would expand more references than
+    /// the per-page budget allows (e.g. DAG-shared content arrays whose
+    /// naive expansion multiplies exponentially).
+    #[error("page content expansion exceeds the limit of {limit} expanded content references")]
+    ContentExpansionTooLarge { limit: usize },
     /// Encryption failed (the password is intentionally not named).
     #[error("cannot encrypt {path}: {reason}")]
     Encrypt { path: PathBuf, reason: String },
@@ -624,6 +638,76 @@ fn scrub_dictionary(
     Some(out)
 }
 
+/// Resolve an object that should be an array of references (inline or
+/// indirect) into the referenced ids; anything else yields an empty vec.
+fn resolved_ref_array(doc: &Document, obj: &Object) -> Vec<ObjectId> {
+    let items = match obj {
+        Object::Array(items) => items.clone(),
+        Object::Reference(id) => match doc.get_object(*id).cloned() {
+            Ok(Object::Array(items)) => items,
+            _ => Vec::new(),
+        },
+        _ => Vec::new(),
+    };
+    items
+        .iter()
+        .filter_map(|item| item.as_reference().ok())
+        .collect()
+}
+
+/// Whether a form-field subtree still has a surviving widget (or a
+/// widget-less terminal field) after `removed` objects are scrubbed.
+/// Fields whose widget kids were ALL removed are collected into
+/// `drop_fields` (runs bottom-up, so a parent whose every subfield was
+/// dropped is dropped too); a multi-widget field with any surviving
+/// widget kid is kept, and the scrub then drops only its removed kids.
+/// Depth-bounded and cycle-safe (a revisit conservatively keeps).
+#[allow(clippy::too_many_arguments)]
+fn field_subtree_survives(
+    doc: &Document,
+    field_id: ObjectId,
+    removed: &HashSet<ObjectId>,
+    visited: &mut HashSet<ObjectId>,
+    drop_fields: &mut HashSet<ObjectId>,
+    depth: usize,
+) -> bool {
+    if depth > MAX_OBJECT_DEPTH || !visited.insert(field_id) {
+        return true;
+    }
+    let Ok(dict) = doc.get_dictionary(field_id) else {
+        return true;
+    };
+    let kids = match dict.get(b"Kids") {
+        Ok(kids_obj) => resolved_ref_array(doc, kids_obj),
+        Err(_) => Vec::new(),
+    };
+    if kids.is_empty() {
+        // No (resolvable) kids: a merged widget field on a removed page
+        // does not survive; a widget-less field is kept as-is.
+        return !removed.contains(&field_id);
+    }
+    let mut survives = false;
+    for kid in &kids {
+        let is_widget = doc
+            .get_dictionary(*kid)
+            .ok()
+            .and_then(|kid_dict| kid_dict.get(b"Subtype").ok())
+            .map(|subtype| matches!(subtype, Object::Name(name) if name == b"Widget"))
+            .unwrap_or(false);
+        if is_widget {
+            if !removed.contains(kid) {
+                survives = true;
+            }
+        } else if field_subtree_survives(doc, *kid, removed, visited, drop_fields, depth + 1) {
+            survives = true;
+        }
+    }
+    if !survives {
+        drop_fields.insert(field_id);
+    }
+    survives
+}
+
 /// After rebuilding the kept page tree in [`split`], make sure nothing in
 /// the document can still reach a removed page: drop catalog entries that
 /// may point at removed pages (`/StructTreeRoot`, `/OpenAction`, `/Dests`,
@@ -664,6 +748,33 @@ fn strip_split_leftovers(doc: &mut Document, removed_pages: &HashSet<ObjectId>) 
             let _ = catalog.remove(b"OpenAction");
             let _ = catalog.remove(b"Dests");
         }
+    }
+    // D2-partial: a SEPARATE field whose widget kids all sit on removed
+    // pages (widget `/P` -> removed page, so the widget ids are in
+    // `removed` above) must be dropped wholesale, `/V` and all — scrubbing
+    // alone would leave the field object reachable from `/Fields` with
+    // `/Kids []` and its value intact. A field with any surviving widget
+    // kid is kept (the scrub drops only its removed kids).
+    if let Some(catalog_id) = catalog_id {
+        let root_field_ids: Vec<ObjectId> = match doc.get_object(catalog_id) {
+            Ok(Object::Dictionary(catalog)) => match catalog.get(b"AcroForm") {
+                Ok(acro_obj) => match resolve_dict(doc, acro_obj) {
+                    Some(acro) => match acro.get(b"Fields") {
+                        Ok(fields_obj) => resolved_ref_array(doc, fields_obj),
+                        Err(_) => Vec::new(),
+                    },
+                    None => Vec::new(),
+                },
+                Err(_) => Vec::new(),
+            },
+            _ => Vec::new(),
+        };
+        let mut drop_fields: HashSet<ObjectId> = HashSet::new();
+        let mut visited: HashSet<ObjectId> = HashSet::new();
+        for field_id in root_field_ids {
+            field_subtree_survives(doc, field_id, &removed, &mut visited, &mut drop_fields, 0);
+        }
+        removed.extend(drop_fields);
     }
     for obj in doc.objects.values_mut() {
         *obj = scrub_removed_refs(obj, &removed, 0).unwrap_or(Object::Null);
@@ -1181,31 +1292,58 @@ pub(crate) fn get_page_resource(
 /// spliced recursively (depth-bounded), and inline stream objects
 /// (top-level or inside an array) are materialised into their own objects
 /// so nothing is lost and no array-of-reference-to-array is ever built.
-fn expand_content_refs(doc: &mut Document, obj: &Object, out: &mut Vec<Object>, depth: usize) {
+///
+/// `remaining` is a countable per-page budget decremented on EVERY visit
+/// (array or leaf), and expansion fails with
+/// [`EditError::ContentExpansionTooLarge`] as soon as it is exhausted.
+/// Counting visits (not just produced refs) is what bounds the work on a
+/// DAG of shared arrays, where the same array object is reached
+/// exponentially many times: traversal stops after at most `limit` steps
+/// instead of multiplying. (Deduping repeated array expansions cannot
+/// help on its own — the flattened output itself is exponential — so the
+/// budget is the bound; within-budget sharing still expands faithfully.)
+fn expand_content_refs(
+    doc: &mut Document,
+    obj: &Object,
+    out: &mut Vec<Object>,
+    depth: usize,
+    remaining: &mut usize,
+    limit: usize,
+) -> Result<(), EditError> {
     if depth > MAX_OBJECT_DEPTH {
-        return;
+        return Ok(());
     }
+    if *remaining == 0 {
+        return Err(EditError::ContentExpansionTooLarge { limit });
+    }
+    *remaining -= 1;
     match obj {
         Object::Reference(id) => match doc.get_object(*id).cloned() {
             Ok(Object::Array(items)) => {
                 for item in &items {
-                    expand_content_refs(doc, item, out, depth + 1);
+                    expand_content_refs(doc, item, out, depth + 1, remaining, limit)?;
                 }
+                Ok(())
             }
-            _ => out.push(Object::Reference(*id)),
+            _ => {
+                out.push(Object::Reference(*id));
+                Ok(())
+            }
         },
         Object::Array(items) => {
             let items = items.clone();
             for item in &items {
-                expand_content_refs(doc, item, out, depth + 1);
+                expand_content_refs(doc, item, out, depth + 1, remaining, limit)?;
             }
+            Ok(())
         }
         Object::Stream(_) => {
             let stream_obj = obj.clone();
             let id = doc.add_object(stream_obj);
             out.push(Object::Reference(id));
+            Ok(())
         }
-        _ => {}
+        _ => Ok(()),
     }
 }
 
@@ -1284,7 +1422,25 @@ pub(crate) fn add_page_content(
         .and_then(|dict| dict.get(b"Contents").ok().cloned());
     let mut original: Vec<Object> = Vec::new();
     if let Some(obj) = &contents_obj {
-        expand_content_refs(doc, obj, &mut original, 0);
+        let mut remaining = MAX_EXPANDED_CONTENT_REFS;
+        if expand_content_refs(
+            doc,
+            obj,
+            &mut original,
+            0,
+            &mut remaining,
+            MAX_EXPANDED_CONTENT_REFS,
+        )
+        .is_err()
+        {
+            // Expansion budget exceeded (e.g. DAG-shared content arrays
+            // multiplying exponentially): leave the page's `/Contents`
+            // completely untouched rather than materialising an exploded
+            // array or silently truncating the page's own content. The
+            // overlay is not added; callers ignore the returned id, so
+            // return the page id itself (no orphan stream is created).
+            return page_id;
+        }
     }
     let stream_id = add_stream_object(doc, Dictionary::new(), content);
     let new_ref = Object::Reference(stream_id);
@@ -2689,7 +2845,284 @@ mod tests {
         let b = random_key(&path).expect("random_key b");
         assert_eq!(a.len(), 32);
         assert_ne!(a, b, "D11: successive random keys must differ");
-        assert!(a.iter().any(|&byte| byte != 0), "D11: key a all-zero");
         assert!(b.iter().any(|&byte| byte != 0), "D11: key b all-zero");
+        assert!(a.iter().any(|&byte| byte != 0), "D11: key a all-zero");
+    }
+
+    #[test]
+    fn split_drops_separate_widget_field_d2_partial() {
+        const MARKER: &[u8] = b"REMOVEDMARKERXYZ";
+        fn make_widget(doc: &mut Document, page: ObjectId, parent: ObjectId) -> ObjectId {
+            let mut widget = Dictionary::new();
+            widget.set("Type", Object::Name(b"Annot".to_vec()));
+            widget.set("Subtype", Object::Name(b"Widget".to_vec()));
+            widget.set("P", Object::Reference(page));
+            widget.set("Parent", Object::Reference(parent));
+            widget.set(
+                "Rect",
+                Object::Array(vec![
+                    Object::Integer(72),
+                    Object::Integer(600),
+                    Object::Integer(300),
+                    Object::Integer(620),
+                ]),
+            );
+            let widget_id = doc.add_object(Object::Dictionary(widget));
+            if let Ok(page_dict) = doc.get_dictionary_mut(page) {
+                let mut annots = match page_dict.get(b"Annots") {
+                    Ok(Object::Array(items)) => items.clone(),
+                    _ => Vec::new(),
+                };
+                annots.push(Object::Reference(widget_id));
+                page_dict.set("Annots", Object::Array(annots));
+            }
+            widget_id
+        }
+        fn make_field(doc: &mut Document, name: &str, value: &str) -> ObjectId {
+            let mut field = Dictionary::new();
+            field.set("FT", Object::Name(b"Tx".to_vec()));
+            field.set("T", Object::string_literal(name));
+            field.set("V", Object::string_literal(value));
+            doc.add_object(Object::Dictionary(field))
+        }
+        fn set_kids(doc: &mut Document, field_id: ObjectId, kids: &[ObjectId]) {
+            if let Ok(dict) = doc.get_dictionary_mut(field_id) {
+                dict.set(
+                    "Kids",
+                    Object::Array(kids.iter().map(|id| Object::Reference(*id)).collect()),
+                );
+            }
+        }
+
+        let mut doc = Document::with_version("1.7");
+        let font_id = minimal_font(&mut doc);
+        let mut root = Dictionary::new();
+        root.set("Type", Object::Name(b"Pages".to_vec()));
+        let root_id = doc.add_object(Object::Dictionary(root));
+        let p1 = text_page(&mut doc, font_id, root_id, "KEPTONE");
+        let p2 = text_page(&mut doc, font_id, root_id, "REMOVEDMARKERXYZ");
+
+        // Separate field + widget kid on the REMOVED page (reviewer probe).
+        let secret_id = make_field(&mut doc, "SecretField", "REMOVEDMARKERXYZ");
+        let secret_widget = make_widget(&mut doc, p2, secret_id);
+        set_kids(&mut doc, secret_id, &[secret_widget]);
+        // Separate field + widget kid on the KEPT page: must survive.
+        let keep_id = make_field(&mut doc, "KeepField", "KEPTVAL");
+        let keep_widget = make_widget(&mut doc, p1, keep_id);
+        set_kids(&mut doc, keep_id, &[keep_widget]);
+        // Multi-widget field spanning kept + removed pages: must survive
+        // with only its kept-page kid.
+        let multi_id = make_field(&mut doc, "MultiField", "MULTIVAL");
+        let multi_widget_kept = make_widget(&mut doc, p1, multi_id);
+        let multi_widget_gone = make_widget(&mut doc, p2, multi_id);
+        set_kids(&mut doc, multi_id, &[multi_widget_kept, multi_widget_gone]);
+
+        let mut acro = Dictionary::new();
+        acro.set(
+            "Fields",
+            Object::Array(vec![
+                Object::Reference(secret_id),
+                Object::Reference(keep_id),
+                Object::Reference(multi_id),
+            ]),
+        );
+        let src = finish_doc(
+            &mut doc,
+            root_id,
+            &[p1, p2],
+            &[("AcroForm", Object::Dictionary(acro))],
+            "d2p-src",
+        );
+
+        let out = temp_path("d2p-out");
+        let report = split(&src, "1", &out, None).expect("split keeping page 1");
+        assert_eq!(report.page_count, 1);
+
+        let fields = list_fields(&out).expect("list_fields on split output");
+        let names: Vec<&str> = fields.iter().map(|f| f.name.as_str()).collect();
+        assert!(
+            !names.contains(&"SecretField"),
+            "D2-partial: separate-widget field on removed page must be dropped, got {names:?} ({fields:?})"
+        );
+        let keep = fields
+            .iter()
+            .find(|f| f.name == "KeepField")
+            .expect("D2: kept-page field must survive");
+        assert_eq!(keep.value.as_deref(), Some("KEPTVAL"), "D2: {fields:?}");
+        let multi = fields
+            .iter()
+            .find(|f| f.name == "MultiField")
+            .expect("D2: multi-widget field with a kept widget must survive");
+        assert_eq!(multi.value.as_deref(), Some("MULTIVAL"), "D2: {fields:?}");
+
+        let split_doc = Document::load(&out).expect("reload split output");
+        for (id, obj) in &split_doc.objects {
+            assert!(
+                !object_contains_marker(obj, MARKER),
+                "D2-partial: marker leaked in object {id:?}"
+            );
+        }
+        // MultiField must keep exactly its surviving (kept-page) kid.
+        // (Field objects are scrubbed in place; find it by /T.)
+        let mut multi_kids = None;
+        for obj in split_doc.objects.values() {
+            if let Some(dict) = resolve_dict(&split_doc, obj) {
+                let is_multi = dict
+                    .get(b"T")
+                    .map(|t| matches!(t, Object::String(s, _) if s == b"MultiField"))
+                    .unwrap_or(false);
+                if is_multi {
+                    if let Ok(Object::Array(kids)) = dict.get(b"Kids") {
+                        multi_kids = Some(kids.len());
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            multi_kids,
+            Some(1),
+            "D2: MultiField must keep only its kept-page widget kid"
+        );
+        let _ = std::fs::remove_file(&src);
+        let _ = std::fs::remove_file(&out);
+    }
+
+    #[test]
+    fn stamp_on_doubling_dag_contents_is_bounded_d14() {
+        // ~19 array objects each referencing the previous twice: naive
+        // expansion yields 2^18 = 262144 stream refs. The stamp path must
+        // stay bounded by COUNT, not explode (reviewer probe, round 1).
+        let mut doc = Document::with_version("1.7");
+        let font_id = minimal_font(&mut doc);
+        let mut root = Dictionary::new();
+        root.set("Type", Object::Name(b"Pages".to_vec()));
+        let root_id = doc.add_object(Object::Dictionary(root));
+        let s1 = add_stream_object(
+            &mut doc,
+            Dictionary::new(),
+            b"BT /F1 11 Tf 72 700 Td (FirstPart) Tj ET\n".to_vec(),
+        );
+        let mut prev = doc.add_object(Object::Array(vec![Object::Reference(s1)]));
+        for _ in 0..18 {
+            prev = doc.add_object(Object::Array(vec![
+                Object::Reference(prev),
+                Object::Reference(prev),
+            ]));
+        }
+        let mut fonts = Dictionary::new();
+        fonts.set("F1", Object::Reference(font_id));
+        let mut resources = Dictionary::new();
+        resources.set("Font", Object::Dictionary(fonts));
+        let mut page = Dictionary::new();
+        page.set("Type", Object::Name(b"Page".to_vec()));
+        page.set("Parent", Object::Reference(root_id));
+        page.set("MediaBox", mediabox(612, 792));
+        page.set("Contents", Object::Reference(prev));
+        page.set("Resources", Object::Dictionary(resources));
+        let page_id = doc.add_object(Object::Dictionary(page));
+        let src = finish_doc(&mut doc, root_id, &[page_id], &[], "d14dag-src");
+
+        let out = temp_path("d14dag-out");
+        stamp_text(
+            &src,
+            &out,
+            None,
+            "StampText",
+            72.0,
+            200.0,
+            12.0,
+            0.0,
+            1.0,
+            [0.0, 0.0, 0.0],
+            "Helvetica",
+        )
+        .expect("stamp_text on DAG contents must not explode");
+        let stamped = Document::load(&out).expect("reload stamped");
+        let out_page_id = *stamped.get_pages().get(&1).expect("page 1");
+        let contents = stamped
+            .get_dictionary(out_page_id)
+            .expect("page dict")
+            .get(b"Contents")
+            .expect("contents")
+            .clone();
+        match &contents {
+            Object::Array(items) => assert!(
+                items.len() <= 100_000,
+                "D14: expanded Contents must be bounded by count, got {} refs",
+                items.len()
+            ),
+            // Bounded-abort branch: original indirect contents untouched and
+            // no explosion was materialised into new objects.
+            Object::Reference(_) => assert!(
+                stamped.objects.len() < 1_000,
+                "D14: DAG stamp must not materialise an exploded object graph ({} objects)",
+                stamped.objects.len()
+            ),
+            other => panic!("D14: unexpected Contents shape {other:?}"),
+        }
+        let _ = std::fs::remove_file(&src);
+        let _ = std::fs::remove_file(&out);
+    }
+
+    #[test]
+    fn expand_content_refs_budget_bounds_doubling_dag_by_count_d14() {
+        // Direct COUNT assertion (no wall-clock): a doubling DAG that
+        // would expand to 2^18 refs must stop at the budget with the
+        // typed error, having produced at most `budget` refs; the same
+        // shape within budget still expands faithfully.
+        let mut doc = Document::with_version("1.7");
+        let s1 = add_stream_object(&mut doc, Dictionary::new(), b"BT ET\n".to_vec());
+        let mut prev = doc.add_object(Object::Array(vec![Object::Reference(s1)]));
+        let mut small_top = prev;
+        for level in 1..=18 {
+            prev = doc.add_object(Object::Array(vec![
+                Object::Reference(prev),
+                Object::Reference(prev),
+            ]));
+            if level == 3 {
+                small_top = prev;
+            }
+        }
+
+        // Within budget: level-3 DAG expands to exactly 8 stream refs.
+        let mut out: Vec<Object> = Vec::new();
+        let mut remaining = 1_000usize;
+        expand_content_refs(
+            &mut doc,
+            &Object::Reference(small_top),
+            &mut out,
+            0,
+            &mut remaining,
+            1_000,
+        )
+        .expect("within-budget expansion");
+        assert_eq!(
+            out.len(),
+            8,
+            "D14: shared arrays expand faithfully in-budget"
+        );
+
+        // Over budget: stops by count with the typed error.
+        let budget = 64usize;
+        let mut out: Vec<Object> = Vec::new();
+        let mut remaining = budget;
+        let err = expand_content_refs(
+            &mut doc,
+            &Object::Reference(prev),
+            &mut out,
+            0,
+            &mut remaining,
+            budget,
+        )
+        .expect_err("over-budget DAG expansion must fail");
+        assert!(
+            matches!(err, EditError::ContentExpansionTooLarge { limit } if limit == budget),
+            "D14: expected typed budget error, got {err:?}"
+        );
+        assert!(
+            out.len() <= budget,
+            "D14: produced refs must be bounded by the budget, got {}",
+            out.len()
+        );
     }
 }
