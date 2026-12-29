@@ -20,7 +20,7 @@ use serde::Serialize;
 
 use crate::{
     add_page_content, add_page_resource, escape_pdf_literal, fmt_num, load, page_box,
-    parse_page_range, save, winansi_bytes, EditError,
+    parse_page_range, save, winansi_byte, winansi_bytes, EditError,
 };
 
 /// One find/replace pair for [`replace_text`].
@@ -219,6 +219,20 @@ pub fn replace_text_with_options(
                 reason: "rule find text must not be empty".to_string(),
             });
         }
+        // The replacement is drawn with a base-14 WinAnsi font: a char
+        // with no WinAnsi byte would silently render as '?', so reject
+        // it here (shared mapping with the stamp path) before any work.
+        for c in rule.replace.chars() {
+            if winansi_byte(c).is_none() {
+                return Err(EditError::InvalidTextRule {
+                    reason: format!(
+                        "replacement text contains character '{c}' (U+{:04X}) which has \
+                         no WinAnsiEncoding representation; drawn text would lose it",
+                        c as u32
+                    ),
+                });
+            }
+        }
     }
     if let Some(size) = options.font_size {
         if !size.is_finite() || size <= 0.0 {
@@ -234,12 +248,9 @@ pub fn replace_text_with_options(
         path: input.to_path_buf(),
         source,
     })?;
-    let pages = razorpdf_core::extractor::extract_document(&bytes, &input.to_string_lossy())
-        .map_err(|e| EditError::Extract {
-            path: input.to_path_buf(),
-            reason: e.to_string(),
-        })?;
-
+    // Load first: an encrypted input is a hollow shell with no pages,
+    // and extraction would mislabel it "no pages found" instead of the
+    // typed decrypt-first error `load` returns.
     let mut doc = load(input)?;
     let total = doc.get_pages().len();
     if total == 0 {
@@ -247,6 +258,11 @@ pub fn replace_text_with_options(
             path: input.to_path_buf(),
         });
     }
+    let pages = razorpdf_core::extractor::extract_document(&bytes, &input.to_string_lossy())
+        .map_err(|e| EditError::Extract {
+            path: input.to_path_buf(),
+            reason: e.to_string(),
+        })?;
     let selected = match page_spec {
         Some(spec) => parse_page_range(spec, total)?,
         None => (1..=total).collect(),
@@ -274,13 +290,14 @@ pub fn replace_text_with_options(
     }
 
     // Blank the originals in the content streams; candidates whose
-    // operator cannot be located become skipped (never painted over a
+    // operator cannot be located (or whose text matrix is not the
+    // horizontal identity) become skipped (never painted over a
     // still-searchable original).
-    let matched = blank_candidates(&mut doc, input, &candidates)?;
+    let outcomes = blank_candidates(&mut doc, input, &candidates)?;
     let mut replaced: Vec<Replacement> = Vec::new();
     let mut paint_by_page: HashMap<usize, Vec<&Candidate>> = HashMap::new();
-    for (candidate, is_matched) in candidates.iter().zip(matched.iter()) {
-        if *is_matched {
+    for (candidate, outcome) in candidates.iter().zip(outcomes.iter()) {
+        if *outcome == BlankOutcome::Blanked {
             replaced.push(Replacement {
                 page: candidate.page,
                 bbox: candidate.bbox_tl,
@@ -293,14 +310,22 @@ pub fn replace_text_with_options(
                 .or_default()
                 .push(candidate);
         } else {
+            let reason = match outcome {
+                BlankOutcome::Rotated => {
+                    "match is in a rotated or vertical text run \
+                     (non-horizontal text matrix); bbox replacement would be wrong"
+                }
+                _ => {
+                    "could not locate matching text-showing operator in the content \
+                      stream (unsupported font encoding or layout); left untouched"
+                }
+            };
             skipped.push(SkippedReplacement {
                 page: candidate.page,
                 bbox: Some(candidate.bbox_tl),
                 find: candidate.find.clone(),
                 replace: candidate.replace.clone(),
-                reason: "could not locate matching text-showing operator in the content \
-                         stream (unsupported font encoding or layout); left untouched"
-                    .to_string(),
+                reason: reason.to_string(),
             });
         }
     }
@@ -593,6 +618,19 @@ struct ShownText {
     bytes: Vec<u8>,
     origin: (f64, f64),
     font_size: f64,
+    /// Linear part `[a b c d]` of the effective text matrix
+    /// (`CTM ∘ Tm`): identity exactly for ordinary horizontal text.
+    linear: [f64; 4],
+}
+
+/// Whether an effective text-matrix linear part is the identity
+/// (ordinary horizontal text, translation aside). Any rotation,
+/// mirroring or scaling in the matched operator's matrix is not.
+fn is_identity_linear(linear: &[f64; 4]) -> bool {
+    (linear[0] - 1.0).abs() <= 1e-4
+        && linear[1].abs() <= 1e-4
+        && linear[2].abs() <= 1e-4
+        && (linear[3] - 1.0).abs() <= 1e-4
 }
 
 /// Content-stream ids of a page in order (inline streams materialised).
@@ -625,16 +663,28 @@ fn page_stream_ids(doc: &mut lopdf::Document, page_id: ObjectId) -> Vec<ObjectId
     ids
 }
 
-/// Blank every candidate in the content streams; returns per-candidate
-/// matched flags (same order as `candidates`).
+/// Outcome of blanking one candidate against the content streams.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BlankOutcome {
+    /// Original blanked; the replacement may be painted.
+    Blanked,
+    /// No matching text-showing operator located; left untouched.
+    NotLocated,
+    /// Located, but its effective text matrix is not the horizontal
+    /// identity (rotated/vertical/mirrored/scaled); left untouched.
+    Rotated,
+}
+
+/// Blank every candidate in the content streams; returns a
+/// per-candidate [`BlankOutcome`] (same order as `candidates`).
 fn blank_candidates(
     doc: &mut lopdf::Document,
     input: &Path,
     candidates: &[Candidate],
-) -> Result<Vec<bool>, EditError> {
-    let mut matched = vec![false; candidates.len()];
+) -> Result<Vec<BlankOutcome>, EditError> {
+    let mut outcomes = vec![BlankOutcome::NotLocated; candidates.len()];
     if candidates.is_empty() {
-        return Ok(matched);
+        return Ok(outcomes);
     }
     // Group candidate indices by page.
     let mut by_page: HashMap<usize, Vec<usize>> = HashMap::new();
@@ -673,11 +723,17 @@ fn blank_candidates(
         for &idx in indices {
             let candidate = &candidates[idx];
             if let Some((hit, range)) = locate(candidate, &shown, page_h) {
-                blanks
-                    .entry((hit.stream, hit.op_index))
-                    .or_default()
-                    .push(range);
-                matched[idx] = true;
+                if is_identity_linear(&hit.linear) {
+                    blanks
+                        .entry((hit.stream, hit.op_index))
+                        .or_default()
+                        .push(range);
+                    outcomes[idx] = BlankOutcome::Blanked;
+                } else {
+                    // Rotated/vertical/mirrored/scaled run: blanking and
+                    // painting horizontally would corrupt it — skip.
+                    outcomes[idx] = BlankOutcome::Rotated;
+                }
             }
         }
         if blanks.is_empty() {
@@ -707,7 +763,7 @@ fn blank_candidates(
             }
         }
     }
-    Ok(matched)
+    Ok(outcomes)
 }
 
 /// Find the shown-text op + byte range matching a candidate.
@@ -722,8 +778,12 @@ fn locate<'a>(
     let tol = candidate.font_size.max(2.0) + 2.0;
     for hit in shown {
         for start in occurrences(&hit.bytes, &candidate.find_bytes) {
-            let approx_x = hit.origin.0 + start as f64 * hit.font_size * ADVANCE_ESTIMATE;
-            let approx_y = hit.origin.1;
+            // Advance along the run's own baseline direction so a
+            // rotated hit is still located (then classified by its
+            // text matrix) instead of missing the bbox test entirely.
+            let advance = start as f64 * hit.font_size * ADVANCE_ESTIMATE;
+            let approx_x = hit.origin.0 + hit.linear[0] * advance;
+            let approx_y = hit.origin.1 + hit.linear[1] * advance;
             if approx_x >= x0 - tol
                 && approx_x <= x1 + tol
                 && approx_y >= ry_low - tol
@@ -913,12 +973,20 @@ fn record_shown(
     }
     let (ox, oy) = apply(tm, 0.0, 0.0);
     let origin = apply(ctm, ox, oy);
+    // Effective linear part: CTM ∘ Tm (same composition as the origin).
+    let linear = [
+        ctm[0] * tm[0] + ctm[2] * tm[1],
+        ctm[1] * tm[0] + ctm[3] * tm[1],
+        ctm[0] * tm[2] + ctm[2] * tm[3],
+        ctm[1] * tm[2] + ctm[3] * tm[3],
+    ];
     out.push(ShownText {
         stream,
         op_index,
         bytes,
         origin,
         font_size,
+        linear,
     });
 }
 
@@ -1099,6 +1167,100 @@ mod tests {
         assert!(err.to_string().contains("empty"), "{err}");
         assert!(!out.exists());
         let _ = std::fs::remove_file(&src);
+    }
+
+    #[test]
+    fn rotated_45_and_180_runs_are_skipped_and_untouched() {
+        let cases: [(&str, Vec<u8>); 2] = [
+            ("rot45", razorpdf_core::test_fixtures::rotated45_draft_pdf()),
+            (
+                "rot180",
+                razorpdf_core::test_fixtures::rotated180_draft_pdf(),
+            ),
+        ];
+        for (tag, bytes) in cases {
+            let src = write_pdf(&format!("{tag}-src"), &bytes);
+            let before_extract = extracted(&src);
+            assert!(
+                before_extract.contains("DRAFT"),
+                "{tag} fixture must extract DRAFT: {before_extract}"
+            );
+            let out = temp_path(&format!("{tag}-out"));
+            let report = replace_text(&src, &out, &[rule("DRAFT", "FINAL")], None)
+                .unwrap_or_else(|e| panic!("{tag} replace must succeed as skip: {e}"));
+            assert!(report.replaced.is_empty(), "{tag}: {report:?}");
+            assert_eq!(report.skipped.len(), 1, "{tag}: {report:?}");
+            assert!(
+                report.skipped[0].reason.contains("rotated"),
+                "{tag}: {}",
+                report.skipped[0].reason
+            );
+            let text = extracted(&out);
+            assert!(text.contains("DRAFT"), "{tag} original untouched: {text}");
+            assert!(!text.contains("FINAL"), "{tag}: {text}");
+            let _ = std::fs::remove_file(&src);
+            let _ = std::fs::remove_file(&out);
+        }
+    }
+
+    #[test]
+    fn non_winansi_replacement_is_rejected_before_writing() {
+        let src = write_pdf(
+            "snowman-src",
+            &razorpdf_core::test_fixtures::draft_status_pdf(),
+        );
+        let out = temp_path("snowman-out");
+        let err = replace_text(&src, &out, &[rule("DRAFT", "\u{2603}")], None)
+            .expect_err("snowman replacement must be rejected");
+        assert!(matches!(err, EditError::InvalidTextRule { .. }), "{err:?}");
+        let msg = err.to_string();
+        assert!(
+            msg.contains('\u{2603}') || msg.contains("2603"),
+            "error must name the offending char/code point: {msg}"
+        );
+        assert!(!out.exists(), "no output must be written on rejection");
+        let _ = std::fs::remove_file(&src);
+    }
+
+    #[test]
+    fn winansi_non_ascii_replacement_elan_succeeds() {
+        let src = write_pdf(
+            "elan-src",
+            &razorpdf_core::test_fixtures::draft_status_pdf(),
+        );
+        assert!(extracted(&src).contains("DRAFT"));
+        let out = temp_path("elan-out");
+        let report = replace_text(&src, &out, &[rule("DRAFT", "\u{e9}lan")], None)
+            .expect("e-acute replacement is WinAnsi-representable");
+        assert_eq!(report.replaced.len(), 1, "{report:?}");
+        let text = extracted(&out);
+        assert!(text.contains("\u{e9}lan"), "output text: {text}");
+        assert!(!text.contains("DRAFT"), "output text: {text}");
+        let _ = std::fs::remove_file(&src);
+        let _ = std::fs::remove_file(&out);
+    }
+
+    #[test]
+    fn encrypted_input_names_encrypted_not_no_pages() {
+        let src = write_pdf(
+            "enc-replace-src",
+            &razorpdf_core::test_fixtures::draft_status_pdf(),
+        );
+        let enc = temp_path("enc-replace-input");
+        crate::encrypt(&src, &enc, &"u".repeat(10), &"o".repeat(10)).expect("encrypt fixture");
+        let out = temp_path("enc-replace-out");
+        let err = replace_text(&enc, &out, &[rule("DRAFT", "FINAL")], None)
+            .expect_err("encrypted input must fail");
+        assert!(matches!(err, EditError::Encrypted { .. }), "{err:?}");
+        let msg = err.to_string();
+        assert!(msg.contains("encrypted"), "{msg}");
+        assert!(msg.contains("decrypt"), "{msg}");
+        assert!(
+            !out.exists(),
+            "no output must be written for encrypted input"
+        );
+        let _ = std::fs::remove_file(&src);
+        let _ = std::fs::remove_file(&enc);
     }
 
     #[test]

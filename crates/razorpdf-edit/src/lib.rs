@@ -818,7 +818,7 @@ pub(crate) fn fmt_num(value: f64) -> String {
 }
 
 /// Map one char to its WinAnsiEncoding byte, if it has one.
-fn winansi_byte(c: char) -> Option<u8> {
+pub(crate) fn winansi_byte(c: char) -> Option<u8> {
     let code = c as u32;
     if code < 128 {
         return Some(match c {

@@ -713,6 +713,25 @@ pub fn rotated_draft_pdf() -> Vec<u8> {
     build_pdf_multi(vec![c])
 }
 
+/// `DRAFT` drawn with a 45-degree rotated text matrix for `replace_text`
+/// ambiguity-guard tests: extraction yields a roughly square bbox, so only
+/// the text-matrix check can catch the rotation.
+pub fn rotated45_draft_pdf() -> Vec<u8> {
+    // Tm linear part [0.7071 0.7071 -0.7071 0.7071]: runs up-right from
+    // (120, 300).
+    let c = "BT /F1 14 Tf 0.7071 0.7071 -0.7071 0.7071 120 300 Tm (DRAFT) Tj ET\n".to_string();
+    build_pdf_multi(vec![c])
+}
+
+/// `DRAFT` drawn with a 180-degree rotated text matrix for `replace_text`
+/// ambiguity-guard tests: extraction yields a horizontal-looking bbox, so
+/// only the text-matrix check can catch the rotation.
+pub fn rotated180_draft_pdf() -> Vec<u8> {
+    // Tm linear part [-1 0 0 -1]: runs left from (400, 300), upside down.
+    let c = "BT /F1 14 Tf -1 0 0 -1 400 300 Tm (DRAFT) Tj ET\n".to_string();
+    build_pdf_multi(vec![c])
+}
+
 /// `DRAFT` split across two adjacent same-line spans (`DR` + `AFT`) for
 /// `replace_text` multi-span guard tests.
 pub fn split_draft_pdf() -> Vec<u8> {

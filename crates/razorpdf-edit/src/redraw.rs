@@ -220,7 +220,21 @@ pub async fn redraw_page(
             reason: e.to_string(),
         })?;
 
-    // Decode + budget-guard the returned image before touching the doc.
+    // Budget-guard the returned image header before decoding anything:
+    // a hostile header must be rejected without allocating its pixels.
+    if let Some((width_px, height_px)) = header_dimensions(&image_bytes) {
+        if width_px == 0
+            || height_px == 0
+            || u64::from(width_px) * u64::from(height_px) > MAX_IMAGE_PIXELS
+        {
+            return Err(EditError::Redraw {
+                path: input.to_path_buf(),
+                reason: format!(
+                    "VLM returned image has unacceptable dimensions {width_px}x{height_px}"
+                ),
+            });
+        }
+    }
     let decoded = image::load_from_memory(&image_bytes).map_err(|e| EditError::Redraw {
         path: input.to_path_buf(),
         reason: format!("VLM returned bytes that are not a decodable image: {e}"),
@@ -351,6 +365,18 @@ pub async fn redraw_page(
         width_px,
         height_px,
     })
+}
+
+/// Header-only dimensions of an encoded image (no pixel decode), so a
+/// claimed-oversized image is rejected before any allocation. `None`
+/// when the format/header cannot be read — the full decode below then
+/// reports the decodability error as before.
+fn header_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    image::ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?
+        .into_dimensions()
+        .ok()
 }
 
 /// Invisible (rendering mode 3) OCR layer content for `words`.
@@ -496,13 +522,46 @@ mod tests {
     }
 
     /// A real 2x2 PNG generated at runtime (no remembered constants).
-    fn tiny_png_b64() -> String {
+    fn tiny_png_bytes() -> Vec<u8> {
         let img = image::RgbImage::from_pixel(2, 2, image::Rgb([200, 30, 30]));
         let mut png: Vec<u8> = Vec::new();
         image::DynamicImage::ImageRgb8(img)
             .write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png)
             .expect("encode tiny png");
-        base64::engine::general_purpose::STANDARD.encode(&png)
+        png
+    }
+
+    fn tiny_png_b64() -> String {
+        base64::engine::general_purpose::STANDARD.encode(tiny_png_bytes())
+    }
+
+    /// PNG CRC-32 (zlib polynomial), bitwise — test-only helper so the
+    /// patched IHDR below carries a valid chunk CRC.
+    fn png_crc32(data: &[u8]) -> u32 {
+        let mut crc: u32 = 0xFFFF_FFFF;
+        for &byte in data {
+            crc ^= u32::from(byte);
+            for _ in 0..8 {
+                crc = if crc & 1 != 0 {
+                    (crc >> 1) ^ 0xEDB8_8320
+                } else {
+                    crc >> 1
+                };
+            }
+        }
+        crc ^ 0xFFFF_FFFF
+    }
+
+    /// A PNG whose IHDR claims 16000x16000 while the coded data stays
+    /// tiny: only a header pre-check can reject this without decoding.
+    fn oversized_png_b64() -> String {
+        let mut png = tiny_png_bytes();
+        assert_eq!(&png[12..16], b"IHDR", "fixture layout");
+        png[16..20].copy_from_slice(&16_000u32.to_be_bytes());
+        png[20..24].copy_from_slice(&16_000u32.to_be_bytes());
+        let crc = png_crc32(&png[12..29]);
+        png[29..33].copy_from_slice(&crc.to_be_bytes());
+        base64::engine::general_purpose::STANDARD.encode(png)
     }
 
     #[derive(Clone, Copy)]
@@ -511,6 +570,7 @@ mod tests {
         Http500,
         TextOnly,
         BadImage,
+        OversizedHeader,
     }
 
     /// One-shot local mock endpoint: captures the request body, replies
@@ -559,6 +619,13 @@ mod tests {
                     "200 OK",
                     "{\"choices\":[{\"message\":{\"content\":\"data:image/png;base64,AAAA\"}}]}"
                         .to_string(),
+                ),
+                Scenario::OversizedHeader => (
+                    "200 OK",
+                    format!(
+                        "{{\"choices\":[{{\"message\":{{\"content\":\"![redrawn](data:image/png;base64,{})\"}}}}]}}",
+                        oversized_png_b64()
+                    ),
                 ),
                 Scenario::Http500 => ("500 Internal Server Error", "boom".to_string()),
             };
@@ -692,6 +759,28 @@ mod tests {
             .expect_err("bad image must fail");
         server.join().expect("server thread");
         assert!(err.to_string().contains("decodable"), "{err}");
+        assert!(!out.exists());
+        let _ = std::fs::remove_file(&src);
+    }
+
+    #[tokio::test]
+    async fn oversized_image_header_is_rejected_before_decode() {
+        let src = write_pdf(
+            "bigheader-src",
+            &razorpdf_core::test_fixtures::draft_status_pdf(),
+        );
+        let (port, _captured, server) = spawn_mock(Scenario::OversizedHeader);
+        let out = temp_path("bigheader-out");
+        let err = redraw_page(&src, &out, 1, "make it blue", &config_for(port))
+            .await
+            .expect_err("oversized header must fail");
+        server.join().expect("server thread");
+        assert!(matches!(err, EditError::Redraw { .. }), "{err:?}");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("unacceptable dimensions 16000x16000"),
+            "header pre-check must name the claimed dimensions: {msg}"
+        );
         assert!(!out.exists());
         let _ = std::fs::remove_file(&src);
     }

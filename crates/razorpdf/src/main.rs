@@ -57,7 +57,9 @@ enum Commands {
     FillForm(FillFormArgs),
     /// Redact-and-retype text occurrences (bbox-based; prints a JSON report).
     ReplaceText(ReplaceTextArgs),
-    /// Redraw one page via an image-capable VLM endpoint (JSON report).
+    /// EXPERIMENTAL: redraw one page via an image-capable VLM endpoint —
+    /// sends the rendered page image to the configured endpoint over the
+    /// network (prints a JSON report).
     Redraw(RedrawArgs),
 }
 
