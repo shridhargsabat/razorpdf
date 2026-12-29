@@ -377,14 +377,16 @@ read-only. `redraw_pdf_page` is the only editing tool marked
 Limits: cross-document links are not rewritten, annotations travel with
 their page as-is, `split` drops the outline, and encrypted inputs must be
 decrypted before editing unless they open with an empty user password.
-Stamps never modify the input file. AcroForm filling covers
+Stamps write to the output path and never modify the input file —
+unless the output path is the same file as the input, in which case
+the input is overwritten. AcroForm filling covers
 text/checkbox/radio/dropdown widgets (rich-text and custom-appearance
 widgets are out of scope and get a regenerated simple appearance);
 `flatten` fidelity is verified for simple widgets.
 `replace_text` is **bbox-based, not a layout rewrite**: it blanks the
 matching text operators, paints the occurrence bbox, and retypes in
 base-14 Helvetica at the original baseline (sized to fit, or your
-`--font_size`); it does not reflow surrounding text, subset fonts, or
+`--font-size`); it does not reflow surrounding text, subset fonts, or
 rewrite glyphs in place — matches spanning multiple spans, in
 rotated/vertical runs, or overflowing their bbox are reported
 (`skipped`/`overflowed`) and left untouched.

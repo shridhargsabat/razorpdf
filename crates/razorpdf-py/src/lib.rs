@@ -152,8 +152,12 @@ fn to_markdown(
     use_cache: bool,
 ) -> PyResult<String> {
     let path = path.to_string();
+    // `to_markdown` has no `ocr` keyword, so resolve `RAZORPDF_OCR`
+    // here: an invalid value must error (naming 'tesseract' / 'none')
+    // instead of silently falling back via `VlmConfig::default`.
+    let ocr_mode = parse_ocr(None)?;
     let doc = py
-        .detach(|| assemble_sync(&path, None, None, stitch_pages, use_cache, None))
+        .detach(|| assemble_sync(&path, None, None, stitch_pages, use_cache, Some(ocr_mode)))
         .map_err(PyRuntimeError::new_err)?;
     Ok(doc.markdown)
 }

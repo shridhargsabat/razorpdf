@@ -31,6 +31,30 @@ jobs:
           [ "v$CARGO_VER" = "$TAG" ] || { echo "tag does not match Cargo version"; exit 1; }
           [ "v$PY_VER" = "$TAG" ] || { echo "tag does not match pyproject version"; exit 1; }
 
+  # Gate for every publish job below: a tag must never ship crates, wheels,
+  # binaries, or a `latest` Docker image from a tree that does not pass the
+  # same checks as CI (D19/D27).
+  test:
+    name: test + clippy + fmt
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - uses: Swatinem/rust-cache@v2
+      # razorpdf-py (PyO3) builds as part of --workspace; its build
+      # script needs a Python interpreter on PATH (mirrors ci.yml).
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: fmt
+        run: cargo fmt --all -- --check
+      - name: clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: test
+        run: cargo test --workspace
+
   cli:
     name: cli (${{ matrix.target }})
     strategy:
@@ -156,7 +180,7 @@ jobs:
 
   publish:
     name: publish release
-    needs: [preflight, cli, wheels]
+    needs: [preflight, test, cli, wheels]
     if: startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-latest
     steps:
@@ -180,7 +204,7 @@ jobs:
   # GitHub contexts (ref_name via env); no untrusted issue/PR input anywhere.
   pypi:
     name: publish PyPI
-    needs: [preflight, wheels]
+    needs: [preflight, test, wheels]
     if: startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-latest
     environment: pypi
@@ -197,7 +221,7 @@ jobs:
 
   crates:
     name: publish crates.io
-    needs: [preflight]
+    needs: [preflight, test, cli, wheels]
     if: startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-latest
     steps:
@@ -254,6 +278,11 @@ jobs:
   docker:
     name: push GHCR image
     # Runs on tags AND manual dispatch (dispatch pushes a :main tag for testing).
+    # Gated on the builds + tests like every other publish job (D19/D27):
+    # `preflight` only runs on tags, so on dispatch it is skipped and the
+    # push is allowed; a *failed* preflight (tag/version mismatch) blocks it.
+    needs: [preflight, test, cli, wheels]
+    if: ${{ always() && needs.test.result == 'success' && needs.cli.result == 'success' && needs.wheels.result == 'success' && (needs.preflight.result == 'success' || needs.preflight.result == 'skipped') }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4

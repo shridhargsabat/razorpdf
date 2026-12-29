@@ -62,6 +62,27 @@ def test_to_markdown():
     assert "| Milk | 2 | 3.10 |" in md
 
 
+def test_to_markdown_invalid_ocr_env_raises():
+    import razorpdf
+
+    previous = os.environ.get("RAZORPDF_OCR")
+    os.environ["RAZORPDF_OCR"] = "tessearct"
+    try:
+        razorpdf.to_markdown(fixture("bordered_table"))
+    except ValueError as exc:
+        message = str(exc)
+        assert "RAZORPDF_OCR" in message, message
+        assert "tessearct" in message, message
+        assert "'none'" in message and "'tesseract'" in message, message
+    else:
+        raise AssertionError("expected ValueError for invalid RAZORPDF_OCR")
+    finally:
+        if previous is None:
+            os.environ.pop("RAZORPDF_OCR", None)
+        else:
+            os.environ["RAZORPDF_OCR"] = previous
+
+
 def test_messy_without_vlm_keeps_raw_text():
     import razorpdf
 
@@ -111,6 +132,7 @@ def main():
     tests = [
         test_parse_file_shape,
         test_to_markdown,
+        test_to_markdown_invalid_ocr_env_raises,
         test_messy_without_vlm_keeps_raw_text,
         test_missing_file_raises,
         test_canvas_source_kwarg,
