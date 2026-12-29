@@ -620,12 +620,43 @@ fn apply_value(doc: &mut Document, info: &FieldInfo, value: &FieldValue) -> Resu
             Ok(())
         }
         FieldType::Checkbox | FieldType::Radio => {
-            let on_name = info
+            // Each widget owns its export (on-state) name; a radio group
+            // must keep them per-widget or every widget's appearance
+            // collapses to the first widget's key and `/AS` points at a
+            // state most widgets do not have (the selection renders
+            // nowhere and flatten drops it).
+            let per_widget_on: Vec<String> = info
                 .widgets
+                .iter()
+                .map(|w| widget_on_state(doc, *w))
+                .collect();
+            let first_on = per_widget_on
                 .first()
-                .map_or_else(|| "Yes".to_string(), |w| widget_on_state(doc, *w));
+                .cloned()
+                .unwrap_or_else(|| "Yes".to_string());
+            // Accepted values: every widget's on-state, plus /Off.
+            let mut accepted: Vec<String> = Vec::new();
+            for name in per_widget_on.iter().chain(std::iter::once(&first_on)) {
+                if !accepted.contains(name) {
+                    accepted.push(name.clone());
+                }
+            }
+            if !accepted.iter().any(|n| n == "Off") {
+                accepted.push("Off".to_string());
+            }
+            let accepted_list = accepted.join(", ");
+            let invalid_export = |given: &str| {
+                invalid(format!(
+                    "unknown export value '{given}' for this {} field: accepted values are {accepted_list}",
+                    if matches!(info.field_type, FieldType::Radio) {
+                        "radio"
+                    } else {
+                        "checkbox"
+                    }
+                ))
+            };
             let state = match value {
-                FieldValue::Bool(true) => on_name.clone(),
+                FieldValue::Bool(true) => first_on.clone(),
                 FieldValue::Bool(false) => "Off".to_string(),
                 FieldValue::Text(text) => {
                     let trimmed = text.trim();
@@ -634,33 +665,46 @@ fn apply_value(doc: &mut Document, info: &FieldInfo, value: &FieldValue) -> Resu
                         || trimmed.eq_ignore_ascii_case("on")
                         || trimmed == "1"
                     {
-                        on_name.clone()
+                        first_on.clone()
                     } else if trimmed.eq_ignore_ascii_case("false")
                         || trimmed.eq_ignore_ascii_case("off")
                         || trimmed == "0"
                         || trimmed.is_empty()
                     {
                         "Off".to_string()
-                    } else {
+                    } else if per_widget_on.iter().any(|on| on == trimmed) {
                         trimmed.to_string()
+                    } else {
+                        return Err(invalid_export(trimmed));
                     }
                 }
             };
             if let Ok(dict) = doc.get_dictionary_mut(info.field_id) {
                 dict.set("V", Object::Name(state.as_bytes().to_vec()));
             }
-            for widget_id in &info.widgets {
+            for (idx, widget_id) in info.widgets.iter().enumerate() {
+                let on_name = per_widget_on
+                    .get(idx)
+                    .cloned()
+                    .unwrap_or_else(|| first_on.clone());
                 let rect = widget_rect(doc, *widget_id);
                 let on_id = button_state_stream(doc, rect, true);
                 let off_id = button_state_stream(doc, rect, false);
                 let mut normal = Dictionary::new();
                 normal.set(on_name.as_bytes(), Object::Reference(on_id));
                 normal.set(b"Off", Object::Reference(off_id));
+                // Per-widget AS: only the widget whose own on-state is the
+                // selected value shows its on appearance; others show /Off.
+                let widget_as = if state != "Off" && state == on_name {
+                    on_name.clone()
+                } else {
+                    "Off".to_string()
+                };
                 if let Ok(dict) = doc.get_dictionary_mut(*widget_id) {
                     let mut ap = Dictionary::new();
                     ap.set("N", Object::Dictionary(normal));
                     dict.set("AP", Object::Dictionary(ap));
-                    dict.set("AS", Object::Name(state.as_bytes().to_vec()));
+                    dict.set("AS", Object::Name(widget_as.as_bytes().to_vec()));
                 }
             }
             Ok(())
@@ -1050,6 +1094,109 @@ mod tests {
         path
     }
 
+    /// Two-widget radio group `Choice` (Choice1/Choice2), one page.
+    /// Returns (path, field_id, widget1_id, widget2_id).
+    fn radio_form_fixture(tag: &str) -> (PathBuf, ObjectId, ObjectId, ObjectId) {
+        let mut doc = Document::with_version("1.7");
+        let content_id = crate::add_stream_object(
+            &mut doc,
+            Dictionary::new(),
+            b"BT /F1 11 Tf 72 700 Td (Radio page) Tj ET\n".to_vec(),
+        );
+        let push_widget = |doc: &mut Document,
+                           on: &str,
+                           r: (f32, f32, f32, f32),
+                           off_id: ObjectId,
+                           on_id: ObjectId| {
+            let mut dict = Dictionary::new();
+            dict.set("Type", Object::Name(b"Annot".to_vec()));
+            dict.set("Subtype", Object::Name(b"Widget".to_vec()));
+            dict.set("Rect", rect(r.0, r.1, r.2, r.3));
+            dict.set("AS", Object::Name(b"Off".to_vec()));
+            let mut normal = Dictionary::new();
+            normal.set(on.as_bytes(), Object::Reference(on_id));
+            normal.set(b"Off", Object::Reference(off_id));
+            let mut ap = Dictionary::new();
+            ap.set("N", Object::Dictionary(normal));
+            dict.set("AP", Object::Dictionary(ap));
+            doc.add_object(Object::Dictionary(dict))
+        };
+        // Placeholder stream for the reused /Off appearance.
+        let off_id = crate::add_stream_object(&mut doc, Dictionary::new(), Vec::new());
+        let on1_id = crate::add_stream_object(&mut doc, Dictionary::new(), b"mark1\n".to_vec());
+        let on2_id = crate::add_stream_object(&mut doc, Dictionary::new(), b"mark2\n".to_vec());
+        let w1 = push_widget(
+            &mut doc,
+            "Choice1",
+            (72.0, 590.0, 86.0, 604.0),
+            off_id,
+            on1_id,
+        );
+        let w2 = push_widget(
+            &mut doc,
+            "Choice2",
+            (100.0, 590.0, 120.0, 610.0),
+            off_id,
+            on2_id,
+        );
+
+        let mut field = Dictionary::new();
+        field.set("FT", Object::Name(b"Btn".to_vec()));
+        field.set("Ff", Object::Integer(1 << 15));
+        field.set("T", Object::string_literal("Choice"));
+        field.set("V", Object::Name(b"Off".to_vec()));
+        field.set(
+            "Kids",
+            Object::Array(vec![Object::Reference(w1), Object::Reference(w2)]),
+        );
+        let field_id = doc.add_object(Object::Dictionary(field));
+        for w in [w1, w2] {
+            if let Ok(Object::Dictionary(d)) = doc.get_object_mut(w) {
+                d.set("Parent", Object::Reference(field_id));
+            }
+        }
+
+        let mut pages = Dictionary::new();
+        pages.set("Type", Object::Name(b"Pages".to_vec()));
+        pages.set("Count", Object::Integer(1));
+        let pages_id = doc.add_object(Object::Dictionary(pages));
+
+        let mut page = Dictionary::new();
+        page.set("Type", Object::Name(b"Page".to_vec()));
+        page.set("Parent", Object::Reference(pages_id));
+        page.set(
+            "MediaBox",
+            Object::Array(vec![
+                Object::Integer(0),
+                Object::Integer(0),
+                Object::Integer(612),
+                Object::Integer(792),
+            ]),
+        );
+        page.set("Contents", Object::Reference(content_id));
+        page.set(
+            "Annots",
+            Object::Array(vec![Object::Reference(w1), Object::Reference(w2)]),
+        );
+        let page_id = doc.add_object(Object::Dictionary(page));
+        if let Ok(Object::Dictionary(pages_dict)) = doc.get_object_mut(pages_id) {
+            pages_dict.set("Kids", Object::Array(vec![Object::Reference(page_id)]));
+        }
+
+        let mut acro = Dictionary::new();
+        acro.set("Fields", Object::Array(vec![Object::Reference(field_id)]));
+        let mut catalog = Dictionary::new();
+        catalog.set("Type", Object::Name(b"Catalog".to_vec()));
+        catalog.set("Pages", Object::Reference(pages_id));
+        catalog.set("AcroForm", Object::Dictionary(acro));
+        let catalog_id = doc.add_object(Object::Dictionary(catalog));
+        doc.trailer.set("Root", Object::Reference(catalog_id));
+
+        let path = temp_path(tag);
+        doc.save(&path).expect("write radio fixture");
+        (path, field_id, w1, w2)
+    }
+
     fn page_content_bytes(path: &Path) -> Vec<u8> {
         let doc = Document::load(path).expect("reload");
         let page_id = *doc.get_pages().get(&1).expect("page 1");
@@ -1100,6 +1247,7 @@ mod tests {
     #[test]
     fn fill_form_roundtrips_values_including_non_ascii() {
         let src = form_fixture("fill");
+        let before_bytes = std::fs::read(&src).expect("read input");
         let out = temp_path("fill-out");
         let mut values = BTreeMap::new();
         values.insert(
@@ -1120,9 +1268,101 @@ mod tests {
         );
         assert_eq!(by_name["Subscribe"].value.as_deref(), Some("Yes"));
         assert_eq!(by_name["Color"].value.as_deref(), Some("Green"));
+        // Input file byte-identical.
+        assert_eq!(std::fs::read(&src).expect("reread input"), before_bytes);
         for p in [&src, &out] {
             let _ = std::fs::remove_file(p);
         }
+    }
+
+    #[test]
+    fn fill_radio_two_widgets_per_widget_as_and_flatten_bakes_mark() {
+        let (src, field_id, w1, w2) = radio_form_fixture("radio2");
+        let before_bytes = std::fs::read(&src).expect("read input");
+        let out = temp_path("radio2-out");
+        let mut values = BTreeMap::new();
+        values.insert(
+            "Choice".to_string(),
+            FieldValue::Text("Choice2".to_string()),
+        );
+        fill_form(&src, &out, &values, false).expect("fill radio");
+        assert_eq!(std::fs::read(&src).expect("reread input"), before_bytes);
+
+        let doc = Document::load(&out).expect("reload filled radio");
+        let field = doc.get_dictionary(field_id).expect("field dict");
+        assert_eq!(
+            dict_get_name(field, b"V").as_deref(),
+            Some(b"Choice2".as_slice())
+        );
+        let widget_state = |doc: &Document, id: ObjectId| {
+            let dict = doc.get_dictionary(id).expect("widget dict");
+            let as_name = dict_get_name(dict, b"AS").expect("AS");
+            let ap = resolve_dict(doc, dict.get(b"AP").expect("AP")).expect("AP dict");
+            let normal = resolve_dict(doc, ap.get(b"N").expect("N")).expect("N dict");
+            let mut keys: Vec<String> = normal
+                .iter()
+                .map(|(k, _)| String::from_utf8_lossy(k).into_owned())
+                .collect();
+            keys.sort();
+            (String::from_utf8_lossy(&as_name).into_owned(), keys)
+        };
+        assert_eq!(
+            widget_state(&doc, w1),
+            (
+                "Off".to_string(),
+                vec!["Choice1".to_string(), "Off".to_string()]
+            ),
+            "widget 1 must keep its own on-state and show /Off"
+        );
+        assert_eq!(
+            widget_state(&doc, w2),
+            (
+                "Choice2".to_string(),
+                vec!["Choice2".to_string(), "Off".to_string()]
+            ),
+            "widget 2 must carry its own on-state as AS"
+        );
+
+        // Flatten: the selected widget's mark (20x20 box -> 18 18) is baked
+        // into page content; the unselected widget's 12 12 mark is not.
+        let flat = temp_path("radio2-flat");
+        fill_form(&src, &flat, &values, true).expect("flatten radio");
+        assert_eq!(std::fs::read(&src).expect("reread input"), before_bytes);
+        let content = page_content_bytes(&flat);
+        assert!(
+            content.windows(7).any(|w| w == b"18 18 l"),
+            "selected radio mark not baked: {}",
+            String::from_utf8_lossy(&content)
+        );
+        assert!(
+            !content.windows(7).any(|w| w == b"12 12 l"),
+            "unselected radio mark baked: {}",
+            String::from_utf8_lossy(&content)
+        );
+        for p in [&src, &out, &flat] {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+
+    #[test]
+    fn fill_radio_unknown_export_errors_naming_field_and_accepted() {
+        let (src, _field_id, _w1, _w2) = radio_form_fixture("radio-bad");
+        let out = temp_path("radio-bad-out");
+        let mut values = BTreeMap::new();
+        values.insert("Choice".to_string(), FieldValue::Text("Bogus".to_string()));
+        let err = fill_form(&src, &out, &values, false).expect_err("unknown export must fail");
+        assert!(
+            matches!(err, EditError::InvalidFieldValue { .. }),
+            "{err:?}"
+        );
+        let msg = err.to_string();
+        assert!(msg.contains("Choice"), "{msg}");
+        assert!(msg.contains("Bogus"), "{msg}");
+        assert!(msg.contains("Choice1"), "{msg}");
+        assert!(msg.contains("Choice2"), "{msg}");
+        assert!(msg.contains("Off"), "{msg}");
+        assert!(!out.exists(), "no output on unknown export");
+        let _ = std::fs::remove_file(&src);
     }
 
     #[test]
@@ -1157,6 +1397,7 @@ mod tests {
     #[test]
     fn flatten_removes_fields_and_bakes_text_into_page_content() {
         let src = form_fixture("flatten");
+        let before_bytes = std::fs::read(&src).expect("read input");
         let out = temp_path("flatten-out");
         let mut values = BTreeMap::new();
         values.insert(
@@ -1189,6 +1430,7 @@ mod tests {
             .collect::<Vec<_>>()
             .join(" ");
         assert!(joined.contains("FlattenMe77"), "extracted: {joined}");
+        assert_eq!(std::fs::read(&src).expect("reread input"), before_bytes);
         for p in [&src, &out] {
             let _ = std::fs::remove_file(p);
         }

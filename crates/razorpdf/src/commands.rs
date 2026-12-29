@@ -311,14 +311,27 @@ pub fn decrypt(input: &Path, output: &Path, password: &str) -> Result<()> {
 pub fn parse_color(spec: &str) -> Result<[f32; 3]> {
     let spec = spec.trim();
     if let Some(hex) = spec.strip_prefix('#') {
-        if hex.len() != 6 {
+        // Parse from bytes: slicing a `&str` at byte indices inside a
+        // multi-byte char panics, which would kill e.g. the MCP server.
+        let bytes = hex.as_bytes();
+        if bytes.len() != 6 {
             anyhow::bail!("invalid colour '{spec}': expected #RRGGBB or r,g,b");
         }
+        let hex_val = |b: u8| -> Option<u8> {
+            match b {
+                b'0'..=b'9' => Some(b - b'0'),
+                b'a'..=b'f' => Some(b - b'a' + 10),
+                b'A'..=b'F' => Some(b - b'A' + 10),
+                _ => None,
+            }
+        };
         let mut rgb = [0f32; 3];
         for (i, component) in rgb.iter_mut().enumerate() {
-            let byte = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).map_err(|_| {
-                anyhow::anyhow!("invalid colour '{spec}': expected #RRGGBB or r,g,b")
-            })?;
+            let (hi, lo) = (bytes[i * 2], bytes[i * 2 + 1]);
+            let byte = match (hex_val(hi), hex_val(lo)) {
+                (Some(hi), Some(lo)) => hi * 16 + lo,
+                _ => anyhow::bail!("invalid colour '{spec}': expected #RRGGBB or r,g,b"),
+            };
             *component = f32::from(byte) / 255.0;
         }
         return Ok(rgb);
@@ -412,4 +425,26 @@ pub fn fill_form(input: &Path, output: &Path, values_path: &Path, flatten: bool)
         "flatten": flatten,
         "filled": count,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_color_multibyte_hex_errors_without_panicking() {
+        // Each of these is 6 bytes but not 6 hex digits / splits a char
+        // when sliced as `&str[..]`; all must be a typed Err, never a panic.
+        for spec in ["#ééé", "#aé12é", "#€€", "#12é456"] {
+            let err = parse_color(spec).expect_err("multibyte hex must fail");
+            assert!(err.to_string().contains("invalid colour"), "{spec}: {err}");
+        }
+        assert_eq!(
+            parse_color("#FF8000").expect("valid hex"),
+            [1.0, 128.0 / 255.0, 0.0]
+        );
+        assert_eq!(parse_color("#ff8000").expect("lowercase hex").len(), 3);
+        assert!(parse_color("#GGGGGG").is_err());
+        assert!(parse_color("#FFF").is_err());
+    }
 }

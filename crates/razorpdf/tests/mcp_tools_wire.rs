@@ -541,3 +541,35 @@ fn wire_stamp_watermark_and_form_tools_over_stdio() {
         tool_text(&unknown)
     );
 }
+
+#[test]
+fn wire_stamp_pdf_multibyte_colour_errors_and_server_survives() {
+    let src = fixture_pdf(
+        "wire-p2-colour-src",
+        razorpdf_core::test_fixtures::single_col_clean_pdf(),
+    );
+    let mut mcp = McpClient::spawn();
+    // Multibyte #hex colour: must be a tool error, not a panic that kills
+    // the stdio server (previously exit 101 with no JSON-RPC response).
+    let bad = mcp.call_tool(
+        "stamp_pdf",
+        serde_json::json!({
+            "path": src, "output": output_pdf("wire-p2-colour-out"), "text": "X",
+            "color": "#ééé"
+        }),
+    );
+    assert!(is_tool_error(&bad), "expected tool error, got {bad}");
+    assert!(
+        tool_text(&bad).contains("invalid colour"),
+        "{}",
+        tool_text(&bad)
+    );
+    // Server is still alive and answers the next request.
+    let pong = mcp.request("ping", serde_json::json!({}));
+    assert_eq!(pong["result"], serde_json::json!({}));
+    let listed = mcp.request("tools/list", serde_json::json!({}));
+    assert_eq!(
+        listed["result"]["tools"].as_array().expect("tools").len(),
+        19
+    );
+}

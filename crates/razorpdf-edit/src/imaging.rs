@@ -14,7 +14,7 @@ use serde::Serialize;
 use crate::{
     add_page_content, add_page_resource, add_stream_object, escape_pdf_literal, fmt_num, load,
     materialise_inherited_page_attrs, page_box, parse_page_range, remap_object, resolve_dict, save,
-    validate_opacity, winansi_bytes, EditError,
+    validate_opacity, winansi_bytes, EditError, MAX_OBJECT_DEPTH,
 };
 
 /// Report returned by [`stamp_text`] and [`stamp_image`].
@@ -408,6 +408,56 @@ fn page_content_bytes(doc: &Document, page_id: ObjectId) -> Result<Vec<u8>, Edit
     Ok(out)
 }
 
+/// Object ids reachable from the stamp page's entries, excluding
+/// `/Parent` (the page tree, which would pull in every stamp page) and
+/// `/Annots` (annotations are not carried). Bounded by the visited set:
+/// each id is enqueued/processed once, so hostile cycles terminate.
+fn reachable_stamp_ids(doc: &Document, page_id: ObjectId) -> std::collections::HashSet<ObjectId> {
+    fn collect_refs(obj: &Object, depth: usize, out: &mut Vec<ObjectId>) {
+        if depth > MAX_OBJECT_DEPTH {
+            return;
+        }
+        match obj {
+            Object::Reference(id) => out.push(*id),
+            Object::Array(items) => {
+                for item in items {
+                    collect_refs(item, depth + 1, out);
+                }
+            }
+            Object::Dictionary(dict) => {
+                for (_, value) in dict.iter() {
+                    collect_refs(value, depth + 1, out);
+                }
+            }
+            Object::Stream(stream) => {
+                for (_, value) in stream.dict.iter() {
+                    collect_refs(value, depth + 1, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut reachable = std::collections::HashSet::new();
+    let mut worklist: Vec<ObjectId> = Vec::new();
+    if let Ok(page) = doc.get_dictionary(page_id) {
+        for (key, value) in page.iter() {
+            if key == b"Parent" || key == b"Annots" {
+                continue;
+            }
+            collect_refs(value, 0, &mut worklist);
+        }
+    }
+    while let Some(id) = worklist.pop() {
+        if !reachable.insert(id) {
+            continue;
+        }
+        if let Ok(obj) = doc.get_object(id) {
+            collect_refs(obj, 0, &mut worklist);
+        }
+    }
+    reachable
+}
+
 /// Overlay (or, with `under = true`, underlay) the first page of
 /// `stamp_pdf` onto every page of `input`, writing `out`.
 ///
@@ -463,14 +513,23 @@ pub fn watermark(
             .unwrap_or_default()
     };
 
-    // Copy every stamp-document object into the target with fresh ids,
-    // remapping references, then build the stamp page as a Form XObject.
-    let mut map: HashMap<ObjectId, ObjectId> = HashMap::with_capacity(stamp_doc.objects.len());
+    // Copy only the objects reachable from the stamp page (fonts, images,
+    // content, ...) with fresh ids, remapping references, then build the
+    // stamp page as a Form XObject. Unreachable stamp objects (other
+    // pages, orphans, the stamp page itself) are not copied.
+    let reachable = reachable_stamp_ids(&stamp_doc, stamp_page_id);
+    let mut map: HashMap<ObjectId, ObjectId> = HashMap::with_capacity(reachable.len());
     for old_id in stamp_doc.objects.keys() {
+        if !reachable.contains(old_id) {
+            continue;
+        }
         doc.max_id += 1;
         map.insert(*old_id, (doc.max_id, 0));
     }
     for (old_id, object) in &stamp_doc.objects {
+        if !reachable.contains(old_id) {
+            continue;
+        }
         let mut cloned = object.clone();
         remap_object(&mut cloned, &map, 0).map_err(|()| EditError::NestingTooDeep {
             path: stamp_pdf.to_path_buf(),
@@ -759,6 +818,7 @@ mod tests {
             .save(&img_path)
             .expect("write png");
         assert!(std::fs::read(&img_path).expect("png bytes").len() > 20);
+        let src_before = std::fs::read(&src).expect("read input");
 
         let missing = temp_path("img-missing", "png");
         let missing_out = temp_path("img-missing-out", "pdf");
@@ -799,6 +859,8 @@ mod tests {
             Some(2)
         );
         assert!(stream.dict.get(b"SMask").is_ok(), "alpha SMask expected");
+        // Input file byte-identical.
+        assert_eq!(std::fs::read(&src).expect("reread input"), src_before);
         for p in [&src, &img_path, &out] {
             let _ = std::fs::remove_file(p);
         }
@@ -810,10 +872,12 @@ mod tests {
             "wm-src",
             &razorpdf_core::test_fixtures::split_paragraph_pdf(),
         );
+        let src_before = std::fs::read(&src).expect("read input");
         let stamp = write_pdf(
             "wm-stamp",
             &razorpdf_core::test_fixtures::single_col_clean_pdf(),
         );
+        let stamp_before = std::fs::read(&stamp).expect("read stamp");
         for under in [false, true] {
             let out = temp_path(if under { "wm-under" } else { "wm-over" }, "pdf");
             let report = watermark(&src, &out, &stamp, under).expect("watermark");
@@ -843,7 +907,120 @@ mod tests {
             }
             let _ = std::fs::remove_file(&out);
         }
+        // Input and stamp files byte-identical.
+        assert_eq!(std::fs::read(&src).expect("reread input"), src_before);
+        assert_eq!(std::fs::read(&stamp).expect("reread stamp"), stamp_before);
         for p in [&src, &stamp] {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+
+    #[test]
+    fn stamp_text_em_dash_draws_winansi_glyph_not_question_mark() {
+        let src = write_pdf(
+            "stamp-dash-src",
+            &razorpdf_core::test_fixtures::single_col_clean_pdf(),
+        );
+        let out = temp_path("stamp-dash-out", "pdf");
+        stamp_text(
+            &src,
+            &out,
+            None,
+            "A—B",
+            72.0,
+            700.0,
+            18.0,
+            0.0,
+            1.0,
+            [0.0; 3],
+            "Helvetica",
+        )
+        .expect("stamp_text em dash");
+        let content = page_content(&out, 1);
+        // Em dash is WinAnsi 0x97, written as an octal escape in the literal.
+        assert!(
+            content.windows(4).any(|w| w == b"\\227"),
+            "em-dash WinAnsi byte (\\227) missing: {}",
+            String::from_utf8_lossy(&content)
+        );
+        assert!(
+            !content.windows(3).any(|w| w == b"A?B"),
+            "em dash degraded to '?': {}",
+            String::from_utf8_lossy(&content)
+        );
+        for p in [&src, &out] {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+
+    /// One-page stamp PDF whose reachable objects are exactly its font and
+    /// content stream, plus one orphan object no page references.
+    fn stamp_fixture_with_orphan(tag: &str) -> PathBuf {
+        let mut doc = Document::with_version("1.7");
+        let mut font = Dictionary::new();
+        font.set("Type", Object::Name(b"Font".to_vec()));
+        font.set("Subtype", Object::Name(b"Type1".to_vec()));
+        font.set("BaseFont", Object::Name(b"Helvetica".to_vec()));
+        let font_id = doc.add_object(Object::Dictionary(font));
+        let content_id =
+            crate::add_stream_object(&mut doc, Dictionary::new(), b"BT (WM) Tj ET\n".to_vec());
+        let orphan_id = doc.add_object(Object::string_literal("ZZZUNREACHABLE77"));
+        let _ = orphan_id;
+        let mut pages = Dictionary::new();
+        pages.set("Type", Object::Name(b"Pages".to_vec()));
+        pages.set("Count", Object::Integer(1));
+        let pages_id = doc.add_object(Object::Dictionary(pages));
+        let mut fonts = Dictionary::new();
+        fonts.set("F1", Object::Reference(font_id));
+        let mut resources = Dictionary::new();
+        resources.set("Font", Object::Dictionary(fonts));
+        let mut page = Dictionary::new();
+        page.set("Type", Object::Name(b"Page".to_vec()));
+        page.set("Parent", Object::Reference(pages_id));
+        page.set(
+            "MediaBox",
+            Object::Array(vec![
+                Object::Integer(0),
+                Object::Integer(0),
+                Object::Integer(612),
+                Object::Integer(792),
+            ]),
+        );
+        page.set("Contents", Object::Reference(content_id));
+        page.set("Resources", Object::Dictionary(resources));
+        let page_id = doc.add_object(Object::Dictionary(page));
+        if let Ok(Object::Dictionary(pages_dict)) = doc.get_object_mut(pages_id) {
+            pages_dict.set("Kids", Object::Array(vec![Object::Reference(page_id)]));
+        }
+        let mut catalog = Dictionary::new();
+        catalog.set("Type", Object::Name(b"Catalog".to_vec()));
+        catalog.set("Pages", Object::Reference(pages_id));
+        let catalog_id = doc.add_object(Object::Dictionary(catalog));
+        doc.trailer.set("Root", Object::Reference(catalog_id));
+        let path = temp_path(tag, "pdf");
+        doc.save(&path).expect("write stamp fixture");
+        path
+    }
+
+    #[test]
+    fn watermark_copies_only_reachable_stamp_objects() {
+        let src = write_pdf(
+            "wm-prune-src",
+            &razorpdf_core::test_fixtures::single_col_clean_pdf(),
+        );
+        let src_count = Document::load(&src).expect("load src").objects.len();
+        let stamp = stamp_fixture_with_orphan("wm-prune-stamp");
+        let out = temp_path("wm-prune-out", "pdf");
+        watermark(&src, &out, &stamp, false).expect("watermark");
+        let doc = Document::load(&out).expect("reload watermarked");
+        // +2 reachable copies (font, content) +1 form XObject +1 page content.
+        assert_eq!(doc.objects.len(), src_count + 4, "object count");
+        let rendered: Vec<String> = doc.objects.values().map(|o| format!("{o:?}")).collect();
+        assert!(
+            !rendered.iter().any(|o| o.contains("ZZZUNREACHABLE77")),
+            "unreachable stamp object copied: {rendered:?}"
+        );
+        for p in [&src, &stamp, &out] {
             let _ = std::fs::remove_file(p);
         }
     }

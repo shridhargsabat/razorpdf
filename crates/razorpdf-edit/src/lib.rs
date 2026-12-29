@@ -795,25 +795,58 @@ pub(crate) fn fmt_num(value: f64) -> String {
     }
 }
 
+/// Map one char to its WinAnsiEncoding byte, if it has one.
+fn winansi_byte(c: char) -> Option<u8> {
+    let code = c as u32;
+    if code < 128 {
+        return Some(match c {
+            '\r' | '\n' | '\t' => b' ',
+            _ => code as u8,
+        });
+    }
+    if (160..=255).contains(&code) {
+        return Some(code as u8);
+    }
+    // PDF WinAnsiEncoding 0x80..=0x9F repertoire (undefined slots omitted).
+    Some(match c {
+        '\u{20AC}' => 0x80, // Euro
+        '\u{201A}' => 0x82, // single low-9 quote
+        '\u{0192}' => 0x83, // florin
+        '\u{201E}' => 0x84, // double low-9 quote
+        '\u{2026}' => 0x85, // ellipsis
+        '\u{2020}' => 0x86, // dagger
+        '\u{2021}' => 0x87, // double dagger
+        '\u{02C6}' => 0x88, // modifier circumflex
+        '\u{2030}' => 0x89, // per mille
+        '\u{0160}' => 0x8A, // S caron
+        '\u{2039}' => 0x8B, // single left angle quote
+        '\u{0152}' => 0x8C, // OE ligature
+        '\u{017D}' => 0x8E, // Z caron
+        '\u{2018}' => 0x91, // left single quote
+        '\u{2019}' => 0x92, // right single quote
+        '\u{201C}' => 0x93, // left double quote
+        '\u{201D}' => 0x94, // right double quote
+        '\u{2022}' => 0x95, // bullet
+        '\u{2013}' => 0x96, // en dash
+        '\u{2014}' => 0x97, // em dash
+        '\u{02DC}' => 0x98, // small tilde
+        '\u{2122}' => 0x99, // trademark
+        '\u{0161}' => 0x9A, // s caron
+        '\u{203A}' => 0x9B, // single right angle quote
+        '\u{0153}' => 0x9C, // oe ligature
+        '\u{017E}' => 0x9E, // z caron
+        '\u{0178}' => 0x9F, // Y diaeresis
+        _ => return None,
+    })
+}
+
 /// Map text to WinAnsi bytes (base-14 font encoding): ASCII as-is, Latin-1
-/// supplement as single bytes, everything else `?`. Used only for drawing
+/// supplement as single bytes, the WinAnsi 0x80–0x9F punctuation repertoire
+/// mapped to its bytes, everything else `?`. Used only for drawing
 /// with base-14 fonts; `/V` values keep full Unicode via [`encode_pdf_text`].
 pub(crate) fn winansi_bytes(text: &str) -> Vec<u8> {
     text.chars()
-        .map(|c| {
-            let code = c as u32;
-            if code < 128 {
-                if c == '\r' || c == '\n' || c == '\t' {
-                    b' '
-                } else {
-                    code as u8
-                }
-            } else if (160..=255).contains(&code) {
-                code as u8
-            } else {
-                b'?'
-            }
-        })
+        .map(|c| winansi_byte(c).unwrap_or(b'?'))
         .collect()
 }
 
@@ -1607,5 +1640,51 @@ mod tests {
         for p in [&src, &enc, &dec, &dec_owner, &enc_utf8, &dec_utf8] {
             let _ = std::fs::remove_file(p);
         }
+    }
+
+    #[test]
+    fn winansi_bytes_maps_punctuation_repertoire() {
+        // (char, WinAnsi byte) for the 0x80-0x9F repertoire; a regression to
+        // `?` for any of these loses the glyph in drawn stamps/appearances.
+        let cases: &[(char, u8)] = &[
+            ('\u{20AC}', 0x80),
+            ('\u{201A}', 0x82),
+            ('\u{0192}', 0x83),
+            ('\u{201E}', 0x84),
+            ('\u{2026}', 0x85),
+            ('\u{2020}', 0x86),
+            ('\u{2021}', 0x87),
+            ('\u{02C6}', 0x88),
+            ('\u{2030}', 0x89),
+            ('\u{0160}', 0x8A),
+            ('\u{2039}', 0x8B),
+            ('\u{0152}', 0x8C),
+            ('\u{017D}', 0x8E),
+            ('\u{2018}', 0x91),
+            ('\u{2019}', 0x92),
+            ('\u{201C}', 0x93),
+            ('\u{201D}', 0x94),
+            ('\u{2022}', 0x95),
+            ('\u{2013}', 0x96),
+            ('\u{2014}', 0x97),
+            ('\u{02DC}', 0x98),
+            ('\u{2122}', 0x99),
+            ('\u{0161}', 0x9A),
+            ('\u{203A}', 0x9B),
+            ('\u{0153}', 0x9C),
+            ('\u{017E}', 0x9E),
+            ('\u{0178}', 0x9F),
+        ];
+        for (c, byte) in cases {
+            assert_eq!(
+                winansi_bytes(&c.to_string()),
+                vec![*byte],
+                "U+{:04X}",
+                *c as u32
+            );
+        }
+        assert_eq!(winansi_bytes("A—B"), b"A\x97B");
+        assert_eq!(winansi_bytes("é"), vec![0xE9]);
+        assert_eq!(winansi_bytes("中"), b"?");
     }
 }
