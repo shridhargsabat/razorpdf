@@ -327,7 +327,8 @@ razorpdf fill-form book.pdf -o filled.pdf --values values.json [--flatten]
 #  reported in skipped/overflowed — never silently edited.)
 razorpdf replace-text book.pdf -o final.pdf --rule "DRAFT=>FINAL" [--page "1-3"]
 
-# EXPERIMENTAL, VLM-dependent: render page 2, ask an image-capable endpoint
+# EXPERIMENTAL, VLM-dependent: render page 2 (requires pdftoppm/poppler
+# on PATH; fails without it), ask an image-capable endpoint
 # to redraw it, replace the page with the returned image, and add an
 # invisible tesseract OCR layer when tesseract is on PATH.
 razorpdf redraw book.pdf -o redrawn.pdf --page 2 --instruction "make the chart blue" \
@@ -394,6 +395,14 @@ rotated/vertical runs, or overflowing their bbox are reported
 that returns an image from chat completions (declare `--image-response`),
 its output is whatever that model returns, and without tesseract on PATH
 the redrawn page is image-only (the skip is reported, not hidden).
+`redraw` also requires **`pdftoppm` (poppler) on PATH** to rasterize
+the page before calling the endpoint: there is deliberately no
+synthetic-canvas fallback, so without `pdftoppm` it fails with a typed
+error naming `pdftoppm` and writes no output. The published Docker
+image (`Dockerfile`: slim Debian runtime with only the `razorpdf`
+binary copied in) does **not** include poppler — so `redraw` always
+fails in the published container; install poppler (e.g. the
+`poppler-utils` package) in your own image, or run `redraw` on the host.
 
 ## CLI Reference
 
@@ -416,7 +425,7 @@ the redrawn page is image-only (the skip is reported, not hidden).
 | `razorpdf fields <pdf>` | List AcroForm fields as JSON (`name`, `type`, `value`, `page`, `bbox`) |
 | `razorpdf fill-form <pdf> -o <out> --values <values.json> [--flatten]` | Fill AcroForm fields from a JSON string/boolean map; `--flatten` bakes widgets into page content |
 | `razorpdf replace-text <pdf> -o <out> --rule "find=>replace" [--rule ...] [--page <ranges>] [--font-size <pt>] [--fill <color>] [--text-color <color>] [--json]` | Bbox redact-and-retype text matches (not a layout rewrite); prints `{output, replaced, overflowed, skipped}` |
-| `razorpdf redraw <pdf> -o <out> --page <n> --instruction <text> [--vlm-url <url>] [--vlm-model <m>] [--image-response] [--no-ocr] [--dpi <n>]` | EXPERIMENTAL: replace one page with a VLM-redrawn image (image-response endpoint required) plus optional invisible tesseract OCR layer; prints a JSON report |
+| `razorpdf redraw <pdf> -o <out> --page <n> --instruction <text> [--vlm-url <url>] [--vlm-model <m>] [--image-response] [--no-ocr] [--dpi <n>]` | EXPERIMENTAL: replace one page with a VLM-redrawn image (image-response endpoint required; requires `pdftoppm`/poppler on PATH, fails without it) plus optional invisible tesseract OCR layer; prints a JSON report |
 
 ## Examples
 

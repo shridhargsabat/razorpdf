@@ -49,6 +49,18 @@ The published Docker image (see `Dockerfile`) ships neither
 those tools on the host, or use an HTTP VLM endpoint from the
 container instead.
 
+`redraw` (CLI) / `redraw_pdf_page` (Python/MCP) has the same poppler
+requirement, but stronger: it must rasterize the full page with
+`pdftoppm` (poppler) before calling the endpoint, and there is
+deliberately no synthetic-canvas fallback (grey bars would send the
+model a page it cannot read). Without `pdftoppm` on PATH, `redraw`
+fails before any endpoint call with a typed error naming `pdftoppm`
+and writes no output. Because the published Docker image does not
+include poppler, `redraw` therefore always fails in the published
+container; to use it there, install poppler (e.g. the `poppler-utils`
+package, which provides `pdftoppm`; add `tesseract-ocr` too if you
+want the OCR layer) in your own image, or run `redraw` on the host.
+
 Precedence and failure behaviour:
 
 - `--ocr tesseract` (or `ocr="tesseract"`) **wins over `--vlm-url` /
