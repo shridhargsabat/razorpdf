@@ -52,11 +52,13 @@ impl ParserConfig {
         }
     }
 
-    /// Fallible default: like [`Default`], but surfaces an invalid
-    /// `RAZORPDF_OCR` env value as an error naming the accepted values
-    /// (`'tesseract'` or `'none'`) instead of silently falling back to
-    /// [`OcrMode::None`]. Entry points that consume the environment
-    /// should prefer this (or [`OcrMode::resolve`]) over `default()`.
+    /// Fallible default: like [`Default`], but surfaces a non-empty
+    /// invalid `RAZORPDF_OCR` env value as an error naming the accepted
+    /// values (`'tesseract'` or `'none'`) instead of silently falling
+    /// back to [`OcrMode::None`]. An empty/whitespace-only value
+    /// counts as unset (see [`OcrMode::resolve`]). Entry points that
+    /// consume the environment should prefer this (or
+    /// [`OcrMode::resolve`]) over `default()`.
     pub fn try_default() -> Result<Self, String> {
         Ok(Self::build(VlmConfig::try_default()?))
     }
@@ -93,10 +95,16 @@ impl OcrMode {
     /// Resolve the effective mode: an explicit flag/keyword wins,
     /// otherwise `RAZORPDF_OCR`, otherwise [`OcrMode::None`]. An
     /// invalid explicit value or env value is an error naming it.
+    /// An empty/whitespace-only `RAZORPDF_OCR` counts as unset
+    /// (Compose files commonly template the variable to `""`); an
+    /// explicit empty value stays an error, since it is a deliberate
+    /// caller-supplied value rather than an unfilled template slot.
     pub fn resolve(explicit: Option<&str>) -> Result<Self, String> {
         match explicit {
             Some(value) => Self::parse(value),
+            // Empty/whitespace-only env value: treated as unset.
             None => match std::env::var("RAZORPDF_OCR") {
+                Ok(value) if value.trim().is_empty() => Ok(Self::None),
                 Ok(value) => Self::parse(&value).map_err(|_| {
                     format!("invalid RAZORPDF_OCR value '{value}': expected 'tesseract' or 'none'")
                 }),
@@ -204,10 +212,11 @@ impl VlmConfig {
         }
     }
 
-    /// Fallible default: like [`Default`], but an invalid
+    /// Fallible default: like [`Default`], but a non-empty invalid
     /// `RAZORPDF_OCR` env value is an error naming the accepted values
     /// (`'tesseract'` or `'none'`) rather than a silent [`OcrMode::None`]
-    /// fallback.
+    /// fallback. An empty/whitespace-only value counts as unset
+    /// (see [`OcrMode::resolve`]).
     pub fn try_default() -> Result<Self, String> {
         Ok(Self::build(OcrMode::resolve(None)?))
     }
@@ -243,6 +252,44 @@ mod tests {
         assert_eq!(parser.vlm.ocr, OcrMode::Tesseract);
         // Non-OCR defaults are unchanged by the fallible constructor.
         assert_eq!(parser.max_chunk_tokens, 512);
+
+        // N15: an empty/whitespace-only `RAZORPDF_OCR` (common in
+        // Compose files that template the variable) counts as unset,
+        // not as an invalid value. Non-empty invalid values above
+        // stay fatal.
+        for blank in ["", "   ", " \t\n"] {
+            std::env::set_var("RAZORPDF_OCR", blank);
+            assert_eq!(
+                OcrMode::resolve(None).expect("blank env value must resolve"),
+                OcrMode::None,
+                "blank env value {blank:?}"
+            );
+            assert_eq!(
+                VlmConfig::try_default()
+                    .expect("blank env value must resolve")
+                    .ocr,
+                OcrMode::None,
+                "blank env value {blank:?}"
+            );
+            assert_eq!(
+                ParserConfig::try_default()
+                    .expect("blank env value must resolve")
+                    .vlm
+                    .ocr,
+                OcrMode::None,
+                "blank env value {blank:?}"
+            );
+        }
+        std::env::remove_var("RAZORPDF_OCR");
+
+        // An explicit blank value is a deliberate (invalid) caller
+        // value, not an unfilled env template slot: it stays an error.
+        let explicit_err =
+            OcrMode::resolve(Some("  ")).expect_err("explicit blank value must error");
+        assert!(
+            explicit_err.contains("expected 'none' or 'tesseract'"),
+            "{explicit_err}"
+        );
 
         // A non-UTF8 env value is not "unset": it must error too.
         #[cfg(unix)]
