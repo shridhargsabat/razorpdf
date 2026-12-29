@@ -1,0 +1,1027 @@
+//! Imaging operations: text/image stamps and whole-page watermarks.
+//!
+//! Coordinates are PDF user space (origin bottom-left, units are points),
+//! matching `x`/`y` parameters and the `/MediaBox`. The input file is
+//! never modified: every operation loads the document, edits in memory,
+//! and writes only to `out`.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+use lopdf::{Dictionary, Document, Object, ObjectId};
+use serde::Serialize;
+
+use crate::{
+    add_page_content, add_page_resource, add_stream_object, escape_pdf_literal, fmt_num, load,
+    materialise_inherited_page_attrs, page_box, parse_page_range, remap_object, resolve_dict, save,
+    validate_opacity, winansi_bytes, EditError, MAX_OBJECT_DEPTH,
+};
+
+/// Report returned by [`stamp_text`] and [`stamp_image`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct StampReport {
+    /// Output path written.
+    pub output: PathBuf,
+    /// Total page count of the document (unchanged by stamping).
+    pub page_count: usize,
+    /// 1-based page numbers that were stamped.
+    pub pages: Vec<usize>,
+}
+
+/// Report returned by [`watermark`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct WatermarkReport {
+    /// Output path written.
+    pub output: PathBuf,
+    /// Total page count of the document (unchanged by watermarking).
+    pub page_count: usize,
+    /// Stamp PDF path that was applied.
+    pub stamp_pdf: PathBuf,
+    /// Whether the stamp was placed under the existing page content.
+    pub under: bool,
+}
+
+/// Base-14 font names accepted by [`stamp_text`] (WinAnsi, Type1).
+const BASE14_FONTS: [&str; 14] = [
+    "Helvetica",
+    "Helvetica-Bold",
+    "Helvetica-Oblique",
+    "Helvetica-BoldOblique",
+    "Times-Roman",
+    "Times-Bold",
+    "Times-Italic",
+    "Times-BoldItalic",
+    "Courier",
+    "Courier-Bold",
+    "Courier-Oblique",
+    "Courier-BoldOblique",
+    "Symbol",
+    "ZapfDingbats",
+];
+
+/// Resource name under which the stamp font is registered on each page.
+const STAMP_FONT_NAME: &[u8] = b"RZPDELStampFont";
+/// Resource name for the stamp opacity graphics state.
+const STAMP_GS_NAME: &[u8] = b"RZPDELStampGS";
+/// Resource name for a stamped image XObject.
+const STAMP_IMAGE_NAME: &[u8] = b"RZPDELStampImg";
+/// Resource name for the watermark form XObject.
+const WATERMARK_NAME: &[u8] = b"RZPDELWatermark";
+
+/// Validate a base-14 font name, returning the canonical BaseFont name.
+fn validate_font(font: &str) -> Result<String, EditError> {
+    if BASE14_FONTS.contains(&font) {
+        Ok(font.to_string())
+    } else {
+        Err(EditError::InvalidStamp {
+            reason: format!(
+                "unknown base-14 font '{font}': expected one of {}",
+                BASE14_FONTS.join(", ")
+            ),
+        })
+    }
+}
+
+/// Validate an RGB colour (each component finite and in 0..=1).
+fn validate_color(color: [f32; 3]) -> Result<[f32; 3], EditError> {
+    for component in color {
+        if !component.is_finite() || !(0.0..=1.0).contains(&component) {
+            return Err(EditError::InvalidColor {
+                color: format!("{color:?}"),
+                reason: "each RGB component must be a finite number in 0..=1".to_string(),
+            });
+        }
+    }
+    Ok(color)
+}
+
+/// Register the opacity ExtGState on a page and return its resource name.
+fn register_opacity(doc: &mut Document, page_id: ObjectId, opacity: f64) -> &'static [u8] {
+    let mut gs = Dictionary::new();
+    gs.set("Type", Object::Name(b"ExtGState".to_vec()));
+    gs.set("ca", Object::Real(opacity as f32));
+    gs.set("CA", Object::Real(opacity as f32));
+    let gs_id = doc.add_object(Object::Dictionary(gs));
+    add_page_resource(
+        doc,
+        page_id,
+        "ExtGState",
+        STAMP_GS_NAME,
+        Object::Reference(gs_id),
+    );
+    STAMP_GS_NAME
+}
+
+/// Resolve the selected 1-based pages for `page_spec` (`None` = all pages).
+fn selected_pages(
+    doc: &Document,
+    input: &Path,
+    page_spec: Option<&str>,
+) -> Result<(usize, Vec<usize>), EditError> {
+    let total = doc.get_pages().len();
+    if total == 0 {
+        return Err(EditError::NoPages {
+            path: input.to_path_buf(),
+        });
+    }
+    let pages = match page_spec {
+        Some(spec) => parse_page_range(spec, total)?,
+        None => (1..=total).collect(),
+    };
+    Ok((total, pages))
+}
+
+fn page_id_for(doc: &Document, _input: &Path, page_no: usize) -> Result<ObjectId, EditError> {
+    let total = doc.get_pages().len();
+    doc.get_pages()
+        .get(&(page_no as u32))
+        .copied()
+        .ok_or(EditError::PageRangeOutOfRange {
+            token: page_no.to_string(),
+            page_count: total,
+        })
+}
+
+/// Stamp `text` onto the selected pages of `input`, writing `out`.
+///
+/// `x`/`y` are PDF user-space coordinates (origin bottom-left) of the
+/// text baseline start; `rotation` is in degrees counter-clockwise;
+/// `opacity` must be in 0..=1; `color` is `[r, g, b]` with each component
+/// in 0..=1; `font` is a base-14 font name (e.g. `"Helvetica-Bold"`).
+/// `page_spec` is a 1-based range such as `"1-3,7"` (`None` = all pages).
+///
+/// # Limits
+///
+/// Text is drawn with a base-14 Type1 font in WinAnsi encoding, so
+/// characters outside WinAnsi are drawn as `?`. The input file is never
+/// modified.
+#[allow(clippy::too_many_arguments)]
+pub fn stamp_text(
+    input: &Path,
+    out: &Path,
+    page_spec: Option<&str>,
+    text: &str,
+    x: f64,
+    y: f64,
+    font_size: f64,
+    rotation: f64,
+    opacity: f64,
+    color: [f32; 3],
+    font: &str,
+) -> Result<StampReport, EditError> {
+    if text.is_empty() {
+        return Err(EditError::InvalidStamp {
+            reason: "stamp text must not be empty".to_string(),
+        });
+    }
+    if !font_size.is_finite() || font_size <= 0.0 {
+        return Err(EditError::InvalidStamp {
+            reason: format!("font_size must be a positive finite number, got {font_size}"),
+        });
+    }
+    if !x.is_finite() || !y.is_finite() || !rotation.is_finite() {
+        return Err(EditError::InvalidStamp {
+            reason: "x, y and rotation must be finite numbers".to_string(),
+        });
+    }
+    let opacity = validate_opacity(opacity)?;
+    let color = validate_color(color)?;
+    let font = validate_font(font)?;
+
+    let mut doc = load(input)?;
+    let (total, pages) = selected_pages(&doc, input, page_spec)?;
+
+    // One shared base-14 font object for every stamped page.
+    let mut font_dict = Dictionary::new();
+    font_dict.set("Type", Object::Name(b"Font".to_vec()));
+    font_dict.set("Subtype", Object::Name(b"Type1".to_vec()));
+    font_dict.set("BaseFont", Object::Name(font.as_bytes().to_vec()));
+    font_dict.set("Encoding", Object::Name(b"WinAnsiEncoding".to_vec()));
+    let font_id = doc.add_object(Object::Dictionary(font_dict));
+
+    let radians = rotation.to_radians();
+    let (cos, sin) = (radians.cos(), radians.sin());
+    let mut literal = Vec::with_capacity(text.len() + 2);
+    literal.push(b'(');
+    literal.extend_from_slice(&escape_pdf_literal(&winansi_bytes(text)));
+    literal.push(b')');
+    let mut content = format!(
+        "q /{} gs {} {} {} rg BT /{} {} Tf {} {} {} {} {} {} Tm (",
+        String::from_utf8_lossy(STAMP_GS_NAME),
+        fmt_num(f64::from(color[0])),
+        fmt_num(f64::from(color[1])),
+        fmt_num(f64::from(color[2])),
+        String::from_utf8_lossy(STAMP_FONT_NAME),
+        fmt_num(font_size),
+        fmt_num(cos),
+        fmt_num(sin),
+        fmt_num(-sin),
+        fmt_num(cos),
+        fmt_num(x),
+        fmt_num(y),
+    )
+    .into_bytes();
+    content.extend_from_slice(&literal[1..literal.len() - 1]);
+    content.extend_from_slice(b") Tj ET Q\n");
+
+    for page_no in &pages {
+        let page_id = page_id_for(&doc, input, *page_no)?;
+        register_opacity(&mut doc, page_id, validate_opacity(opacity)?);
+        add_page_resource(
+            &mut doc,
+            page_id,
+            "Font",
+            STAMP_FONT_NAME,
+            Object::Reference(font_id),
+        );
+        add_page_content(&mut doc, page_id, content.clone(), false);
+    }
+    save(&mut doc, out)?;
+    Ok(StampReport {
+        output: out.to_path_buf(),
+        page_count: total,
+        pages,
+    })
+}
+
+/// Stamp an image file onto the selected pages of `input`, writing `out`.
+///
+/// The image (PNG or JPEG) is placed with its lower-left corner logic via
+/// `cm` at (`x`, `y`) scaled to `width` x `height` points (PDF user
+/// space, origin bottom-left). `page_spec` is a 1-based range such as
+/// `"1-3,7"` (`None` = all pages). `opacity` must be in 0..=1.
+///
+/// # Limits
+///
+/// PNG/JPEG files are decoded with the `image` crate and re-encoded as a
+/// FlateDecode DeviceRGB XObject. Transparency is preserved: RGBA images
+/// get a separate grayscale SMask XObject carrying the alpha channel.
+/// 16-bit and CMYK JPEGs are converted to 8-bit RGB by the decoder. The
+/// input PDF file is never modified.
+#[allow(clippy::too_many_arguments)]
+pub fn stamp_image(
+    input: &Path,
+    out: &Path,
+    page_spec: Option<&str>,
+    image_path: &Path,
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+    opacity: f64,
+) -> Result<StampReport, EditError> {
+    if !width.is_finite() || width <= 0.0 || !height.is_finite() || height <= 0.0 {
+        return Err(EditError::InvalidStamp {
+            reason: format!(
+                "image width/height must be positive finite numbers, got {width}x{height}"
+            ),
+        });
+    }
+    if !x.is_finite() || !y.is_finite() {
+        return Err(EditError::InvalidStamp {
+            reason: "x and y must be finite numbers".to_string(),
+        });
+    }
+    let opacity = validate_opacity(opacity)?;
+    let image = image::open(image_path).map_err(|e| EditError::Image {
+        path: image_path.to_path_buf(),
+        reason: format!("cannot read/decode image: {e}"),
+    })?;
+    let (pixel_w, pixel_h) = (image.width(), image.height());
+    if pixel_w == 0 || pixel_h == 0 {
+        return Err(EditError::Image {
+            path: image_path.to_path_buf(),
+            reason: "image has zero pixel dimensions".to_string(),
+        });
+    }
+    let has_alpha = image.color().has_alpha();
+    let rgb = image.to_rgb8();
+    let alpha = if has_alpha {
+        Some(image.to_rgba8())
+    } else {
+        None
+    };
+
+    let mut doc = load(input)?;
+    let (total, pages) = selected_pages(&doc, input, page_spec)?;
+
+    let mut smask_ref = None;
+    if let Some(rgba) = &alpha {
+        let mut mask: Vec<u8> = Vec::with_capacity((pixel_w * pixel_h) as usize);
+        for pixel in rgba.pixels() {
+            mask.push(pixel[3]);
+        }
+        let mut mask_dict = Dictionary::new();
+        mask_dict.set("Type", Object::Name(b"XObject".to_vec()));
+        mask_dict.set("Subtype", Object::Name(b"Image".to_vec()));
+        mask_dict.set("Width", Object::Integer(i64::from(pixel_w)));
+        mask_dict.set("Height", Object::Integer(i64::from(pixel_h)));
+        mask_dict.set("ColorSpace", Object::Name(b"DeviceGray".to_vec()));
+        mask_dict.set("BitsPerComponent", Object::Integer(8));
+        let mask_id = add_stream_object(&mut doc, mask_dict, mask);
+        smask_ref = Some(mask_id);
+    }
+
+    let mut img_dict = Dictionary::new();
+    img_dict.set("Type", Object::Name(b"XObject".to_vec()));
+    img_dict.set("Subtype", Object::Name(b"Image".to_vec()));
+    img_dict.set("Width", Object::Integer(i64::from(pixel_w)));
+    img_dict.set("Height", Object::Integer(i64::from(pixel_h)));
+    img_dict.set("ColorSpace", Object::Name(b"DeviceRGB".to_vec()));
+    img_dict.set("BitsPerComponent", Object::Integer(8));
+    if let Some(mask_id) = smask_ref {
+        img_dict.set("SMask", Object::Reference(mask_id));
+    }
+    let img_id = add_stream_object(&mut doc, img_dict, rgb.into_raw());
+
+    let content = format!(
+        "q /{} gs {} 0 0 {} {} {} cm /{} Do Q\n",
+        String::from_utf8_lossy(STAMP_GS_NAME),
+        fmt_num(width),
+        fmt_num(height),
+        fmt_num(x),
+        fmt_num(y),
+        String::from_utf8_lossy(STAMP_IMAGE_NAME),
+    );
+
+    for page_no in &pages {
+        let page_id = page_id_for(&doc, input, *page_no)?;
+        register_opacity(&mut doc, page_id, opacity);
+        add_page_resource(
+            &mut doc,
+            page_id,
+            "XObject",
+            STAMP_IMAGE_NAME,
+            Object::Reference(img_id),
+        );
+        add_page_content(&mut doc, page_id, content.as_bytes().to_vec(), false);
+    }
+    save(&mut doc, out)?;
+    Ok(StampReport {
+        output: out.to_path_buf(),
+        page_count: total,
+        pages,
+    })
+}
+
+/// Concatenated (decompressed) content bytes of a page in `doc`.
+fn page_content_bytes(doc: &Document, page_id: ObjectId) -> Result<Vec<u8>, EditError> {
+    let dict = doc.get_dictionary(page_id).map_err(|e| EditError::Parse {
+        path: Path::new("<stamp pdf>").to_path_buf(),
+        source: e,
+    })?;
+    let contents = match dict.get(b"Contents") {
+        Ok(obj) => obj.clone(),
+        Err(_) => return Ok(Vec::new()),
+    };
+    let mut out = Vec::new();
+    fn collect(doc: &Document, obj: &Object, out: &mut Vec<u8>) -> Result<(), EditError> {
+        match obj {
+            Object::Reference(id) => {
+                let target = doc.get_object(*id).map_err(|e| EditError::Parse {
+                    path: Path::new("<stamp pdf>").to_path_buf(),
+                    source: e,
+                })?;
+                collect(doc, target, out)
+            }
+            Object::Stream(stream) => {
+                let bytes = stream
+                    .decompressed_content()
+                    .map_err(|e| EditError::Parse {
+                        path: Path::new("<stamp pdf>").to_path_buf(),
+                        source: e,
+                    })?;
+                out.extend_from_slice(&bytes);
+                out.push(b'\n');
+                Ok(())
+            }
+            Object::Array(items) => {
+                for item in items {
+                    collect(doc, item, out)?;
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+    collect(doc, &contents, &mut out)?;
+    Ok(out)
+}
+
+/// Object ids reachable from the stamp page's entries, excluding
+/// `/Parent` (the page tree, which would pull in every stamp page) and
+/// `/Annots` (annotations are not carried). Bounded by the visited set:
+/// each id is enqueued/processed once, so hostile cycles terminate.
+fn reachable_stamp_ids(doc: &Document, page_id: ObjectId) -> std::collections::HashSet<ObjectId> {
+    fn collect_refs(obj: &Object, depth: usize, out: &mut Vec<ObjectId>) {
+        if depth > MAX_OBJECT_DEPTH {
+            return;
+        }
+        match obj {
+            Object::Reference(id) => out.push(*id),
+            Object::Array(items) => {
+                for item in items {
+                    collect_refs(item, depth + 1, out);
+                }
+            }
+            Object::Dictionary(dict) => {
+                for (_, value) in dict.iter() {
+                    collect_refs(value, depth + 1, out);
+                }
+            }
+            Object::Stream(stream) => {
+                for (_, value) in stream.dict.iter() {
+                    collect_refs(value, depth + 1, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut reachable = std::collections::HashSet::new();
+    let mut worklist: Vec<ObjectId> = Vec::new();
+    if let Ok(page) = doc.get_dictionary(page_id) {
+        for (key, value) in page.iter() {
+            if key == b"Parent" || key == b"Annots" {
+                continue;
+            }
+            collect_refs(value, 0, &mut worklist);
+        }
+    }
+    while let Some(id) = worklist.pop() {
+        if !reachable.insert(id) {
+            continue;
+        }
+        if let Ok(obj) = doc.get_object(id) {
+            collect_refs(obj, 0, &mut worklist);
+        }
+    }
+    reachable
+}
+
+/// Overlay (or, with `under = true`, underlay) the first page of
+/// `stamp_pdf` onto every page of `input`, writing `out`.
+///
+/// The stamp page is scaled from its own `/MediaBox` onto each target
+/// page's `/MediaBox`, so differently-sized pages each get a full-page
+/// stamp. The input and stamp files are never modified.
+///
+/// # Limits
+///
+/// Only the first page of `stamp_pdf` is used. Objects reachable from the
+/// stamp page (fonts, images, ...) are copied into the output with
+/// remapped references; annotations on the stamp page are not carried.
+pub fn watermark(
+    input: &Path,
+    out: &Path,
+    stamp_pdf: &Path,
+    under: bool,
+) -> Result<WatermarkReport, EditError> {
+    let mut doc = load(input)?;
+    let total = doc.get_pages().len();
+    if total == 0 {
+        return Err(EditError::NoPages {
+            path: input.to_path_buf(),
+        });
+    }
+    let mut stamp_doc = load(stamp_pdf)?;
+    let stamp_pages = stamp_doc.get_pages();
+    let stamp_page_id = stamp_pages
+        .get(&1)
+        .copied()
+        .ok_or_else(|| EditError::NoPages {
+            path: stamp_pdf.to_path_buf(),
+        })?;
+    materialise_inherited_page_attrs(&mut stamp_doc, stamp_page_id);
+    let stamp_box = page_box(&stamp_doc, stamp_page_id);
+    let stamp_content = page_content_bytes(&stamp_doc, stamp_page_id).map_err(|e| match e {
+        EditError::Parse { source, .. } => EditError::Parse {
+            path: stamp_pdf.to_path_buf(),
+            source,
+        },
+        other => other,
+    })?;
+    let stamp_resources = {
+        let dict = stamp_doc
+            .get_dictionary(stamp_page_id)
+            .map_err(|e| EditError::Parse {
+                path: stamp_pdf.to_path_buf(),
+                source: e,
+            })?;
+        dict.get(b"Resources")
+            .ok()
+            .and_then(|obj| resolve_dict(&stamp_doc, obj))
+            .unwrap_or_default()
+    };
+
+    // Copy only the objects reachable from the stamp page (fonts, images,
+    // content, ...) with fresh ids, remapping references, then build the
+    // stamp page as a Form XObject. Unreachable stamp objects (other
+    // pages, orphans, the stamp page itself) are not copied.
+    let reachable = reachable_stamp_ids(&stamp_doc, stamp_page_id);
+    let mut map: HashMap<ObjectId, ObjectId> = HashMap::with_capacity(reachable.len());
+    for old_id in stamp_doc.objects.keys() {
+        if !reachable.contains(old_id) {
+            continue;
+        }
+        doc.max_id += 1;
+        map.insert(*old_id, (doc.max_id, 0));
+    }
+    for (old_id, object) in &stamp_doc.objects {
+        if !reachable.contains(old_id) {
+            continue;
+        }
+        let mut cloned = object.clone();
+        remap_object(&mut cloned, &map, 0).map_err(|()| EditError::NestingTooDeep {
+            path: stamp_pdf.to_path_buf(),
+        })?;
+        if let Some(new_id) = map.get(old_id) {
+            doc.objects.insert(*new_id, cloned);
+        }
+    }
+    let mut form_dict = Dictionary::new();
+    form_dict.set("Type", Object::Name(b"XObject".to_vec()));
+    form_dict.set("Subtype", Object::Name(b"Form".to_vec()));
+    form_dict.set(
+        "BBox",
+        Object::Array(
+            stamp_box
+                .iter()
+                .map(|v| Object::Real(*v as f32))
+                .collect::<Vec<_>>(),
+        ),
+    );
+    form_dict.set(
+        "Matrix",
+        Object::Array(vec![
+            Object::Integer(1),
+            Object::Integer(0),
+            Object::Integer(0),
+            Object::Integer(1),
+            Object::Integer(0),
+            Object::Integer(0),
+        ]),
+    );
+    // Remap the stamp page's resources through the copy map.
+    let mut resources_obj = Object::Dictionary(stamp_resources);
+    remap_object(&mut resources_obj, &map, 0).map_err(|()| EditError::NestingTooDeep {
+        path: stamp_pdf.to_path_buf(),
+    })?;
+    if let Object::Dictionary(resources) = resources_obj {
+        form_dict.set("Resources", Object::Dictionary(resources));
+    }
+    let form_id = add_stream_object(&mut doc, form_dict, stamp_content);
+
+    let page_ids: Vec<ObjectId> = doc.get_pages().values().copied().collect();
+    let stamp_w = stamp_box[2] - stamp_box[0];
+    let stamp_h = stamp_box[3] - stamp_box[1];
+    if stamp_w <= 0.0 || stamp_h <= 0.0 || !stamp_w.is_finite() || !stamp_h.is_finite() {
+        return Err(EditError::InvalidStamp {
+            reason: format!("stamp page has an empty /MediaBox {stamp_box:?}"),
+        });
+    }
+    for page_id in page_ids {
+        let target_box = page_box(&doc, page_id);
+        let sx = (target_box[2] - target_box[0]) / stamp_w;
+        let sy = (target_box[3] - target_box[1]) / stamp_h;
+        let tx = target_box[0] - stamp_box[0] * sx;
+        let ty = target_box[1] - stamp_box[1] * sy;
+        add_page_resource(
+            &mut doc,
+            page_id,
+            "XObject",
+            WATERMARK_NAME,
+            Object::Reference(form_id),
+        );
+        let content = format!(
+            "q {} 0 0 {} {} {} cm /{} Do Q\n",
+            fmt_num(sx),
+            fmt_num(sy),
+            fmt_num(tx),
+            fmt_num(ty),
+            String::from_utf8_lossy(WATERMARK_NAME),
+        );
+        add_page_content(&mut doc, page_id, content.into_bytes(), under);
+    }
+    save(&mut doc, out)?;
+    Ok(WatermarkReport {
+        output: out.to_path_buf(),
+        page_count: total,
+        stamp_pdf: stamp_pdf.to_path_buf(),
+        under,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    fn temp_path(tag: &str, ext: &str) -> PathBuf {
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!(
+            "razorpdf-img-{tag}-{}-{n}.{ext}",
+            std::process::id()
+        ))
+    }
+
+    fn write_pdf(tag: &str, bytes: &[u8]) -> PathBuf {
+        let path = temp_path(tag, "pdf");
+        std::fs::write(&path, bytes).expect("write fixture");
+        path
+    }
+
+    fn extracted_text(path: &Path) -> Vec<String> {
+        let bytes = std::fs::read(path).expect("read output");
+        let pages = razorpdf_core::extractor::extract_document(&bytes, &path.to_string_lossy())
+            .expect("extract output text");
+        pages
+            .iter()
+            .map(|page| {
+                page.spans
+                    .iter()
+                    .map(|span| span.text.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            })
+            .collect()
+    }
+
+    fn page_content(path: &Path, page_no: u32) -> Vec<u8> {
+        let doc = Document::load(path).expect("reload");
+        let page_id = *doc.get_pages().get(&page_no).expect("page exists");
+        let dict = doc.get_dictionary(page_id).expect("page dict").clone();
+        let contents = dict.get(b"Contents").expect("contents").clone();
+        let mut out = Vec::new();
+        let collect = |obj: &Object, out: &mut Vec<u8>| match obj {
+            Object::Reference(id) => {
+                if let Ok(target) = doc.get_object(*id) {
+                    match target {
+                        Object::Stream(stream) => {
+                            out.extend_from_slice(
+                                &stream.decompressed_content().expect("decompress"),
+                            );
+                        }
+                        Object::Array(_) => {}
+                        _ => {}
+                    }
+                    if let Object::Array(items) = target.clone() {
+                        for item in &items {
+                            if let Ok(id2) = item.as_reference() {
+                                if let Ok(Object::Stream(s)) = doc.get_object(id2) {
+                                    out.extend_from_slice(
+                                        &s.decompressed_content().expect("decompress"),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Object::Array(items) => {
+                for item in items {
+                    if let Ok(id) = item.as_reference() {
+                        if let Ok(Object::Stream(s)) = doc.get_object(id) {
+                            out.extend_from_slice(&s.decompressed_content().expect("decompress"));
+                        }
+                    }
+                }
+            }
+            Object::Stream(stream) => {
+                out.extend_from_slice(&stream.decompressed_content().expect("decompress"));
+            }
+            _ => {}
+        };
+        collect(&contents, &mut out);
+        out
+    }
+
+    #[test]
+    fn stamp_text_only_selected_page_and_input_unchanged() {
+        let src = write_pdf(
+            "stamp-src",
+            &razorpdf_core::test_fixtures::split_paragraph_pdf(),
+        );
+        let before_bytes = std::fs::read(&src).expect("read input");
+        let page1_before = page_content(&src, 1);
+        let out = temp_path("stamp-out", "pdf");
+        let report = stamp_text(
+            &src,
+            &out,
+            Some("2"),
+            "STAMPED77",
+            72.0,
+            700.0,
+            18.0,
+            0.0,
+            0.5,
+            [1.0, 0.0, 0.0],
+            "Helvetica-Bold",
+        )
+        .expect("stamp_text");
+        assert_eq!(report.page_count, 2);
+        assert_eq!(report.pages, vec![2]);
+        // Input file byte-identical.
+        assert_eq!(std::fs::read(&src).expect("reread input"), before_bytes);
+        // Page 1 untouched, page 2 grew and carries the stamp.
+        assert_eq!(page_content(&out, 1), page1_before);
+        let content2 = page_content(&out, 2);
+        assert!(
+            content2.windows(9).any(|w| w == b"STAMPED77"),
+            "stamp missing page-2 content: {}",
+            String::from_utf8_lossy(&content2)
+        );
+        assert!(content2.len() > page_content(&src, 2).len());
+        let texts = extracted_text(&out);
+        assert_eq!(texts.len(), 2);
+        assert!(!texts[0].contains("STAMPED77"), "page1: {}", texts[0]);
+        assert!(texts[1].contains("STAMPED77"), "page2: {}", texts[1]);
+        for p in [&src, &out] {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+
+    #[test]
+    fn stamp_text_rejects_bad_args() {
+        let src = write_pdf(
+            "stamp-bad-src",
+            &razorpdf_core::test_fixtures::single_col_clean_pdf(),
+        );
+        let out = temp_path("stamp-bad-out", "pdf");
+        let err = stamp_text(
+            &src,
+            &out,
+            None,
+            "X",
+            0.0,
+            0.0,
+            12.0,
+            0.0,
+            1.5,
+            [0.0; 3],
+            "Helvetica",
+        )
+        .expect_err("opacity > 1");
+        assert!(matches!(err, EditError::InvalidOpacity { .. }), "{err:?}");
+        assert!(err.to_string().contains("1.5"), "{err}");
+        let err = stamp_text(
+            &src,
+            &out,
+            None,
+            "X",
+            0.0,
+            0.0,
+            12.0,
+            0.0,
+            0.5,
+            [0.0; 3],
+            "NoSuchFont",
+        )
+        .expect_err("unknown font");
+        assert!(err.to_string().contains("NoSuchFont"), "{err}");
+        let err = stamp_text(
+            &src,
+            &out,
+            None,
+            "X",
+            0.0,
+            0.0,
+            12.0,
+            0.0,
+            0.5,
+            [2.0, 0.0, 0.0],
+            "Helvetica",
+        )
+        .expect_err("color > 1");
+        assert!(matches!(err, EditError::InvalidColor { .. }), "{err:?}");
+        assert!(!out.exists(), "no output on rejected stamp");
+        let _ = std::fs::remove_file(&src);
+    }
+
+    #[test]
+    fn stamp_image_embeds_sized_xobject_and_preserves_alpha() {
+        let src = write_pdf(
+            "img-stamp-src",
+            &razorpdf_core::test_fixtures::single_col_clean_pdf(),
+        );
+        let img_path = temp_path("img-stamp", "png");
+        let mut rgba = image::RgbaImage::new(3, 2);
+        for (x, y, p) in [
+            (0u32, 0u32, image::Rgba([255, 0, 0, 255])),
+            (1, 1, image::Rgba([0, 255, 0, 0])),
+            (2, 0, image::Rgba([0, 0, 255, 128])),
+        ] {
+            rgba.put_pixel(x, y, p);
+        }
+        image::DynamicImage::ImageRgba8(rgba)
+            .save(&img_path)
+            .expect("write png");
+        assert!(std::fs::read(&img_path).expect("png bytes").len() > 20);
+        let src_before = std::fs::read(&src).expect("read input");
+
+        let missing = temp_path("img-missing", "png");
+        let missing_out = temp_path("img-missing-out", "pdf");
+        let err = stamp_image(
+            &src,
+            &missing_out,
+            None,
+            &missing,
+            10.0,
+            10.0,
+            50.0,
+            40.0,
+            1.0,
+        )
+        .expect_err("missing image must fail");
+        assert!(matches!(err, EditError::Image { .. }), "{err:?}");
+        assert!(!missing_out.exists());
+
+        let out = temp_path("img-stamp-out", "pdf");
+        let report = stamp_image(&src, &out, None, &img_path, 100.0, 600.0, 60.0, 40.0, 0.8)
+            .expect("stamp_image");
+        assert_eq!(report.page_count, 1);
+        let doc = Document::load(&out).expect("reload stamped");
+        let mut found = None;
+        for object in doc.objects.values() {
+            if let Object::Stream(stream) = object {
+                if stream.dict.get(b"Subtype").and_then(Object::as_name).ok()
+                    == Some(b"Image".as_slice())
+                    && stream.dict.get(b"Width").and_then(Object::as_i64).ok() == Some(3)
+                {
+                    found = Some(stream.clone());
+                }
+            }
+        }
+        let stream = found.expect("image XObject with width 3");
+        assert_eq!(
+            stream.dict.get(b"Height").and_then(Object::as_i64).ok(),
+            Some(2)
+        );
+        assert!(stream.dict.get(b"SMask").is_ok(), "alpha SMask expected");
+        // Input file byte-identical.
+        assert_eq!(std::fs::read(&src).expect("reread input"), src_before);
+        for p in [&src, &img_path, &out] {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+
+    #[test]
+    fn watermark_keeps_page_count_over_and_under() {
+        let src = write_pdf(
+            "wm-src",
+            &razorpdf_core::test_fixtures::split_paragraph_pdf(),
+        );
+        let src_before = std::fs::read(&src).expect("read input");
+        let stamp = write_pdf(
+            "wm-stamp",
+            &razorpdf_core::test_fixtures::single_col_clean_pdf(),
+        );
+        let stamp_before = std::fs::read(&stamp).expect("read stamp");
+        for under in [false, true] {
+            let out = temp_path(if under { "wm-under" } else { "wm-over" }, "pdf");
+            let report = watermark(&src, &out, &stamp, under).expect("watermark");
+            assert_eq!(report.page_count, 2);
+            assert_eq!(report.under, under);
+            let doc = Document::load(&out).expect("reload watermarked");
+            assert_eq!(doc.get_pages().len(), 2);
+            for page_id in doc.get_pages().values() {
+                let resources = crate::page_resources(&doc, *page_id);
+                let xobjects = resources.get(b"XObject").expect("xobjects").clone();
+                let xdict = resolve_dict(&doc, &xobjects).expect("xobject dict");
+                let form_ref = xdict
+                    .get(b"RZPDELWatermark")
+                    .expect("watermark form")
+                    .as_reference()
+                    .expect("form ref");
+                match doc.get_object(form_ref).expect("form object") {
+                    Object::Stream(stream) => {
+                        assert_eq!(
+                            stream.dict.get(b"Subtype").and_then(Object::as_name).ok(),
+                            Some(b"Form".as_slice())
+                        );
+                        assert!(stream.dict.get(b"BBox").is_ok());
+                    }
+                    other => panic!("watermark form is not a stream: {other:?}"),
+                }
+            }
+            let _ = std::fs::remove_file(&out);
+        }
+        // Input and stamp files byte-identical.
+        assert_eq!(std::fs::read(&src).expect("reread input"), src_before);
+        assert_eq!(std::fs::read(&stamp).expect("reread stamp"), stamp_before);
+        for p in [&src, &stamp] {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+
+    #[test]
+    fn stamp_text_em_dash_draws_winansi_glyph_not_question_mark() {
+        let src = write_pdf(
+            "stamp-dash-src",
+            &razorpdf_core::test_fixtures::single_col_clean_pdf(),
+        );
+        let out = temp_path("stamp-dash-out", "pdf");
+        stamp_text(
+            &src,
+            &out,
+            None,
+            "A—B",
+            72.0,
+            700.0,
+            18.0,
+            0.0,
+            1.0,
+            [0.0; 3],
+            "Helvetica",
+        )
+        .expect("stamp_text em dash");
+        let content = page_content(&out, 1);
+        // Em dash is WinAnsi 0x97, written as an octal escape in the literal.
+        assert!(
+            content.windows(4).any(|w| w == b"\\227"),
+            "em-dash WinAnsi byte (\\227) missing: {}",
+            String::from_utf8_lossy(&content)
+        );
+        assert!(
+            !content.windows(3).any(|w| w == b"A?B"),
+            "em dash degraded to '?': {}",
+            String::from_utf8_lossy(&content)
+        );
+        for p in [&src, &out] {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+
+    /// One-page stamp PDF whose reachable objects are exactly its font and
+    /// content stream, plus one orphan object no page references.
+    fn stamp_fixture_with_orphan(tag: &str) -> PathBuf {
+        let mut doc = Document::with_version("1.7");
+        let mut font = Dictionary::new();
+        font.set("Type", Object::Name(b"Font".to_vec()));
+        font.set("Subtype", Object::Name(b"Type1".to_vec()));
+        font.set("BaseFont", Object::Name(b"Helvetica".to_vec()));
+        let font_id = doc.add_object(Object::Dictionary(font));
+        let content_id =
+            crate::add_stream_object(&mut doc, Dictionary::new(), b"BT (WM) Tj ET\n".to_vec());
+        let orphan_id = doc.add_object(Object::string_literal("ZZZUNREACHABLE77"));
+        let _ = orphan_id;
+        let mut pages = Dictionary::new();
+        pages.set("Type", Object::Name(b"Pages".to_vec()));
+        pages.set("Count", Object::Integer(1));
+        let pages_id = doc.add_object(Object::Dictionary(pages));
+        let mut fonts = Dictionary::new();
+        fonts.set("F1", Object::Reference(font_id));
+        let mut resources = Dictionary::new();
+        resources.set("Font", Object::Dictionary(fonts));
+        let mut page = Dictionary::new();
+        page.set("Type", Object::Name(b"Page".to_vec()));
+        page.set("Parent", Object::Reference(pages_id));
+        page.set(
+            "MediaBox",
+            Object::Array(vec![
+                Object::Integer(0),
+                Object::Integer(0),
+                Object::Integer(612),
+                Object::Integer(792),
+            ]),
+        );
+        page.set("Contents", Object::Reference(content_id));
+        page.set("Resources", Object::Dictionary(resources));
+        let page_id = doc.add_object(Object::Dictionary(page));
+        if let Ok(Object::Dictionary(pages_dict)) = doc.get_object_mut(pages_id) {
+            pages_dict.set("Kids", Object::Array(vec![Object::Reference(page_id)]));
+        }
+        let mut catalog = Dictionary::new();
+        catalog.set("Type", Object::Name(b"Catalog".to_vec()));
+        catalog.set("Pages", Object::Reference(pages_id));
+        let catalog_id = doc.add_object(Object::Dictionary(catalog));
+        doc.trailer.set("Root", Object::Reference(catalog_id));
+        let path = temp_path(tag, "pdf");
+        doc.save(&path).expect("write stamp fixture");
+        path
+    }
+
+    #[test]
+    fn watermark_copies_only_reachable_stamp_objects() {
+        let src = write_pdf(
+            "wm-prune-src",
+            &razorpdf_core::test_fixtures::single_col_clean_pdf(),
+        );
+        let src_count = Document::load(&src).expect("load src").objects.len();
+        let stamp = stamp_fixture_with_orphan("wm-prune-stamp");
+        let out = temp_path("wm-prune-out", "pdf");
+        watermark(&src, &out, &stamp, false).expect("watermark");
+        let doc = Document::load(&out).expect("reload watermarked");
+        // +2 reachable copies (font, content) +1 form XObject +1 page content.
+        assert_eq!(doc.objects.len(), src_count + 4, "object count");
+        let rendered: Vec<String> = doc.objects.values().map(|o| format!("{o:?}")).collect();
+        assert!(
+            !rendered.iter().any(|o| o.contains("ZZZUNREACHABLE77")),
+            "unreachable stamp object copied: {rendered:?}"
+        );
+        for p in [&src, &stamp, &out] {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}

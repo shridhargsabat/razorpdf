@@ -306,3 +306,145 @@ pub fn decrypt(input: &Path, output: &Path, password: &str) -> Result<()> {
     print_report(&serde_json::json!({"output": output}))?;
     Ok(())
 }
+
+/// Parse a `--color` spec: `"r,g,b"` floats in 0..=1, or `"#RRGGBB"`.
+pub fn parse_color(spec: &str) -> Result<[f32; 3]> {
+    let spec = spec.trim();
+    if let Some(hex) = spec.strip_prefix('#') {
+        // Parse from bytes: slicing a `&str` at byte indices inside a
+        // multi-byte char panics, which would kill e.g. the MCP server.
+        let bytes = hex.as_bytes();
+        if bytes.len() != 6 {
+            anyhow::bail!("invalid colour '{spec}': expected #RRGGBB or r,g,b");
+        }
+        let hex_val = |b: u8| -> Option<u8> {
+            match b {
+                b'0'..=b'9' => Some(b - b'0'),
+                b'a'..=b'f' => Some(b - b'a' + 10),
+                b'A'..=b'F' => Some(b - b'A' + 10),
+                _ => None,
+            }
+        };
+        let mut rgb = [0f32; 3];
+        for (i, component) in rgb.iter_mut().enumerate() {
+            let (hi, lo) = (bytes[i * 2], bytes[i * 2 + 1]);
+            let byte = match (hex_val(hi), hex_val(lo)) {
+                (Some(hi), Some(lo)) => hi * 16 + lo,
+                _ => anyhow::bail!("invalid colour '{spec}': expected #RRGGBB or r,g,b"),
+            };
+            *component = f32::from(byte) / 255.0;
+        }
+        return Ok(rgb);
+    }
+    let parts: Vec<&str> = spec.split(',').collect();
+    if parts.len() != 3 {
+        anyhow::bail!("invalid colour '{spec}': expected #RRGGBB or r,g,b");
+    }
+    let mut rgb = [0f32; 3];
+    for (i, part) in parts.iter().enumerate() {
+        let value: f32 = part
+            .trim()
+            .parse()
+            .map_err(|_| anyhow::anyhow!("invalid colour '{spec}': '{part}' is not a number"))?;
+        if !value.is_finite() || !(0.0..=1.0).contains(&value) {
+            anyhow::bail!("invalid colour '{spec}': components must be in 0..=1");
+        }
+        rgb[i] = value;
+    }
+    Ok(rgb)
+}
+
+/// Stamp text or an image onto pages (one JSON report on stdout).
+pub fn stamp(args: &crate::StampArgs) -> Result<()> {
+    let report = match (&args.text, &args.image) {
+        (Some(_), Some(_)) => {
+            anyhow::bail!("exactly one of --text or --image is required, not both");
+        }
+        (None, None) => {
+            anyhow::bail!("exactly one of --text or --image is required");
+        }
+        (Some(text), None) => razorpdf_edit::stamp_text(
+            &args.input,
+            &args.output,
+            args.page.as_deref(),
+            text,
+            args.x,
+            args.y,
+            args.font_size,
+            args.rotation,
+            args.opacity,
+            parse_color(&args.color)?,
+            &args.font,
+        )?,
+        (None, Some(image)) => razorpdf_edit::stamp_image(
+            &args.input,
+            &args.output,
+            args.page.as_deref(),
+            image,
+            args.x,
+            args.y,
+            args.width,
+            args.height,
+            args.opacity,
+        )?,
+    };
+    print_report(&report)
+}
+
+/// Overlay/underlay a one-page stamp PDF (one JSON report on stdout).
+pub fn watermark(input: &Path, output: &Path, stamp: &Path, under: bool) -> Result<()> {
+    let report = razorpdf_edit::watermark(input, output, stamp, under)?;
+    print_report(&report)
+}
+
+/// List AcroForm fields (JSON on stdout).
+pub fn fields(input: &Path) -> Result<()> {
+    let fields = razorpdf_edit::list_fields(input)?;
+    print_report(&serde_json::json!({"input": input, "fields": fields}))
+}
+
+/// Fill AcroForm fields from a JSON values file (one JSON report).
+pub fn fill_form(input: &Path, output: &Path, values_path: &Path, flatten: bool) -> Result<()> {
+    let text = std::fs::read_to_string(values_path)
+        .with_context(|| format!("read values {}", values_path.display()))?;
+    let raw: std::collections::BTreeMap<String, serde_json::Value> =
+        serde_json::from_str(&text).with_context(|| "parse values JSON object")?;
+    let mut values = std::collections::BTreeMap::new();
+    for (name, value) in raw {
+        let converted = match &value {
+            serde_json::Value::String(text) => razorpdf_edit::FieldValue::Text(text.clone()),
+            serde_json::Value::Bool(flag) => razorpdf_edit::FieldValue::Bool(*flag),
+            _ => anyhow::bail!("invalid value for field '{name}': expected a string or boolean"),
+        };
+        values.insert(name, converted);
+    }
+    let count = values.len();
+    razorpdf_edit::fill_form(input, output, &values, flatten)?;
+    print_report(&serde_json::json!({
+        "output": output,
+        "flatten": flatten,
+        "filled": count,
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_color_multibyte_hex_errors_without_panicking() {
+        // Each of these is 6 bytes but not 6 hex digits / splits a char
+        // when sliced as `&str[..]`; all must be a typed Err, never a panic.
+        for spec in ["#ééé", "#aé12é", "#€€", "#12é456"] {
+            let err = parse_color(spec).expect_err("multibyte hex must fail");
+            assert!(err.to_string().contains("invalid colour"), "{spec}: {err}");
+        }
+        assert_eq!(
+            parse_color("#FF8000").expect("valid hex"),
+            [1.0, 128.0 / 255.0, 0.0]
+        );
+        assert_eq!(parse_color("#ff8000").expect("lowercase hex").len(), 3);
+        assert!(parse_color("#GGGGGG").is_err());
+        assert!(parse_color("#FFF").is_err());
+    }
+}

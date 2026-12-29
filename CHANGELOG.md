@@ -21,6 +21,19 @@ All notable changes to razorpdf are documented here. The format follows
   destructive=true).
 - Python functions `merge`, `split`, `rotate`, `encrypt`, `decrypt`
   (keyword arguments, PEP 561 stubs updated).
+- Imaging + AcroForm editing in `razorpdf-edit`: `stamp_text` /
+  `stamp_image` (base-14 text and PNG/JPEG XObjects with SMask alpha,
+  rotation/opacity/colour, 1-based page ranges, input file untouched),
+  `watermark` (first page of a stamp PDF scaled onto every `/MediaBox`,
+  over or under), `list_fields`, and `fill_form` (sets `/V`, generates
+  widget appearances, unknown names are a typed error, `flatten` bakes
+  appearances into page content and removes the widgets).
+- CLI subcommands `stamp`, `watermark`, `fields`, `fill-form`; MCP tools
+  `stamp_pdf`, `add_pdf_watermark`, `list_pdf_form_fields`,
+  `fill_pdf_form` (19 tools total); Python functions `stamp`,
+  `watermark`, `form_fields`, `fill_form`. The `image` crate (already a
+  workspace dependency) is now also used by `razorpdf-edit` to decode
+  stamp images.
 
 ## [0.3.0] - 2026-11-03
 

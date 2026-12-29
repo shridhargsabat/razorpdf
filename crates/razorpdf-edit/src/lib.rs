@@ -32,13 +32,19 @@ use lopdf::{
 use serde::Serialize;
 use thiserror::Error;
 
+pub mod acroform;
+pub mod imaging;
+
+pub use acroform::{fill_form, list_fields, FieldType, FieldValue, FormField};
+pub use imaging::{stamp_image, stamp_text, watermark, StampReport, WatermarkReport};
+
 /// Maximum nesting depth honoured when rewriting object references during a
 /// merge. Deeper objects are rejected instead of risking a stack overflow on
 /// hostile input.
-const MAX_OBJECT_DEPTH: usize = 128;
+pub(crate) const MAX_OBJECT_DEPTH: usize = 128;
 
 /// Parent-chain walk bound when inheriting `/Rotate` from a page-tree node.
-const MAX_ROTATE_WALK: usize = 32;
+pub(crate) const MAX_ROTATE_WALK: usize = 32;
 
 /// Maximum password length in bytes (PDF V5 / SASLprep limit). Longer
 /// passwords are rejected by [`encrypt`] rather than silently producing an
@@ -99,6 +105,27 @@ pub enum EditError {
     /// Decryption failed, e.g. a wrong password (never named).
     #[error("cannot decrypt {path}: {reason}")]
     Decrypt { path: PathBuf, reason: String },
+    /// Opacity outside the inclusive range 0..=1.
+    #[error("invalid opacity {opacity}: must be between 0 and 1")]
+    InvalidOpacity { opacity: f64 },
+    /// A colour component/specification was malformed or out of range.
+    #[error("invalid colour '{color}': {reason}")]
+    InvalidColor { color: String, reason: String },
+    /// An imaging argument (font, size, dimensions, empty stamp) was invalid.
+    #[error("invalid stamp argument: {reason}")]
+    InvalidStamp { reason: String },
+    /// An image file could not be read or decoded.
+    #[error("cannot use image {path}: {reason}")]
+    Image { path: PathBuf, reason: String },
+    /// `fill_form` was given names that match no form field.
+    #[error("unknown form field(s): {names}", names = names.join(", "))]
+    UnknownFields { names: Vec<String> },
+    /// A value could not be applied to the named field (wrong kind).
+    #[error("invalid value for form field '{field}': {reason}")]
+    InvalidFieldValue { field: String, reason: String },
+    /// A field type cannot be filled by this crate (e.g. signatures).
+    #[error("unsupported form field '{field}': {reason}")]
+    UnsupportedField { field: String, reason: String },
 }
 
 /// Report returned by [`merge`].
@@ -258,7 +285,7 @@ fn validate_password_length(kind: &str, password: &str, path: &Path) -> Result<(
 /// when the empty user password does not open it) is [`EditError::Encrypted`],
 /// not a parse failure. Documents opening with an empty user password are
 /// decrypted in memory by lopdf and load normally.
-fn load(path: &Path) -> Result<Document, EditError> {
+pub(crate) fn load(path: &Path) -> Result<Document, EditError> {
     let doc = load_document(path)?;
     if doc.is_encrypted() {
         return Err(EditError::Encrypted {
@@ -284,7 +311,7 @@ fn load_document(path: &Path) -> Result<Document, EditError> {
 }
 
 /// Save `doc` to `out`.
-fn save(doc: &mut Document, out: &Path) -> Result<(), EditError> {
+pub(crate) fn save(doc: &mut Document, out: &Path) -> Result<(), EditError> {
     doc.save(out).map_err(|e| EditError::Write {
         path: out.to_path_buf(),
         source: e,
@@ -296,7 +323,7 @@ fn save(doc: &mut Document, out: &Path) -> Result<(), EditError> {
 ///
 /// References absent from `map` (dangling in the source) are left unchanged.
 /// Recursion is depth-bounded so hostile nesting cannot overflow the stack.
-fn remap_object(
+pub(crate) fn remap_object(
     obj: &mut Object,
     map: &HashMap<ObjectId, ObjectId>,
     depth: usize,
@@ -549,7 +576,7 @@ fn apply_rotation(
 /// Copy page attributes inherited from ancestor page-tree nodes
 /// (`/Resources`, `/MediaBox`, `/CropBox`, `/Rotate`) onto the page itself
 /// where it lacks them, so flattening the page tree loses nothing.
-fn materialise_inherited_page_attrs(doc: &mut Document, page_id: ObjectId) {
+pub(crate) fn materialise_inherited_page_attrs(doc: &mut Document, page_id: ObjectId) {
     const KEYS: [&[u8]; 4] = [b"Resources", b"MediaBox", b"CropBox", b"Rotate"];
     let mut missing: Vec<&[u8]> = Vec::new();
     if let Ok(dict) = doc.get_dictionary(page_id) {
@@ -741,6 +768,345 @@ pub fn rotate(
         pages: selected,
         degrees,
     })
+}
+
+/// Resolve an object (inline dict, reference to a dict, or stream dict) to
+/// a cloned [`Dictionary`]; `None` for anything else.
+pub(crate) fn resolve_dict(doc: &Document, obj: &Object) -> Option<Dictionary> {
+    match obj {
+        Object::Dictionary(dict) => Some(dict.clone()),
+        Object::Stream(stream) => Some(stream.dict.clone()),
+        Object::Reference(id) => doc.get_dictionary(*id).ok().cloned(),
+        _ => None,
+    }
+}
+
+/// Format a finite PDF number compactly (4 decimal places, no `-0`).
+pub(crate) fn fmt_num(value: f64) -> String {
+    if value == 0.0 {
+        return "0".to_string();
+    }
+    let text = format!("{value:.4}");
+    let text = text.trim_end_matches('0').trim_end_matches('.');
+    if text == "-0" || text.is_empty() {
+        "0".to_string()
+    } else {
+        text.to_string()
+    }
+}
+
+/// Map one char to its WinAnsiEncoding byte, if it has one.
+fn winansi_byte(c: char) -> Option<u8> {
+    let code = c as u32;
+    if code < 128 {
+        return Some(match c {
+            '\r' | '\n' | '\t' => b' ',
+            _ => code as u8,
+        });
+    }
+    if (160..=255).contains(&code) {
+        return Some(code as u8);
+    }
+    // PDF WinAnsiEncoding 0x80..=0x9F repertoire (undefined slots omitted).
+    Some(match c {
+        '\u{20AC}' => 0x80, // Euro
+        '\u{201A}' => 0x82, // single low-9 quote
+        '\u{0192}' => 0x83, // florin
+        '\u{201E}' => 0x84, // double low-9 quote
+        '\u{2026}' => 0x85, // ellipsis
+        '\u{2020}' => 0x86, // dagger
+        '\u{2021}' => 0x87, // double dagger
+        '\u{02C6}' => 0x88, // modifier circumflex
+        '\u{2030}' => 0x89, // per mille
+        '\u{0160}' => 0x8A, // S caron
+        '\u{2039}' => 0x8B, // single left angle quote
+        '\u{0152}' => 0x8C, // OE ligature
+        '\u{017D}' => 0x8E, // Z caron
+        '\u{2018}' => 0x91, // left single quote
+        '\u{2019}' => 0x92, // right single quote
+        '\u{201C}' => 0x93, // left double quote
+        '\u{201D}' => 0x94, // right double quote
+        '\u{2022}' => 0x95, // bullet
+        '\u{2013}' => 0x96, // en dash
+        '\u{2014}' => 0x97, // em dash
+        '\u{02DC}' => 0x98, // small tilde
+        '\u{2122}' => 0x99, // trademark
+        '\u{0161}' => 0x9A, // s caron
+        '\u{203A}' => 0x9B, // single right angle quote
+        '\u{0153}' => 0x9C, // oe ligature
+        '\u{017E}' => 0x9E, // z caron
+        '\u{0178}' => 0x9F, // Y diaeresis
+        _ => return None,
+    })
+}
+
+/// Map text to WinAnsi bytes (base-14 font encoding): ASCII as-is, Latin-1
+/// supplement as single bytes, the WinAnsi 0x80–0x9F punctuation repertoire
+/// mapped to its bytes, everything else `?`. Used only for drawing
+/// with base-14 fonts; `/V` values keep full Unicode via [`encode_pdf_text`].
+pub(crate) fn winansi_bytes(text: &str) -> Vec<u8> {
+    text.chars()
+        .map(|c| winansi_byte(c).unwrap_or(b'?'))
+        .collect()
+}
+
+/// Escape bytes as a PDF literal-string body (no surrounding parens):
+/// parens/backslash escaped, non-printable/high bytes as octal escapes.
+pub(crate) fn escape_pdf_literal(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bytes.len() + 2);
+    for &byte in bytes {
+        match byte {
+            b'(' | b')' | b'\\' => {
+                out.push(b'\\');
+                out.push(byte);
+            }
+            32..=126 => out.push(byte),
+            _ => out.extend_from_slice(format!("\\{byte:03o}").as_bytes()),
+        }
+    }
+    out
+}
+
+/// Encode a PDF text string object: literal ASCII/Latin-1 when every char
+/// is WinAnsi-representable as a single byte, else UTF-16BE with BOM as a
+/// hex string (the PDF-standard form every reader decodes correctly).
+pub(crate) fn encode_pdf_text(text: &str) -> Object {
+    if text.chars().all(|c| {
+        let code = c as u32;
+        code < 128 || (160..=255).contains(&code)
+    }) {
+        Object::String(
+            escape_pdf_literal(&winansi_bytes(text)),
+            lopdf::StringFormat::Literal,
+        )
+    } else {
+        let mut bytes = vec![0xFE, 0xFF];
+        for unit in text.encode_utf16() {
+            bytes.push((unit >> 8) as u8);
+            bytes.push(unit as u8);
+        }
+        Object::String(bytes, lopdf::StringFormat::Hexadecimal)
+    }
+}
+
+/// Decode PDF text-string bytes (UTF-16BE with BOM, else PDFDocEncoding
+/// approximated as Latin-1, which agrees for ASCII and the Latin-1 range).
+pub(crate) fn decode_pdf_text(bytes: &[u8]) -> String {
+    if bytes.len() >= 2 && bytes[0] == 0xFE && bytes[1] == 0xFF {
+        let units: Vec<u16> = bytes[2..]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| u16::from_be_bytes([pair[0], pair[1]]))
+            .collect();
+        String::from_utf16_lossy(&units)
+    } else if bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE {
+        let units: Vec<u16> = bytes[2..]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+            .collect();
+        String::from_utf16_lossy(&units)
+    } else {
+        bytes.iter().map(|&b| b as char).collect()
+    }
+}
+
+/// Clone a page's `/Resources` (materialising inherited attrs first), or an
+/// empty dict when absent.
+pub(crate) fn page_resources(doc: &Document, page_id: ObjectId) -> Dictionary {
+    let Ok(dict) = doc.get_dictionary(page_id) else {
+        return Dictionary::new();
+    };
+    match dict.get(b"Resources") {
+        Ok(obj) => resolve_dict(doc, obj).unwrap_or_default(),
+        Err(_) => Dictionary::new(),
+    }
+}
+
+/// Validate opacity in 0..=1 (finite).
+pub(crate) fn validate_opacity(opacity: f64) -> Result<f64, EditError> {
+    if opacity.is_finite() && (0.0..=1.0).contains(&opacity) {
+        Ok(opacity)
+    } else {
+        Err(EditError::InvalidOpacity { opacity })
+    }
+}
+
+/// Create (and optionally compress) a stream object in `doc`; returns its id.
+pub(crate) fn add_stream_object(
+    doc: &mut Document,
+    dict: Dictionary,
+    content: Vec<u8>,
+) -> ObjectId {
+    let mut stream = lopdf::Stream::new(dict, content);
+    // Compression is best-effort: uncompressed streams are equally valid.
+    let _ = stream.compress();
+    doc.add_object(Object::Stream(stream))
+}
+
+/// Insert `value` under `name` in the page resource category dict
+/// (`Font`, `XObject`, `ExtGState`, ...), creating category dicts as needed.
+pub(crate) fn add_page_resource(
+    doc: &mut Document,
+    page_id: ObjectId,
+    category: &str,
+    name: &[u8],
+    value: Object,
+) {
+    materialise_inherited_page_attrs(doc, page_id);
+    let mut resources = page_resources(doc, page_id);
+    let mut sub = resources
+        .get(category.as_bytes())
+        .ok()
+        .and_then(|obj| resolve_dict(doc, obj))
+        .unwrap_or_default();
+    sub.set(name, value);
+    resources.set(category, Object::Dictionary(sub));
+    if let Ok(page) = doc.get_dictionary_mut(page_id) {
+        page.set("Resources", Object::Dictionary(resources));
+    }
+}
+
+/// Read a page resource-category entry back (cloned resolution).
+pub(crate) fn get_page_resource(
+    doc: &Document,
+    page_id: ObjectId,
+    category: &str,
+    name: &[u8],
+) -> Option<Object> {
+    let resources = page_resources(doc, page_id);
+    let sub = resources
+        .get(category.as_bytes())
+        .ok()
+        .and_then(|obj| resolve_dict(doc, obj))?;
+    sub.get(name).ok().cloned()
+}
+
+/// Accumulate the current `/Contents` of a page as reference objects.
+pub(crate) fn page_content_refs(doc: &Document, page_id: ObjectId) -> Vec<Object> {
+    let Ok(dict) = doc.get_dictionary(page_id) else {
+        return Vec::new();
+    };
+    match dict.get(b"Contents") {
+        Ok(Object::Array(items)) => items.clone(),
+        Ok(Object::Reference(id)) => vec![Object::Reference(*id)],
+        Ok(Object::Stream(_)) => Vec::new(),
+        _ => Vec::new(),
+    }
+}
+
+/// Append (or prepend) a new content stream to a page, turning `/Contents`
+/// into an array when needed. Inline-stream `/Contents` is materialised
+/// into its own object first so nothing is lost.
+pub(crate) fn add_page_content(
+    doc: &mut Document,
+    page_id: ObjectId,
+    content: Vec<u8>,
+    prepend: bool,
+) -> ObjectId {
+    let stream_id = add_stream_object(doc, Dictionary::new(), content);
+    let inline_id = doc
+        .get_dictionary(page_id)
+        .ok()
+        .and_then(|dict| dict.get(b"Contents").ok().cloned())
+        .and_then(|obj| match obj {
+            Object::Stream(stream) => Some(doc.add_object(Object::Stream(stream))),
+            _ => None,
+        });
+    let mut refs = page_content_refs(doc, page_id);
+    let new_ref = Object::Reference(stream_id);
+    if prepend {
+        refs.insert(0, new_ref);
+    } else {
+        refs.push(new_ref);
+    }
+    if let Some(inline_id) = inline_id {
+        if prepend {
+            refs.insert(1, Object::Reference(inline_id));
+        } else if refs.len() > 1 {
+            refs.insert(refs.len() - 1, Object::Reference(inline_id));
+        } else {
+            refs.push(Object::Reference(inline_id));
+        }
+    }
+    if let Ok(page) = doc.get_dictionary_mut(page_id) {
+        page.set("Contents", Object::Array(refs));
+    }
+    stream_id
+}
+
+/// Effective page box (`/MediaBox`, else `/CropBox`, else Letter) as
+/// `[x0, y0, x1, y1]`, inheriting through the page tree (bounded walk).
+pub(crate) fn page_box(doc: &Document, page_id: ObjectId) -> [f64; 4] {
+    for key in [&b"MediaBox"[..], &b"CropBox"[..]] {
+        let mut current = Some(page_id);
+        let mut steps = 0usize;
+        while let Some(id) = current {
+            if steps >= MAX_ROTATE_WALK {
+                break;
+            }
+            steps += 1;
+            let Ok(dict) = doc.get_dictionary(id) else {
+                break;
+            };
+            if let Ok(value) = dict.get(key) {
+                if let Ok(obj) = resolve_box_value(doc, value) {
+                    return obj;
+                }
+            }
+            current = dict.get(b"Parent").and_then(Object::as_reference).ok();
+        }
+    }
+    [0.0, 0.0, 612.0, 792.0]
+}
+
+fn resolve_box_value(doc: &Document, value: &Object) -> Result<[f64; 4], ()> {
+    let resolved;
+    let array = match value {
+        Object::Reference(id) => {
+            resolved = doc.get_object(*id).map_err(|_| ())?;
+            match resolved {
+                Object::Array(items) => items,
+                _ => return Err(()),
+            }
+        }
+        Object::Array(items) => items,
+        _ => return Err(()),
+    };
+    if array.len() != 4 {
+        return Err(());
+    }
+    let mut out = [0.0f64; 4];
+    for (i, item) in array.iter().enumerate() {
+        out[i] = f64::from(item.as_float().map_err(|_| ())?);
+    }
+    Ok(out)
+}
+
+/// Read a `/Rect`-style 4-number array object (resolved) as floats.
+pub(crate) fn rect_from_object(doc: &Document, obj: &Object) -> Option<[f64; 4]> {
+    let resolved;
+    let array = match obj {
+        Object::Reference(id) => {
+            resolved = doc.get_object(*id).ok()?;
+            match resolved {
+                Object::Array(items) => items,
+                _ => return None,
+            }
+        }
+        Object::Array(items) => items,
+        _ => return None,
+    };
+    if array.len() != 4 {
+        return None;
+    }
+    let mut out = [0.0f64; 4];
+    for (i, item) in array.iter().enumerate() {
+        out[i] = f64::from(item.as_float().ok()?);
+    }
+    Some(out)
 }
 
 /// Fill `buf` with cryptographically random bytes.
@@ -1274,5 +1640,51 @@ mod tests {
         for p in [&src, &enc, &dec, &dec_owner, &enc_utf8, &dec_utf8] {
             let _ = std::fs::remove_file(p);
         }
+    }
+
+    #[test]
+    fn winansi_bytes_maps_punctuation_repertoire() {
+        // (char, WinAnsi byte) for the 0x80-0x9F repertoire; a regression to
+        // `?` for any of these loses the glyph in drawn stamps/appearances.
+        let cases: &[(char, u8)] = &[
+            ('\u{20AC}', 0x80),
+            ('\u{201A}', 0x82),
+            ('\u{0192}', 0x83),
+            ('\u{201E}', 0x84),
+            ('\u{2026}', 0x85),
+            ('\u{2020}', 0x86),
+            ('\u{2021}', 0x87),
+            ('\u{02C6}', 0x88),
+            ('\u{2030}', 0x89),
+            ('\u{0160}', 0x8A),
+            ('\u{2039}', 0x8B),
+            ('\u{0152}', 0x8C),
+            ('\u{017D}', 0x8E),
+            ('\u{2018}', 0x91),
+            ('\u{2019}', 0x92),
+            ('\u{201C}', 0x93),
+            ('\u{201D}', 0x94),
+            ('\u{2022}', 0x95),
+            ('\u{2013}', 0x96),
+            ('\u{2014}', 0x97),
+            ('\u{02DC}', 0x98),
+            ('\u{2122}', 0x99),
+            ('\u{0161}', 0x9A),
+            ('\u{203A}', 0x9B),
+            ('\u{0153}', 0x9C),
+            ('\u{017E}', 0x9E),
+            ('\u{0178}', 0x9F),
+        ];
+        for (c, byte) in cases {
+            assert_eq!(
+                winansi_bytes(&c.to_string()),
+                vec![*byte],
+                "U+{:04X}",
+                *c as u32
+            );
+        }
+        assert_eq!(winansi_bytes("A—B"), b"A\x97B");
+        assert_eq!(winansi_bytes("é"), vec![0xE9]);
+        assert_eq!(winansi_bytes("中"), b"?");
     }
 }

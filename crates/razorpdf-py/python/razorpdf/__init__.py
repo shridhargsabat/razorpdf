@@ -5,15 +5,19 @@ from razorpdf.razorpdf import (
     diff_pdfs,
     encrypt,
     extract_schema,
+    fill_form,
+    form_fields,
     merge,
     parse_file,
     rotate,
     split,
     render_citation,
     search_chunks,
+    stamp,
     to_columnar_dict,
     to_jsonl,
     to_markdown,
+    watermark,
 )
 
 __all__ = [
@@ -30,4 +34,8 @@ __all__ = [
     "rotate",
     "encrypt",
     "decrypt",
+    "stamp",
+    "watermark",
+    "form_fields",
+    "fill_form",
 ]

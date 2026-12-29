@@ -133,3 +133,44 @@ def decrypt(
 ) -> dict[str, Any]:
     """Decrypt an encrypted PDF into an output file. Returns `{output}`."""
     ...
+
+def stamp(
+    path: str,
+    output: str,
+    text: str | None = ...,
+    image: str | None = ...,
+    page: str | None = ...,
+    x: float = ...,
+    y: float = ...,
+    font_size: float = ...,
+    rotation: float = ...,
+    opacity: float = ...,
+    color: tuple[float, float, float] | None = ...,
+    font: str = ...,
+    width: float = ...,
+    height: float = ...,
+) -> dict[str, Any]:
+    """Stamp text or an image onto PDF pages. Returns `{output, page_count, pages}`."""
+    ...
+
+def watermark(
+    path: str,
+    output: str,
+    stamp_pdf: str,
+    under: bool = ...,
+) -> dict[str, Any]:
+    """Overlay/underlay a one-page stamp PDF on every page."""
+    ...
+
+def form_fields(path: str) -> list[dict[str, Any]]:
+    """List AcroForm fields (`name`, `type`, `value`, `page`, `bbox`)."""
+    ...
+
+def fill_form(
+    path: str,
+    output: str,
+    values: dict[str, str | bool],
+    flatten: bool = ...,
+) -> dict[str, Any]:
+    """Fill AcroForm fields by name; optionally flatten widgets."""
+    ...
