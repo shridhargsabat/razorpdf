@@ -3,6 +3,78 @@
 All notable changes to razorpdf are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
+## [0.4.7] - 2026-12-30
+
+### Fixed
+
+- `split` no longer aborts on an ordinary decode or parse failure in
+  its `/XObject` pruning walk (for example ASCIIHexDecode pages, a
+  dangling `/Contents`, or EI-at-EOF and whitespace-prefixed glyph
+  masks): that resource context keeps its `/XObject`s instead, while
+  parser panics and byte-budget exhaustion still return typed
+  errors. Tiling patterns and ExtGState soft-mask groups are now
+  visited as resource contexts during pruning, so a removed page's
+  `/XObject`s do not leak through them and a resource-less pattern
+  keeps the page `/XObject`s it draws. The walk inflates
+  FlateDecode/ASCII85Decode streams only up to a 64 MiB byte budget
+  shared across page content, forms, appearances and glyphs;
+  `LZWDecode` chains still decode whole via lopdf and are
+  size-checked afterwards.
+- Edit-operation saves are buffered (`BufWriter`) with the flush
+  checked, so a failed flush surfaces as an error instead of a
+  silently truncated file.
+- `merge` compares form field names against earlier inputs only, so
+  duplicate field roots within a single input keep their shared
+  name (one rename per input+root when it collides with an earlier
+  input), and conflicting later `/DR` entries are kept under fresh
+  keys instead of dropped.
+- `flatten` completes the remaining shapes of the 0.4.6 contract: an
+  appearance stream with no painting operator is treated as empty
+  and regenerated where safe, and `/NeedAppearances` forces
+  regeneration even of a drawable stale appearance. A scalar `/V`
+  with a character that has no WinAnsiEncoding byte is never baked
+  as `?`, any non-empty array/stream `/V` counts as valued, and
+  password fields are kept live and reported in `unflattenable`
+  rather than baked as clear text (no asterisks are synthesised);
+  when `/Fields` is rewritten for the survivors, `/XFA` and
+  `/SigFlags` are dropped and `/CO` is filtered to survivors.
+  Indirect `/Kids` are resolved, radio export matching is
+  exact-case first, and appearance generation no longer invents
+  `/AS /Off` for widgets that had no `/AS`.
+- `replace_text` measures base-14 fonts from full 256-entry
+  WinAnsi-keyed AFM width tables, taken by glyph name through the
+  font's actual `/Encoding` (explicit StandardEncoding,
+  `/Differences`, WinAnsi/PDFDocEncoding; a missing `/Encoding`
+  defaults to WinAnsi), so codes above 126 use their named glyph
+  widths instead of a flat fallback. Page and Form XObject streams
+  are decoded through a guarded decode there and in core extraction
+  (page content and Form XObjects): ordinary failures keep the
+  existing skip/context-error behaviour, and a crafted inline image
+  that makes the parser panic (missing `/ColorSpace`) surfaces as a
+  typed error naming the panic instead of crashing. When a selected
+  page's `/Contents` references the same stream more than once,
+  only the edited occurrence is cloned and rewired; failures from
+  unselected pages no longer block a replacement on selected pages
+  (extraction falls back to a selected-pages-only serialisation,
+  surfacing the original error only if the selected pages
+  themselves fail), and whole-document extraction is emitted in
+  spec order.
+- `redraw_page` detaches structure elements tied to the redrawn
+  page only by a direct `/MCR` child (the spec `/MCID` key,
+  including under an indirect `/K` array), and exhausting the
+  10,000-object structure visit budget or its depth cap now returns
+  a typed error naming the budget with no output written.
+  ParentTree scrubbing removes only the key for the redrawn page's
+  `/StructParents`, so other pages' keys survive, including
+  `/Kids`-shaped number trees. On rotated pages annotation
+  `/InkList`, `/Vertices` and `/L` rotate with `/Rect`/`/QuadPoints`,
+  and the stale page `/Metadata` is dropped alongside `/Thumb` and
+  `/PieceInfo`.
+- Documentation: the README documents the flatten report fields
+  `hidden_skipped` and `unflattenable`, and the 0.4.5/0.4.6
+  CHANGELOG statements are rescoped to the shapes and resource
+  categories actually fixed.
+
 ## [0.4.6] - 2026-12-30
 
 ### Fixed
