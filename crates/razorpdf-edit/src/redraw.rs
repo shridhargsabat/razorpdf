@@ -221,6 +221,17 @@ async fn redraw_page_inner(
             ),
         })?;
 
+    // 0.4.8 N8: run the structure detach (visit budget + element
+    // depth check) BEFORE rasterizing and calling the endpoint, so a
+    // document that cannot be detached cleanly fails typed without
+    // paying for a request that was certain to fail. The detach only
+    // mutates this in-memory copy; nothing is written unless the
+    // whole redraw succeeds and saves below.
+    detach_structure_for_page(&mut doc, page_id).map_err(|reason| EditError::Redraw {
+        path: input.to_path_buf(),
+        reason,
+    })?;
+
     // Render the page to a REAL raster (pdftoppm). No synthetic-canvas
     // fallback: grey bars would send the model a page it cannot read.
     let pages = razorpdf_core::extractor::extract_document(&bytes, &input.to_string_lossy())
@@ -464,15 +475,9 @@ async fn redraw_page_inner(
             }
         }
     }
-    // N17: structure elements tied to the redrawn page still carry the
-    // old content's `/ActualText` and marked-content (`/K`) references;
-    // detach them before pruning so those objects (and texts) drop out.
-    // A structure budget/depth exhaustion is a typed error (no output
-    // is written) rather than a silent partial detach (N6).
-    detach_structure_for_page(&mut doc, page_id).map_err(|reason| EditError::Redraw {
-        path: input.to_path_buf(),
-        reason,
-    })?;
+    // Structure entries tied to the redrawn page were already
+    // detached before the endpoint call (0.4.8 N8, see above), so
+    // their old texts are unreachable here and drop out in the prune.
     // The replacement `/Contents` + `/Resources` make the old page
     // content and resources unreachable from this page; prune them so
     // the output does not carry the replaced page twice. Objects
@@ -726,6 +731,7 @@ struct RemappedAnnotationGeometry {
     ink_list: Option<Object>,
     vertices: Option<Object>,
     line: Option<Object>,
+    callout_line: Option<Object>,
 }
 
 impl RemappedAnnotationGeometry {
@@ -735,6 +741,7 @@ impl RemappedAnnotationGeometry {
             && self.ink_list.is_none()
             && self.vertices.is_none()
             && self.line.is_none()
+            && self.callout_line.is_none()
     }
 
     fn apply(&self, dict: &mut Dictionary) {
@@ -752,6 +759,9 @@ impl RemappedAnnotationGeometry {
         }
         if let Some(line) = &self.line {
             dict.set("L", line.clone());
+        }
+        if let Some(callout_line) = &self.callout_line {
+            dict.set("CL", callout_line.clone());
         }
     }
 }
@@ -796,6 +806,8 @@ fn remapped_annotation_geometry(
         ink_list,
         vertices: point_list(b"Vertices"),
         line: point_list(b"L"),
+        // FreeText `/CL` is a two-point callout line: same point map.
+        callout_line: point_list(b"CL"),
     }
 }
 
@@ -891,9 +903,41 @@ fn remap_annotation_geometry(
 /// detach must never pass silently and leave old-page text behind
 /// (N6).
 const MAX_STRUCTURE_NODES: usize = 10_000;
-/// Depth cap for the same walk: entries nested deeper error out
-/// for the same reason (N6).
+/// Depth cap for the same walk, counting STRUCTURE ELEMENT nesting
+/// only (one unit per element; 0.4.8 N8 -- `/K` and array hops no
+/// longer consume it, so the cap trips at 64 elements as its message
+/// says, not at ~22). Entries nested deeper error out (N6).
 const MAX_STRUCTURE_DEPTH: usize = 64;
+/// Stack-safety hop cap for the same walk: total recursion steps
+/// (elements, `/K` links, array items, indirect hops) along one
+/// path. Generous versus the element cap -- legit files nest arrays
+/// a handful of hops per element -- and bounds the stack a crafted
+/// indirect-array chain can force (charged budget alone would still
+/// allow ~10k frames).
+const MAX_STRUCTURE_HOPS: usize = 512;
+
+/// What page(s) a detached subtree's surviving content belongs to,
+/// accumulated bottom-up so an ancestor can tell whether its WHOLE
+/// subtree is the redrawn page (0.4.8 N10).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SubtreeContent {
+    /// No content leaves (empty element, OBJR-style entry).
+    Empty,
+    /// At least one leaf, and every leaf was redrawn-page content.
+    RedrawnOnly,
+    /// At least one surviving leaf belongs to another context.
+    HasOther,
+}
+
+impl SubtreeContent {
+    fn combine(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::HasOther, _) | (_, Self::HasOther) => Self::HasOther,
+            (Self::RedrawnOnly, _) | (_, Self::RedrawnOnly) => Self::RedrawnOnly,
+            _ => Self::Empty,
+        }
+    }
+}
 
 /// Whether `dict`'s `/Pg` entry references `page_id`.
 fn dict_pg_is(dict: &Dictionary, page_id: lopdf::ObjectId) -> bool {
@@ -975,18 +1019,6 @@ fn dict_has_direct_mcr_for_page(
         .is_ok_and(|k| k_entry_is_direct_mcr_for_page(doc, k, page_id, &mut HashSet::new(), 0))
 }
 
-/// Effective tie of a structure element to the redrawn page: its
-/// own/inherited `/Pg` tie ([`dict_pg_tied`]), or a direct MCR child
-/// naming the page (N6, Repro A).
-fn dict_effectively_tied(
-    doc: &lopdf::Document,
-    dict: &Dictionary,
-    page_id: lopdf::ObjectId,
-    on_page: bool,
-) -> bool {
-    dict_pg_tied(dict, page_id, on_page) || dict_has_direct_mcr_for_page(doc, dict, page_id)
-}
-
 /// Whether `dict` is a structure element: `/Type /StructElem`, or any
 /// dictionary carrying `/K` (elements are the only `/K` bearers the
 /// detach walk recurses into; the tree root is handled separately).
@@ -1005,17 +1037,24 @@ fn set_object_dict(doc: &mut lopdf::Document, id: lopdf::ObjectId, dict: Diction
     }
 }
 
-/// Detach one structure element dictionary tied to the redrawn page:
-/// drop its `/Pg`, `/ActualText`, `/Alt` and `/E`, and rewrite its
-/// `/K` through [`detach_k_entry`] (marked content for the old page
-/// drops out). The tie is effective: own `/Pg` naming the page, no
-/// `/Pg` under a tied enclosing element (`on_page`), or a direct MCR
-/// child naming the page (N6). Returns the rewritten dictionary.
-/// Elements not tied to the page keep `/Pg`/`/ActualText`; their
-/// `/K` is still walked so a nested MCR naming the redrawn page
-/// drops out. Budget/depth exhaustion sets `budget_exceeded`
-/// (charged on attempt) so the caller can error instead of stopping
-/// silently (N6).
+/// Detach one structure element dictionary, returning the rewritten
+/// dictionary and what its subtree's content belongs to
+/// ([`SubtreeContent`], for the N10 ancestor rule). Two distinct
+/// ties (0.4.8 N7):
+/// - the `/Pg`-based tie (`pg_tied`: own `/Pg` naming the page, or
+///   no `/Pg` under a `/Pg`-tied enclosing element) is passed to the
+///   `/K` walk as `on_page`, so bare MCIDs and inherited MCRs for
+///   the redrawn page drop out -- and only it drops children;
+/// - the MCR-based tie (a direct MCR child naming the page, N6)
+///   never drops children by itself; it only joins `pg_tied` in
+///   stripping this element's text keys.
+/// Text keys (`/ActualText`, `/Alt`, `/E`, `/T`) strip when the
+/// element is tied by either route OR when its whole subtree is
+/// redrawn-page content (0.4.8 N10); `/Pg` strips only on the
+/// `/Pg`-based tie, so an element naming another page keeps it.
+/// `elem_depth` counts structure-element nesting only (0.4.8 N8).
+/// Budget/depth exhaustion sets `budget_exceeded` (charged on
+/// attempt) so the caller can error instead of stopping silently.
 #[allow(clippy::too_many_arguments)]
 fn detach_struct_elem_dict(
     doc: &mut lopdf::Document,
@@ -1025,27 +1064,51 @@ fn detach_struct_elem_dict(
     visited: &mut HashSet<lopdf::ObjectId>,
     budget: &mut usize,
     budget_exceeded: &mut bool,
-    depth: usize,
-) -> Dictionary {
-    let tied = dict_effectively_tied(doc, dict, page_id, on_page);
+    elem_depth: usize,
+    hops: usize,
+) -> (Dictionary, SubtreeContent) {
+    let pg_tied = dict_pg_tied(dict, page_id, on_page);
+    let mcr_tied = dict_has_direct_mcr_for_page(doc, dict, page_id);
     let mut dict = dict.clone();
-    let new_k = dict.get(b"K").ok().and_then(|k| {
+    let has_k = dict.get(b"K").is_ok();
+    let k_outcome = dict.get(b"K").ok().and_then(|k| {
         detach_k_entry(
             doc,
             k,
-            tied,
+            pg_tied,
             page_id,
             visited,
             budget,
             budget_exceeded,
-            depth + 1,
+            elem_depth,
+            hops + 1,
         )
     });
-    if tied {
-        let _ = dict.remove(b"Pg");
+    let (new_k, k_content) = match k_outcome {
+        Some((obj, content)) => (Some(obj), content),
+        // A dropped /K means its (only) content was redrawn-page
+        // content; no /K at all is neutral.
+        None if has_k => (None, SubtreeContent::RedrawnOnly),
+        None => (None, SubtreeContent::Empty),
+    };
+    // This element's own contribution: a `/Pg` tie says its content
+    // lives on that page even when `/K` is empty or mixed.
+    let own = if pg_tied {
+        SubtreeContent::RedrawnOnly
+    } else if dict.get(b"Pg").is_ok() {
+        SubtreeContent::HasOther
+    } else {
+        SubtreeContent::Empty
+    };
+    let content = own.combine(k_content);
+    if pg_tied || mcr_tied || content == SubtreeContent::RedrawnOnly {
         let _ = dict.remove(b"ActualText");
         let _ = dict.remove(b"Alt");
         let _ = dict.remove(b"E");
+        let _ = dict.remove(b"T");
+    }
+    if pg_tied {
+        let _ = dict.remove(b"Pg");
     }
     match new_k {
         Some(k) => dict.set("K", k),
@@ -1053,21 +1116,27 @@ fn detach_struct_elem_dict(
             let _ = dict.remove(b"K");
         }
     }
-    dict
+    (dict, content)
 }
 
 /// Rewrite one `/K` entry for the redrawn page (N17), returning
 /// `None` when the entry describes the replaced content and must be
-/// dropped by its parent array:
-/// - a bare integer MCID under an element tied to the page;
+/// dropped by its parent array, else the rewritten entry plus what
+/// its subtree's content belongs to ([`SubtreeContent`]):
+/// - a bare integer MCID under a `/Pg`-tied element (`on_page` is
+///   the `/Pg`-based tie only, 0.4.8 N7 -- an MCR-based tie on the
+///   parent never reaches here);
 /// - a marked-content reference (direct or indirect) tied to the
 ///   page (its own `/Pg`, or inherited from the enclosing element).
 ///   Structure-element children are always kept (recursed into and
 ///   detached in place) so the tree shape survives; indirect objects
 ///   are visited once (`visited`) and the walk is capped by `budget`
 ///   decremented on attempt, so cyclic or huge trees terminate.
-///   Exhausting the budget or the depth cap sets `budget_exceeded`
-///   instead of silently leaving the rest attached (N6).
+///   `elem_depth` counts structure-element nesting only (0.4.8 N8:
+///   one unit per element); `hops` bounds total recursion steps for
+///   stack safety. Exhausting either (or the budget) sets
+///   `budget_exceeded` instead of silently leaving the rest attached
+///   (N6).
 #[allow(clippy::too_many_arguments)]
 fn detach_k_entry(
     doc: &mut lopdf::Document,
@@ -1077,52 +1146,63 @@ fn detach_k_entry(
     visited: &mut HashSet<lopdf::ObjectId>,
     budget: &mut usize,
     budget_exceeded: &mut bool,
-    depth: usize,
-) -> Option<Object> {
-    if depth > MAX_STRUCTURE_DEPTH {
+    elem_depth: usize,
+    hops: usize,
+) -> Option<(Object, SubtreeContent)> {
+    if hops > MAX_STRUCTURE_HOPS {
         *budget_exceeded = true;
-        return Some(entry.clone());
+        return Some((entry.clone(), SubtreeContent::Empty));
     }
     match entry {
         Object::Integer(_) => {
             if on_page {
                 None
             } else {
-                Some(entry.clone())
+                Some((entry.clone(), SubtreeContent::HasOther))
             }
         }
         Object::Array(items) => {
-            let kept: Vec<Object> = items
-                .iter()
-                .filter_map(|item| {
-                    detach_k_entry(
-                        doc,
-                        item,
-                        on_page,
-                        page_id,
-                        visited,
-                        budget,
-                        budget_exceeded,
-                        depth + 1,
-                    )
-                })
-                .collect();
+            let mut kept: Vec<Object> = Vec::with_capacity(items.len());
+            let mut content = SubtreeContent::Empty;
+            for item in items {
+                match detach_k_entry(
+                    doc,
+                    item,
+                    on_page,
+                    page_id,
+                    visited,
+                    budget,
+                    budget_exceeded,
+                    elem_depth,
+                    hops + 1,
+                ) {
+                    Some((obj, item_content)) => {
+                        content = content.combine(item_content);
+                        kept.push(obj);
+                    }
+                    None => content = content.combine(SubtreeContent::RedrawnOnly),
+                }
+            }
             if kept.is_empty() {
                 None
             } else {
-                Some(Object::Array(kept))
+                Some((Object::Array(kept), content))
             }
         }
         Object::Dictionary(dict) => {
-            let tied = dict_pg_tied(dict, page_id, on_page);
+            let pg_tied = dict_pg_tied(dict, page_id, on_page);
             if dict_is_mcr(dict) {
-                if tied {
+                if pg_tied {
                     return None;
                 }
-                return Some(entry.clone());
+                return Some((entry.clone(), SubtreeContent::HasOther));
             }
             if dict_is_struct_elem(dict) {
-                let dict = detach_struct_elem_dict(
+                if elem_depth + 1 > MAX_STRUCTURE_DEPTH {
+                    *budget_exceeded = true;
+                    return Some((entry.clone(), SubtreeContent::Empty));
+                }
+                let (dict, content) = detach_struct_elem_dict(
                     doc,
                     dict,
                     page_id,
@@ -1130,28 +1210,29 @@ fn detach_k_entry(
                     visited,
                     budget,
                     budget_exceeded,
-                    depth + 1,
+                    elem_depth + 1,
+                    hops + 1,
                 );
-                return Some(Object::Dictionary(dict));
+                return Some((Object::Dictionary(dict), content));
             }
             // Other direct dictionaries (e.g. OBJR): an annotation
             // reference to the redrawn page keeps its place (the
             // annotation itself is remapped, not removed), but its
             // `/ActualText` described the old content — drop it.
-            if tied {
+            if pg_tied {
                 let mut dict = dict.clone();
                 let _ = dict.remove(b"ActualText");
-                return Some(Object::Dictionary(dict));
+                return Some((Object::Dictionary(dict), SubtreeContent::Empty));
             }
-            Some(entry.clone())
+            Some((entry.clone(), SubtreeContent::Empty))
         }
         Object::Reference(id) => {
             if !visited.insert(*id) {
-                return Some(entry.clone());
+                return Some((entry.clone(), SubtreeContent::Empty));
             }
             if *budget == 0 {
                 *budget_exceeded = true;
-                return Some(entry.clone());
+                return Some((entry.clone(), SubtreeContent::Empty));
             }
             *budget -= 1;
             let Some(dict) = crate::resolve_dict(doc, entry) else {
@@ -1160,33 +1241,43 @@ fn detach_k_entry(
                 // child) and store the kept items back.
                 let items = match doc.get_object(*id) {
                     Ok(Object::Array(items)) => items.clone(),
-                    _ => return Some(entry.clone()),
+                    _ => return Some((entry.clone(), SubtreeContent::Empty)),
                 };
-                let kept: Vec<Object> = items
-                    .iter()
-                    .filter_map(|item| {
-                        detach_k_entry(
-                            doc,
-                            item,
-                            on_page,
-                            page_id,
-                            visited,
-                            budget,
-                            budget_exceeded,
-                            depth + 1,
-                        )
-                    })
-                    .collect();
+                let mut kept: Vec<Object> = Vec::with_capacity(items.len());
+                let mut content = SubtreeContent::Empty;
+                for item in &items {
+                    match detach_k_entry(
+                        doc,
+                        item,
+                        on_page,
+                        page_id,
+                        visited,
+                        budget,
+                        budget_exceeded,
+                        elem_depth,
+                        hops + 1,
+                    ) {
+                        Some((obj, item_content)) => {
+                            content = content.combine(item_content);
+                            kept.push(obj);
+                        }
+                        None => content = content.combine(SubtreeContent::RedrawnOnly),
+                    }
+                }
                 if kept.is_empty() {
                     return None;
                 }
                 if let Ok(Object::Array(target)) = doc.get_object_mut(*id) {
                     *target = kept;
                 }
-                return Some(entry.clone());
+                return Some((entry.clone(), content));
             };
             if dict_is_struct_elem(&dict) {
-                let dict = detach_struct_elem_dict(
+                if elem_depth + 1 > MAX_STRUCTURE_DEPTH {
+                    *budget_exceeded = true;
+                    return Some((entry.clone(), SubtreeContent::Empty));
+                }
+                let (dict, content) = detach_struct_elem_dict(
                     doc,
                     &dict,
                     page_id,
@@ -1194,51 +1285,96 @@ fn detach_k_entry(
                     visited,
                     budget,
                     budget_exceeded,
-                    depth + 1,
+                    elem_depth + 1,
+                    hops + 1,
                 );
                 set_object_dict(doc, *id, dict);
-                return Some(entry.clone());
+                return Some((entry.clone(), content));
             }
-            let tied = dict_pg_tied(&dict, page_id, on_page);
+            let pg_tied = dict_pg_tied(&dict, page_id, on_page);
             if dict_is_mcr(&dict) {
-                if tied {
+                if pg_tied {
                     return None;
                 }
-                return Some(entry.clone());
+                return Some((entry.clone(), SubtreeContent::HasOther));
             }
-            if tied && dict.get(b"ActualText").is_ok() {
+            if pg_tied && dict.get(b"ActualText").is_ok() {
                 let mut dict = dict;
                 let _ = dict.remove(b"ActualText");
                 set_object_dict(doc, *id, dict);
             }
-            Some(entry.clone())
+            Some((entry.clone(), SubtreeContent::Empty))
         }
-        other => Some(other.clone()),
+        other => Some((other.clone(), SubtreeContent::Empty)),
     }
+}
+
+/// Result of scrubbing one number-tree node: the rewritten
+/// dictionary, whether anything changed, and the key range still
+/// present in the node's subtree (`None` when empty or when the
+/// walk bailed on budget/depth -- the caller errors then).
+struct NumberTreeScrub {
+    dict: Dictionary,
+    changed: bool,
+    range: Option<(i64, i64)>,
 }
 
 /// Scrub one number-tree node (N7): drop the `/Nums` pair whose key
 /// is `key` — the redrawn page's `/StructParents` — and recurse
 /// into `/Kids` children (direct or indirect). Only that key is
 /// removed: a pair for another page that happens to reference a
-/// detached element keeps its structure mapping. Returns the
-/// rewritten dictionary and whether anything changed. Indirect
-/// kids are mutated in place; each indirect node is visited once
-/// (`visited`), so cyclic trees terminate.
+/// detached element keeps its structure mapping. Indirect kids are
+/// mutated in place; each indirect node is visited once (`visited`),
+/// so cyclic trees terminate. The walk is depth-capped
+/// ([`MAX_STRUCTURE_DEPTH`] `/Kids` levels) and charges the shared
+/// structure `budget` per node (0.4.8 N9 -- an unbounded `/Kids`
+/// chain previously recursed until the stack overflowed and aborted
+/// the process); exhaustion sets `budget_exceeded`. When anything
+/// changed, a present `/Limits` is recomputed from the keys that
+/// remain (and removed when none do) (0.4.8 P3).
+#[allow(clippy::too_many_arguments)]
 fn scrub_number_tree_dict(
     doc: &mut lopdf::Document,
     dict: &Dictionary,
     key: i64,
     visited: &mut HashSet<lopdf::ObjectId>,
-) -> (Dictionary, bool) {
+    budget: &mut usize,
+    budget_exceeded: &mut bool,
+    depth: usize,
+) -> NumberTreeScrub {
+    if depth > MAX_STRUCTURE_DEPTH || *budget == 0 {
+        *budget_exceeded = true;
+        return NumberTreeScrub {
+            dict: dict.clone(),
+            changed: false,
+            range: None,
+        };
+    }
+    *budget -= 1;
     let mut out = dict.clone();
     let mut changed = false;
+    let mut range: Option<(i64, i64)> = None;
+    let mut extend_range = |candidate: Option<(i64, i64)>| {
+        if let Some((lo, hi)) = candidate {
+            range = Some(match range {
+                Some((cur_lo, cur_hi)) => (cur_lo.min(lo), cur_hi.max(hi)),
+                None => (lo, hi),
+            });
+        }
+    };
     if let Ok(nums_obj) = dict.get(b"Nums") {
         if let Some(nums) = numbers_items(doc, nums_obj) {
             let mut kept: Vec<Object> = Vec::with_capacity(nums.len());
             for pair in nums.chunks(2) {
-                let drop = pair.len() == 2 && pair[0].as_i64().ok() == Some(key);
-                if !drop {
+                let pair_key = if pair.len() == 2 {
+                    pair[0].as_i64().ok()
+                } else {
+                    None
+                };
+                if pair_key != Some(key) {
+                    if let Some(k) = pair_key {
+                        extend_range(Some((k, k)));
+                    }
                     kept.extend(pair.iter().cloned());
                 }
             }
@@ -1257,10 +1393,18 @@ fn scrub_number_tree_dict(
                     Object::Reference(id) => {
                         if visited.insert(*id) {
                             if let Some(kid_dict) = crate::resolve_dict(doc, kid) {
-                                let (scrubbed, kid_changed) =
-                                    scrub_number_tree_dict(doc, &kid_dict, key, visited);
-                                if kid_changed {
-                                    set_object_dict(doc, *id, scrubbed);
+                                let scrubbed = scrub_number_tree_dict(
+                                    doc,
+                                    &kid_dict,
+                                    key,
+                                    visited,
+                                    budget,
+                                    budget_exceeded,
+                                    depth + 1,
+                                );
+                                extend_range(scrubbed.range);
+                                if scrubbed.changed {
+                                    set_object_dict(doc, *id, scrubbed.dict);
                                     kids_changed = true;
                                 }
                             }
@@ -1268,10 +1412,18 @@ fn scrub_number_tree_dict(
                         new_kids.push(kid.clone());
                     }
                     Object::Dictionary(kid_dict) => {
-                        let (scrubbed, kid_changed) =
-                            scrub_number_tree_dict(doc, kid_dict, key, visited);
-                        kids_changed |= kid_changed;
-                        new_kids.push(Object::Dictionary(scrubbed));
+                        let scrubbed = scrub_number_tree_dict(
+                            doc,
+                            kid_dict,
+                            key,
+                            visited,
+                            budget,
+                            budget_exceeded,
+                            depth + 1,
+                        );
+                        extend_range(scrubbed.range);
+                        kids_changed |= scrubbed.changed;
+                        new_kids.push(Object::Dictionary(scrubbed.dict));
                     }
                     other => new_kids.push(other.clone()),
                 }
@@ -1282,7 +1434,27 @@ fn scrub_number_tree_dict(
             }
         }
     }
-    (out, changed)
+    // `/Limits` must describe the keys that remain after a removal
+    // (0.4.8 P3); only touch it when this subtree changed, and only
+    // when the node carries one (never invent one for flat trees).
+    if changed && dict.get(b"Limits").is_ok() {
+        match range {
+            Some((lo, hi)) => {
+                out.set(
+                    "Limits",
+                    Object::Array(vec![Object::Integer(lo), Object::Integer(hi)]),
+                );
+            }
+            None => {
+                let _ = out.remove(b"Limits");
+            }
+        }
+    }
+    NumberTreeScrub {
+        dict: out,
+        changed,
+        range,
+    }
 }
 
 /// Scrub the `/ParentTree` number tree (N7): remove only the pair
@@ -1291,11 +1463,14 @@ fn scrub_number_tree_dict(
 /// `/StructParents` has no ParentTree key to remove. Returns the
 /// rewritten dictionary when `parent_tree` is an inline dictionary
 /// the caller owns; indirect trees are mutated in place and return
-/// `None`.
+/// `None`. Charges the shared structure `budget` (0.4.8 N9);
+/// exhaustion sets `budget_exceeded` for the caller to error on.
 fn scrub_parent_tree(
     doc: &mut lopdf::Document,
     parent_tree: &Object,
     struct_parents: Option<i64>,
+    budget: &mut usize,
+    budget_exceeded: &mut bool,
 ) -> Option<Dictionary> {
     let key = struct_parents?;
     let mut visited: HashSet<lopdf::ObjectId> = HashSet::new();
@@ -1303,16 +1478,18 @@ fn scrub_parent_tree(
         Object::Reference(id) => {
             visited.insert(*id);
             let dict = crate::resolve_dict(doc, parent_tree)?;
-            let (scrubbed, changed) = scrub_number_tree_dict(doc, &dict, key, &mut visited);
-            if changed {
-                set_object_dict(doc, *id, scrubbed);
+            let scrubbed =
+                scrub_number_tree_dict(doc, &dict, key, &mut visited, budget, budget_exceeded, 0);
+            if scrubbed.changed {
+                set_object_dict(doc, *id, scrubbed.dict);
             }
             None
         }
         Object::Dictionary(dict) => {
-            let (scrubbed, changed) = scrub_number_tree_dict(doc, dict, key, &mut visited);
-            if changed {
-                Some(scrubbed)
+            let scrubbed =
+                scrub_number_tree_dict(doc, dict, key, &mut visited, budget, budget_exceeded, 0);
+            if scrubbed.changed {
+                Some(scrubbed.dict)
             } else {
                 None
             }
@@ -1333,20 +1510,25 @@ fn numbers_items(doc: &lopdf::Document, obj: &Object) -> Option<Vec<Object>> {
     }
 }
 
-/// N17/N6/N7: detach structure-tree entries pointing at the redrawn
-/// page's replaced content. Walking the tree from
-/// `/StructTreeRoot`, every element tied to the redrawn page (its
-/// own `/Pg` is the page, it has no `/Pg` under a tied enclosing
-/// element, or a direct MCR child names the page) loses `/Pg`,
-/// `/ActualText`, `/Alt` and `/E` and drops its marked-content `/K`
-/// entries (bare MCIDs and MCRs for that page); MCRs naming the page
-/// anywhere in the tree drop out of their parent `/K`; and from the
-/// `/ParentTree` only the pair keyed by the page's `/StructParents`
-/// is removed (other pages' keys survive, `/Kids` trees included).
-/// Untied elements (and the tree shape itself) are preserved.
-/// Everything dropped here becomes unreachable and is removed by
-/// the caller's prune. Budget/depth exhaustion is `Err` (N6): the
-/// caller writes no output rather than a partial detach.
+/// N17/N6/N7 (+0.4.8 N7/N8/N9/N10): detach structure-tree entries
+/// pointing at the redrawn page's replaced content. Walking the
+/// tree from `/StructTreeRoot`, every element tied to the redrawn
+/// page (its own `/Pg` is the page, it has no `/Pg` under a
+/// `/Pg`-tied enclosing element, or a direct MCR child names the
+/// page) loses the text keys `/ActualText`, `/Alt`, `/E`, `/T`
+/// (plus `/Pg` on the `/Pg`-based tie only) and drops its
+/// marked-content `/K` entries (bare MCIDs and MCRs for that page,
+/// dropped on the `/Pg`-based tie only); elements whose WHOLE
+/// subtree is redrawn-page content also lose the text keys (N10);
+/// MCRs naming the page anywhere in the tree drop out of their
+/// parent `/K`; and from the `/ParentTree` only the pair keyed by
+/// the page's `/StructParents` is removed (other pages' keys
+/// survive, `/Kids` trees included, depth-capped and budget-shared
+/// per N9). Untied elements (and the tree shape itself) are
+/// preserved. Everything dropped here becomes unreachable and is
+/// removed by the caller's prune. Budget/depth exhaustion is `Err`
+/// (N6): the caller writes no output rather than a partial detach.
+/// Runs BEFORE the endpoint call (0.4.8 N8).
 fn detach_structure_for_page(
     doc: &mut lopdf::Document,
     page_id: lopdf::ObjectId,
@@ -1363,19 +1545,27 @@ fn detach_structure_for_page(
         return Ok(());
     };
     // N7: the only ParentTree key a redraw may remove is this page's.
-    let struct_parents = doc
+    // 0.4.8 P3: `/StructParents` may be an indirect integer object.
+    let struct_parents_obj = doc
         .get_dictionary(page_id)
         .ok()
-        .and_then(|page| page.get(b"StructParents").ok())
-        .and_then(|obj| obj.as_i64().ok());
+        .and_then(|page| page.get(b"StructParents").cloned().ok());
+    let struct_parents = struct_parents_obj.and_then(|obj| match &obj {
+        Object::Reference(id) => doc
+            .get_object(*id)
+            .ok()
+            .and_then(|resolved| resolved.as_i64().ok()),
+        _ => obj.as_i64().ok(),
+    });
     let mut visited: HashSet<lopdf::ObjectId> = HashSet::new();
     let mut budget = MAX_STRUCTURE_NODES;
     let mut budget_exceeded = false;
     let budget_error = || {
         format!(
             "structure tree visit budget exceeded: detaching more than {MAX_STRUCTURE_NODES} \
-             indirect structure objects (or nesting deeper than {MAX_STRUCTURE_DEPTH}) \
-             would be needed; refusing a partial detach that could leave old page text behind"
+             indirect structure objects (or structure elements nested deeper than \
+             {MAX_STRUCTURE_DEPTH}) would be needed; refusing a partial detach that could \
+             leave old page text behind"
         )
     };
     match &root_obj {
@@ -1384,25 +1574,33 @@ fn detach_structure_for_page(
             let Some(dict) = crate::resolve_dict(doc, &root_obj) else {
                 return Ok(());
             };
-            let new_k = dict.get(b"K").ok().and_then(|k| {
-                detach_k_entry(
-                    doc,
-                    k,
-                    false,
-                    page_id,
-                    &mut visited,
-                    &mut budget,
-                    &mut budget_exceeded,
-                    0,
-                )
-            });
+            let new_k = dict
+                .get(b"K")
+                .ok()
+                .and_then(|k| {
+                    detach_k_entry(
+                        doc,
+                        k,
+                        false,
+                        page_id,
+                        &mut visited,
+                        &mut budget,
+                        &mut budget_exceeded,
+                        0,
+                        0,
+                    )
+                })
+                .map(|(obj, _content)| obj);
             if budget_exceeded {
                 return Err(budget_error());
             }
             let parent_tree = dict.get(b"ParentTree").cloned().ok();
-            let inline_pt = parent_tree
-                .as_ref()
-                .and_then(|pt| scrub_parent_tree(doc, pt, struct_parents));
+            let inline_pt = parent_tree.as_ref().and_then(|pt| {
+                scrub_parent_tree(doc, pt, struct_parents, &mut budget, &mut budget_exceeded)
+            });
+            if budget_exceeded {
+                return Err(budget_error());
+            }
             let mut dict = dict;
             match new_k {
                 Some(k) => dict.set("K", k),
@@ -1416,25 +1614,33 @@ fn detach_structure_for_page(
             set_object_dict(doc, *root_id, dict);
         }
         Object::Dictionary(dict) => {
-            let new_k = dict.get(b"K").ok().and_then(|k| {
-                detach_k_entry(
-                    doc,
-                    k,
-                    false,
-                    page_id,
-                    &mut visited,
-                    &mut budget,
-                    &mut budget_exceeded,
-                    0,
-                )
-            });
+            let new_k = dict
+                .get(b"K")
+                .ok()
+                .and_then(|k| {
+                    detach_k_entry(
+                        doc,
+                        k,
+                        false,
+                        page_id,
+                        &mut visited,
+                        &mut budget,
+                        &mut budget_exceeded,
+                        0,
+                        0,
+                    )
+                })
+                .map(|(obj, _content)| obj);
             if budget_exceeded {
                 return Err(budget_error());
             }
             let parent_tree = dict.get(b"ParentTree").cloned().ok();
-            let inline_pt = parent_tree
-                .as_ref()
-                .and_then(|pt| scrub_parent_tree(doc, pt, struct_parents));
+            let inline_pt = parent_tree.as_ref().and_then(|pt| {
+                scrub_parent_tree(doc, pt, struct_parents, &mut budget, &mut budget_exceeded)
+            });
+            if budget_exceeded {
+                return Err(budget_error());
+            }
             let mut dict = dict.clone();
             match new_k {
                 Some(k) => dict.set("K", k),
@@ -3519,14 +3725,21 @@ mod tests {
             "fixture must exceed the structure budget before the target element: {root_k_len}"
         );
         let src = write_pdf("n6budget-src", &src_bytes);
-        let (port, _captured, server) = spawn_mock(Scenario::Happy);
+        let (port, captured, server) = spawn_mock(Scenario::Happy);
         let mut config = config_for(port);
         config.ocr = false;
         let out = temp_path("n6budget-out");
         let err = redraw_synthetic(&src, &out, 1, "make it blue", &config)
             .await
             .expect_err("structure budget exhaustion must error, not silently stop");
+        // 0.4.8 N8: the budget check runs before the endpoint call,
+        // so the mock is never served -- release its listener.
+        release_unserved_mock(port);
         server.join().expect("server thread");
+        assert!(
+            lock(&captured).is_empty(),
+            "endpoint must not be called when the structure budget check fails first"
+        );
         let message = err.to_string();
         assert!(
             message.contains("structure") && message.contains("budget"),
@@ -3680,6 +3893,28 @@ mod tests {
                     vec![2],
                     "Kids leaf2 keys untouched"
                 );
+                // `/Limits` must follow the removals: leaf1 lost key 0
+                // (was [0 1], now only key 1) and the root lost key 0
+                // (was [0 2], now [1 2]).
+                let limits_of = |dict: &Dictionary| -> Vec<i64> {
+                    match dict.get(b"Limits").expect("limits") {
+                        Object::Array(items) => items
+                            .iter()
+                            .map(|item| item.as_i64().expect("limit bound"))
+                            .collect(),
+                        other => panic!("Limits is {other:?}"),
+                    }
+                };
+                assert_eq!(
+                    limits_of(&leaf1),
+                    vec![1, 1],
+                    "leaf Limits must shrink after key 0 removal"
+                );
+                assert_eq!(
+                    limits_of(&parent_tree),
+                    vec![1, 2],
+                    "root Limits must follow the removal in its Kids subtree"
+                );
             } else {
                 assert_eq!(
                     nums_keys(&doc, &parent_tree),
@@ -3755,6 +3990,14 @@ mod tests {
         line.set("Rect", rect.clone());
         line.set("L", nums(&[72, 700, 200, 720]));
         let line_id = doc.add_object(Object::Dictionary(line));
+        // FreeText callout line `/CL` is a point list like `/L` and
+        // must rotate with the page too (P3).
+        let mut freetext = Dictionary::new();
+        freetext.set("Type", Object::Name(b"Annot".to_vec()));
+        freetext.set("Subtype", Object::Name(b"FreeText".to_vec()));
+        freetext.set("Rect", rect.clone());
+        freetext.set("CL", nums(&[72, 700, 200, 720]));
+        let freetext_id = doc.add_object(Object::Dictionary(freetext));
         let mut meta_dict = Dictionary::new();
         meta_dict.set("Type", Object::Name(b"Metadata".to_vec()));
         meta_dict.set("Subtype", Object::Name(b"XML".to_vec()));
@@ -3768,6 +4011,7 @@ mod tests {
                 Object::Reference(ink_id),
                 Object::Reference(poly_id),
                 Object::Reference(line_id),
+                Object::Reference(freetext_id),
             ]),
         );
         page.set("Metadata", Object::Reference(meta_id));
@@ -3837,6 +4081,656 @@ mod tests {
             annot_numbers(&doc, line, b"L"),
             vec![700.0, 540.0, 720.0, 412.0],
             "/L endpoints must rotate with the page"
+        );
+        let freetext = annot_by_subtype(&annots, b"FreeText");
+        assert_eq!(
+            annot_numbers(&doc, freetext, b"CL"),
+            vec![700.0, 540.0, 720.0, 412.0],
+            "FreeText /CL callout line must rotate with the page (P3)"
+        );
+        let _ = std::fs::remove_file(&src);
+        let _ = std::fs::remove_file(&out);
+    }
+
+    /// Release a `spawn_mock` listener whose endpoint was never called
+    /// (the pre-endpoint structure check fired first): one dummy
+    /// connection unblocks `accept`, the handler sees EOF and exits,
+    /// so `server.join()` cannot hang. A no-op when the endpoint was
+    /// called (the handler already finished and the listener is gone).
+    fn release_unserved_mock(port: u16) {
+        let _ = std::net::TcpStream::connect(("127.0.0.1", port));
+    }
+
+    fn string_obj(text: &[u8]) -> Object {
+        Object::String(text.to_vec(), lopdf::StringFormat::Literal)
+    }
+
+    fn other_page_id(doc: &mut lopdf::Document) -> lopdf::ObjectId {
+        let mut other = Dictionary::new();
+        other.set("Type", Object::Name(b"Page".to_vec()));
+        doc.add_object(Object::Dictionary(other))
+    }
+
+    fn root_k_items(doc: &lopdf::Document) -> Vec<Object> {
+        let catalog = doc.catalog().expect("catalog");
+        let root = crate::resolve_dict(doc, catalog.get(b"StructTreeRoot").expect("root"))
+            .expect("struct root dict");
+        match root.get(b"K").expect("root K") {
+            Object::Array(items) => items.clone(),
+            other => vec![other.clone()],
+        }
+    }
+
+    fn elem_k_dicts(doc: &lopdf::Document, elem: &Dictionary) -> Vec<Dictionary> {
+        let items = match elem.get(b"K") {
+            Ok(Object::Array(items)) => items.clone(),
+            Ok(other) => vec![other.clone()],
+            Err(_) => Vec::new(),
+        };
+        items
+            .iter()
+            .filter_map(|item| crate::resolve_dict(doc, item))
+            .collect()
+    }
+
+    /// 0.4.8 N7 fixture, both directions at once: `para_a` is tied to
+    /// the OTHER page by `/Pg` but carries a direct MCR for the
+    /// redrawn page (the ordinary paragraph-spanning-pages shape);
+    /// `para_b` is tied to the redrawn page by `/Pg` but carries an
+    /// MCR for the other page.
+    fn pdf_with_mcr_ties_both_directions() -> Vec<u8> {
+        let mut doc = lopdf::Document::load_mem(&razorpdf_core::test_fixtures::draft_status_pdf())
+            .expect("load fixture");
+        let page_id = doc.get_pages()[&1u32];
+        if let Ok(page) = doc.get_dictionary_mut(page_id) {
+            page.set("StructParents", Object::Integer(0));
+        }
+        let other_id = other_page_id(&mut doc);
+        let mut mcr_p = Dictionary::new();
+        mcr_p.set("Type", Object::Name(b"MCR".to_vec()));
+        mcr_p.set("Pg", Object::Reference(page_id));
+        mcr_p.set("MCID", Object::Integer(0));
+        mcr_p.set("ActualText", string_obj(b"OLDMCRP"));
+        let mut para_a = Dictionary::new();
+        para_a.set("Type", Object::Name(b"StructElem".to_vec()));
+        para_a.set("Pg", Object::Reference(other_id));
+        para_a.set("ActualText", string_obj(b"OLDPARAA"));
+        para_a.set(
+            "K",
+            Object::Array(vec![Object::Integer(5), Object::Dictionary(mcr_p)]),
+        );
+        let para_a_id = doc.add_object(Object::Dictionary(para_a));
+        let mut mcr_q = Dictionary::new();
+        mcr_q.set("Type", Object::Name(b"MCR".to_vec()));
+        mcr_q.set("Pg", Object::Reference(other_id));
+        mcr_q.set("MCID", Object::Integer(4));
+        mcr_q.set("ActualText", string_obj(b"KEPTMCRQ"));
+        let mut para_b = Dictionary::new();
+        para_b.set("Type", Object::Name(b"StructElem".to_vec()));
+        para_b.set("Pg", Object::Reference(page_id));
+        para_b.set("ActualText", string_obj(b"OLDPARAB"));
+        para_b.set(
+            "K",
+            Object::Array(vec![Object::Integer(3), Object::Dictionary(mcr_q)]),
+        );
+        let para_b_id = doc.add_object(Object::Dictionary(para_b));
+        let mut parent_tree = Dictionary::new();
+        parent_tree.set(
+            "Nums",
+            Object::Array(vec![
+                Object::Integer(0),
+                Object::Array(vec![
+                    Object::Reference(para_a_id),
+                    Object::Reference(para_b_id),
+                ]),
+            ]),
+        );
+        let parent_tree_id = doc.add_object(Object::Dictionary(parent_tree));
+        let mut root = Dictionary::new();
+        root.set("Type", Object::Name(b"StructTreeRoot".to_vec()));
+        root.set(
+            "K",
+            Object::Array(vec![
+                Object::Reference(para_a_id),
+                Object::Reference(para_b_id),
+            ]),
+        );
+        root.set("ParentTree", Object::Reference(parent_tree_id));
+        let root_id = doc.add_object(Object::Dictionary(root));
+        if let Ok(catalog) = doc.catalog_mut() {
+            catalog.set("StructTreeRoot", Object::Reference(root_id));
+        }
+        let mut buf = Vec::new();
+        doc.save_to(&mut buf).expect("serialize fixture");
+        buf
+    }
+
+    /// 0.4.8 N7 (opus-review §3, new N7): the MCR-based tie must strip
+    /// only text keys, never drop another page's content: para_a keeps
+    /// `/Pg` (other page) and bare MCID 5 while its redrawn-page MCR
+    /// drops; para_b (reverse) loses `/Pg` and its bare MCID while
+    /// keeping the other page's MCR.
+    #[tokio::test]
+    async fn redraw_mcr_tie_does_not_strip_other_page_content_n7_both_directions() {
+        let src_bytes = pdf_with_mcr_ties_both_directions();
+        assert!(
+            src_bytes.windows(b"OLDMCRP".len()).any(|w| w == b"OLDMCRP"),
+            "fixture must carry the redrawn-page MCR text (control)"
+        );
+        let src = write_pdf("048n7-src", &src_bytes);
+        let (port, _captured, server) = spawn_mock(Scenario::Happy);
+        let mut config = config_for(port);
+        config.ocr = false;
+        let out = temp_path("048n7-out");
+        redraw_synthetic(&src, &out, 1, "make it blue", &config)
+            .await
+            .expect("redraw");
+        server.join().expect("server thread");
+        let out_bytes = std::fs::read(&out).expect("read output");
+        for marker in [&b"OLDMCRP"[..], b"OLDPARAA", b"OLDPARAB"] {
+            assert!(
+                !out_bytes.windows(marker.len()).any(|w| w == marker),
+                "redrawn-page structure text {marker:?} must not survive"
+            );
+        }
+        assert!(
+            out_bytes
+                .windows(b"KEPTMCRQ".len())
+                .any(|w| w == b"KEPTMCRQ"),
+            "other page's MCR text must survive redraw"
+        );
+        let doc = lopdf::Document::load(&out).expect("load output");
+        let root_k = root_k_items(&doc);
+        assert_eq!(root_k.len(), 2, "both paragraphs stay: {root_k:?}");
+        let para_a = crate::resolve_dict(&doc, &root_k[0]).expect("para_a");
+        assert!(
+            para_a.get(b"Pg").is_ok(),
+            "para_a /Pg names ANOTHER page and must be kept: {para_a:?}"
+        );
+        assert!(
+            para_a.get(b"ActualText").is_err(),
+            "para_a MCR tie still strips /ActualText: {para_a:?}"
+        );
+        let a_k = match para_a.get(b"K").expect("para_a K") {
+            Object::Array(items) => items.clone(),
+            other => vec![other.clone()],
+        };
+        assert!(
+            a_k.iter().any(|item| matches!(item, Object::Integer(5))),
+            "para_a bare MCID for the other page must be kept: {a_k:?}"
+        );
+        assert!(
+            !a_k.iter().any(|item| {
+                matches!(
+                    crate::resolve_dict(&doc, item).and_then(|d| d.get(b"Type").ok().cloned()),
+                    Some(Object::Name(ref n)) if n == b"MCR"
+                )
+            }),
+            "para_a redrawn-page MCR must drop out: {a_k:?}"
+        );
+        let para_b = crate::resolve_dict(&doc, &root_k[1]).expect("para_b");
+        assert!(
+            para_b.get(b"Pg").is_err(),
+            "para_b /Pg names the redrawn page and must go: {para_b:?}"
+        );
+        let b_k = match para_b.get(b"K").expect("para_b K") {
+            Object::Array(items) => items.clone(),
+            other => vec![other.clone()],
+        };
+        assert!(
+            !b_k.iter().any(|item| matches!(item, Object::Integer(3))),
+            "para_b bare MCID for the redrawn page must drop: {b_k:?}"
+        );
+        assert!(
+            b_k.iter().any(|item| {
+                matches!(
+                    crate::resolve_dict(&doc, item).and_then(|d| d.get(b"Type").ok().cloned()),
+                    Some(Object::Name(ref n)) if n == b"MCR"
+                )
+            }),
+            "para_b other-page MCR must be kept: {b_k:?}"
+        );
+        let _ = std::fs::remove_file(&src);
+        let _ = std::fs::remove_file(&out);
+    }
+
+    /// 0.4.8 N10 fixture: an untied ancestor whose whole subtree is
+    /// the redrawn page (its text keys, including `/T`, describe old
+    /// content), next to a mixed ancestor whose subtree spans pages
+    /// (its `/ActualText` must survive).
+    fn pdf_with_ancestor_structure_text() -> Vec<u8> {
+        let mut doc = lopdf::Document::load_mem(&razorpdf_core::test_fixtures::draft_status_pdf())
+            .expect("load fixture");
+        let page_id = doc.get_pages()[&1u32];
+        if let Ok(page) = doc.get_dictionary_mut(page_id) {
+            page.set("StructParents", Object::Integer(0));
+        }
+        let other_id = other_page_id(&mut doc);
+        let mut span = Dictionary::new();
+        span.set("Type", Object::Name(b"StructElem".to_vec()));
+        span.set("Pg", Object::Reference(page_id));
+        span.set("ActualText", string_obj(b"OLDSPANACTUAL"));
+        span.set("T", string_obj(b"OLDSPANTITLE"));
+        span.set("K", Object::Integer(0));
+        let span_id = doc.add_object(Object::Dictionary(span));
+        let mut ancestor = Dictionary::new();
+        ancestor.set("Type", Object::Name(b"StructElem".to_vec()));
+        ancestor.set("S", Object::Name(b"P".to_vec()));
+        ancestor.set("ActualText", string_obj(b"OLDANCESTOR"));
+        ancestor.set("Alt", string_obj(b"OLDANCESTORALT"));
+        ancestor.set("E", string_obj(b"OLDEXPANSION"));
+        ancestor.set("T", string_obj(b"OLDANCETITLE"));
+        ancestor.set("K", Object::Array(vec![Object::Reference(span_id)]));
+        let ancestor_id = doc.add_object(Object::Dictionary(ancestor));
+        let mut span2 = Dictionary::new();
+        span2.set("Type", Object::Name(b"StructElem".to_vec()));
+        span2.set("Pg", Object::Reference(page_id));
+        span2.set("K", Object::Integer(1));
+        let span2_id = doc.add_object(Object::Dictionary(span2));
+        let mut span_q = Dictionary::new();
+        span_q.set("Type", Object::Name(b"StructElem".to_vec()));
+        span_q.set("Pg", Object::Reference(other_id));
+        span_q.set("ActualText", string_obj(b"KEPTQSPAN"));
+        span_q.set("K", Object::Integer(9));
+        let span_q_id = doc.add_object(Object::Dictionary(span_q));
+        let mut mixed = Dictionary::new();
+        mixed.set("Type", Object::Name(b"StructElem".to_vec()));
+        mixed.set("ActualText", string_obj(b"KEPTMIXED"));
+        mixed.set(
+            "K",
+            Object::Array(vec![
+                Object::Reference(span2_id),
+                Object::Reference(span_q_id),
+            ]),
+        );
+        let mixed_id = doc.add_object(Object::Dictionary(mixed));
+        let mut parent_tree = Dictionary::new();
+        parent_tree.set(
+            "Nums",
+            Object::Array(vec![
+                Object::Integer(0),
+                Object::Array(vec![
+                    Object::Reference(ancestor_id),
+                    Object::Reference(mixed_id),
+                ]),
+            ]),
+        );
+        let parent_tree_id = doc.add_object(Object::Dictionary(parent_tree));
+        let mut root = Dictionary::new();
+        root.set("Type", Object::Name(b"StructTreeRoot".to_vec()));
+        root.set(
+            "K",
+            Object::Array(vec![
+                Object::Reference(ancestor_id),
+                Object::Reference(mixed_id),
+            ]),
+        );
+        root.set("ParentTree", Object::Reference(parent_tree_id));
+        let root_id = doc.add_object(Object::Dictionary(root));
+        if let Ok(catalog) = doc.catalog_mut() {
+            catalog.set("StructTreeRoot", Object::Reference(root_id));
+        }
+        let mut buf = Vec::new();
+        doc.save_to(&mut buf).expect("serialize fixture");
+        buf
+    }
+
+    /// 0.4.8 N10 (partial old N6): text keys (`/ActualText`, `/Alt`,
+    /// `/E`, `/T`) strip from an element whose WHOLE subtree belongs
+    /// to the redrawn page even when the element itself carries no
+    /// `/Pg` and no direct MCR; `/T` strips from tied elements too.
+    /// A mixed-page ancestor keeps its `/ActualText`.
+    #[tokio::test]
+    async fn redraw_strips_ancestor_text_when_subtree_is_redrawn_n10() {
+        let src_bytes = pdf_with_ancestor_structure_text();
+        assert!(
+            src_bytes
+                .windows(b"OLDANCESTOR".len())
+                .any(|w| w == b"OLDANCESTOR"),
+            "fixture must carry the ancestor ActualText (control)"
+        );
+        let src = write_pdf("048n10-src", &src_bytes);
+        let (port, _captured, server) = spawn_mock(Scenario::Happy);
+        let mut config = config_for(port);
+        config.ocr = false;
+        let out = temp_path("048n10-out");
+        redraw_synthetic(&src, &out, 1, "make it blue", &config)
+            .await
+            .expect("redraw");
+        server.join().expect("server thread");
+        let out_bytes = std::fs::read(&out).expect("read output");
+        for marker in [
+            &b"OLDANCESTOR"[..],
+            b"OLDANCESTORALT",
+            b"OLDEXPANSION",
+            b"OLDANCETITLE",
+            b"OLDSPANACTUAL",
+            b"OLDSPANTITLE",
+        ] {
+            assert!(
+                !out_bytes.windows(marker.len()).any(|w| w == marker),
+                "old structure text {marker:?} must not survive redraw"
+            );
+        }
+        assert!(
+            out_bytes
+                .windows(b"KEPTMIXED".len())
+                .any(|w| w == b"KEPTMIXED"),
+            "mixed-page ancestor /ActualText must survive (control)"
+        );
+        let doc = lopdf::Document::load(&out).expect("load output");
+        let root_k = root_k_items(&doc);
+        let ancestor = crate::resolve_dict(&doc, &root_k[0]).expect("ancestor");
+        for key in [b"ActualText".as_slice(), b"Alt", b"E", b"T"] {
+            assert!(
+                ancestor.get(key).is_err(),
+                "ancestor must lose /{} when its whole subtree is redrawn: {ancestor:?}",
+                String::from_utf8_lossy(key)
+            );
+        }
+        let spans = elem_k_dicts(&doc, &ancestor);
+        assert_eq!(spans.len(), 1, "span stays in the tree: {spans:?}");
+        assert!(
+            spans[0].get(b"ActualText").is_err() && spans[0].get(b"T").is_err(),
+            "tied span must lose /ActualText and /T: {:?}",
+            spans[0]
+        );
+        let mixed = crate::resolve_dict(&doc, &root_k[1]).expect("mixed");
+        assert!(
+            mixed.get(b"ActualText").is_ok(),
+            "mixed-page ancestor keeps its /ActualText: {mixed:?}"
+        );
+        let _ = std::fs::remove_file(&src);
+        let _ = std::fs::remove_file(&out);
+    }
+
+    /// Chain of `depth` nested structure elements (single-reference
+    /// `/K` links), innermost tied to the redrawn page by `/Pg`.
+    fn pdf_with_deep_structure(depth: usize) -> Vec<u8> {
+        let mut doc = lopdf::Document::load_mem(&razorpdf_core::test_fixtures::draft_status_pdf())
+            .expect("load fixture");
+        let page_id = doc.get_pages()[&1u32];
+        if let Ok(page) = doc.get_dictionary_mut(page_id) {
+            page.set("StructParents", Object::Integer(0));
+        }
+        let mut inner = Dictionary::new();
+        inner.set("Type", Object::Name(b"StructElem".to_vec()));
+        inner.set("Pg", Object::Reference(page_id));
+        inner.set("ActualText", string_obj(b"OLDDEEPINNER"));
+        inner.set("K", Object::Integer(0));
+        let mut prev_id = doc.add_object(Object::Dictionary(inner));
+        for _ in 1..depth {
+            let mut elem = Dictionary::new();
+            elem.set("Type", Object::Name(b"StructElem".to_vec()));
+            elem.set("ActualText", string_obj(b"OLDDEEPLEVEL"));
+            elem.set("K", Object::Reference(prev_id));
+            prev_id = doc.add_object(Object::Dictionary(elem));
+        }
+        let mut parent_tree = Dictionary::new();
+        parent_tree.set(
+            "Nums",
+            Object::Array(vec![
+                Object::Integer(0),
+                Object::Array(vec![Object::Reference(prev_id)]),
+            ]),
+        );
+        let parent_tree_id = doc.add_object(Object::Dictionary(parent_tree));
+        let mut root = Dictionary::new();
+        root.set("Type", Object::Name(b"StructTreeRoot".to_vec()));
+        root.set("K", Object::Reference(prev_id));
+        root.set("ParentTree", Object::Reference(parent_tree_id));
+        let root_id = doc.add_object(Object::Dictionary(root));
+        if let Ok(catalog) = doc.catalog_mut() {
+            catalog.set("StructTreeRoot", Object::Reference(root_id));
+        }
+        let mut buf = Vec::new();
+        doc.save_to(&mut buf).expect("serialize fixture");
+        buf
+    }
+
+    /// 0.4.8 N8: the depth cap counts ELEMENT nesting (one unit per
+    /// structure element), so a legitimately deep 40-element tree --
+    /// which the old 3-units-per-level counting rejected at ~22 --
+    /// redraws cleanly and its old text is detached.
+    #[tokio::test]
+    async fn redraw_deep_but_accepted_structure_succeeds_n8() {
+        let src_bytes = pdf_with_deep_structure(40);
+        let src = write_pdf("048deep-src", &src_bytes);
+        let (port, _captured, server) = spawn_mock(Scenario::Happy);
+        let mut config = config_for(port);
+        config.ocr = false;
+        let out = temp_path("048deep-out");
+        redraw_synthetic(&src, &out, 1, "make it blue", &config)
+            .await
+            .expect("40-element-deep structure must redraw (cap counts elements)");
+        server.join().expect("server thread");
+        let out_bytes = std::fs::read(&out).expect("read output");
+        for marker in [&b"OLDDEEPINNER"[..], b"OLDDEEPLEVEL"] {
+            assert!(
+                !out_bytes.windows(marker.len()).any(|w| w == marker),
+                "deep old structure text {marker:?} must not survive"
+            );
+        }
+        let _ = std::fs::remove_file(&src);
+        let _ = std::fs::remove_file(&out);
+    }
+
+    /// 0.4.8 N8: a tree deeper than the 64-element cap trips the typed
+    /// structure error BEFORE the endpoint is called (the mock is
+    /// never served, so its listener is released with a dummy connect).
+    #[tokio::test]
+    async fn redraw_over_depth_cap_structure_errors_before_endpoint_n8() {
+        let src_bytes = pdf_with_deep_structure(80);
+        let src = write_pdf("048overdeep-src", &src_bytes);
+        let (port, captured, server) = spawn_mock(Scenario::Happy);
+        let mut config = config_for(port);
+        config.ocr = false;
+        let out = temp_path("048overdeep-out");
+        let err = redraw_synthetic(&src, &out, 1, "make it blue", &config)
+            .await
+            .expect_err("structure deeper than the cap must error");
+        release_unserved_mock(port);
+        server.join().expect("server thread");
+        let message = err.to_string();
+        assert!(
+            message.contains("structure") && message.contains("deeper than 64"),
+            "error must name the element-depth cause: {message}"
+        );
+        assert!(
+            lock(&captured).is_empty(),
+            "endpoint must not be called when the structure check fails first"
+        );
+        assert!(!out.exists(), "no output may be written: {message}");
+        let _ = std::fs::remove_file(&src);
+    }
+
+    /// ParentTree `/Kids` chain of `chain` indirect single-kid nodes
+    /// above a leaf holding key 0.
+    fn pdf_with_deep_parent_tree_kids(chain: usize) -> Vec<u8> {
+        let mut doc = lopdf::Document::load_mem(&razorpdf_core::test_fixtures::draft_status_pdf())
+            .expect("load fixture");
+        let page_id = doc.get_pages()[&1u32];
+        if let Ok(page) = doc.get_dictionary_mut(page_id) {
+            page.set("StructParents", Object::Integer(0));
+        }
+        let mut para = Dictionary::new();
+        para.set("Type", Object::Name(b"StructElem".to_vec()));
+        para.set("Pg", Object::Reference(page_id));
+        para.set("ActualText", string_obj(b"OLDN9PARA"));
+        para.set("K", Object::Integer(0));
+        let para_id = doc.add_object(Object::Dictionary(para));
+        let mut leaf = Dictionary::new();
+        leaf.set(
+            "Nums",
+            Object::Array(vec![
+                Object::Integer(0),
+                Object::Array(vec![Object::Reference(para_id)]),
+            ]),
+        );
+        let mut prev_id = doc.add_object(Object::Dictionary(leaf));
+        for _ in 0..chain {
+            let mut node = Dictionary::new();
+            node.set("Kids", Object::Array(vec![Object::Reference(prev_id)]));
+            prev_id = doc.add_object(Object::Dictionary(node));
+        }
+        let mut root = Dictionary::new();
+        root.set("Type", Object::Name(b"StructTreeRoot".to_vec()));
+        root.set("K", Object::Reference(para_id));
+        root.set("ParentTree", Object::Reference(prev_id));
+        let root_id = doc.add_object(Object::Dictionary(root));
+        if let Ok(catalog) = doc.catalog_mut() {
+            catalog.set("StructTreeRoot", Object::Reference(root_id));
+        }
+        let mut buf = Vec::new();
+        doc.save_to(&mut buf).expect("serialize fixture");
+        buf
+    }
+
+    /// 0.4.8 N9: a crafted deep ParentTree `/Kids` chain must return
+    /// the typed structure error, not overflow the stack (the walk is
+    /// depth-capped and shares the structure budget).
+    #[tokio::test]
+    async fn redraw_deep_parent_tree_kids_chain_is_typed_error_n9() {
+        let src_bytes = pdf_with_deep_parent_tree_kids(200);
+        let src = write_pdf("048n9-src", &src_bytes);
+        let (port, _captured, server) = spawn_mock(Scenario::Happy);
+        let mut config = config_for(port);
+        config.ocr = false;
+        let out = temp_path("048n9-out");
+        let err = redraw_synthetic(&src, &out, 1, "make it blue", &config)
+            .await
+            .expect_err("deep ParentTree /Kids chain must error, not crash");
+        release_unserved_mock(port);
+        server.join().expect("server thread");
+        let message = err.to_string();
+        assert!(
+            message.contains("structure"),
+            "error must name the structure cause: {message}"
+        );
+        assert!(!out.exists(), "no output may be written: {message}");
+        let _ = std::fs::remove_file(&src);
+    }
+
+    /// 0.4.8 P3 fixture: the page's `/StructParents` is an INDIRECT
+    /// integer, and the ParentTree is a `/Kids` tree whose leaves
+    /// carry `/Limits` (one leaf holds only the redrawn key).
+    fn pdf_with_indirect_struct_parents_and_limits() -> Vec<u8> {
+        let mut doc = lopdf::Document::load_mem(&razorpdf_core::test_fixtures::draft_status_pdf())
+            .expect("load fixture");
+        let page_id = doc.get_pages()[&1u32];
+        let sp_id = doc.add_object(Object::Integer(0));
+        if let Ok(page) = doc.get_dictionary_mut(page_id) {
+            page.set("StructParents", Object::Reference(sp_id));
+        }
+        let mut para = Dictionary::new();
+        para.set("Type", Object::Name(b"StructElem".to_vec()));
+        para.set("Pg", Object::Reference(page_id));
+        para.set("ActualText", string_obj(b"OLDLIMITSPARA"));
+        para.set("K", Object::Integer(0));
+        let para_id = doc.add_object(Object::Dictionary(para));
+        let mut kept = Dictionary::new();
+        kept.set("Type", Object::Name(b"StructElem".to_vec()));
+        kept.set("ActualText", string_obj(b"KEPTLIMITS"));
+        kept.set("K", Object::Integer(7));
+        let kept_id = doc.add_object(Object::Dictionary(kept));
+        let limits =
+            |lo: i64, hi: i64| Object::Array(vec![Object::Integer(lo), Object::Integer(hi)]);
+        let mut leaf_a = Dictionary::new();
+        leaf_a.set("Limits", limits(0, 0));
+        leaf_a.set(
+            "Nums",
+            Object::Array(vec![
+                Object::Integer(0),
+                Object::Array(vec![Object::Reference(para_id)]),
+            ]),
+        );
+        let leaf_a_id = doc.add_object(Object::Dictionary(leaf_a));
+        let mut leaf_b = Dictionary::new();
+        leaf_b.set("Limits", limits(1, 2));
+        leaf_b.set(
+            "Nums",
+            Object::Array(vec![
+                Object::Integer(1),
+                Object::Array(vec![Object::Reference(kept_id)]),
+                Object::Integer(2),
+                Object::Array(vec![Object::Reference(kept_id)]),
+            ]),
+        );
+        let leaf_b_id = doc.add_object(Object::Dictionary(leaf_b));
+        let mut parent_tree = Dictionary::new();
+        parent_tree.set("Limits", limits(0, 2));
+        parent_tree.set(
+            "Kids",
+            Object::Array(vec![
+                Object::Reference(leaf_a_id),
+                Object::Reference(leaf_b_id),
+            ]),
+        );
+        let parent_tree_id = doc.add_object(Object::Dictionary(parent_tree));
+        let mut root = Dictionary::new();
+        root.set("Type", Object::Name(b"StructTreeRoot".to_vec()));
+        root.set(
+            "K",
+            Object::Array(vec![Object::Reference(para_id), Object::Reference(kept_id)]),
+        );
+        root.set("ParentTree", Object::Reference(parent_tree_id));
+        let root_id = doc.add_object(Object::Dictionary(root));
+        if let Ok(catalog) = doc.catalog_mut() {
+            catalog.set("StructTreeRoot", Object::Reference(root_id));
+        }
+        let mut buf = Vec::new();
+        doc.save_to(&mut buf).expect("serialize fixture");
+        buf
+    }
+
+    /// 0.4.8 P3: an indirect `/StructParents` resolves, so key 0 is
+    /// removed; `/Limits` follows removals (root shrinks to [1 2], a
+    /// leaf emptied of its only key loses `/Limits` entirely).
+    #[tokio::test]
+    async fn redraw_resolves_indirect_struct_parents_and_updates_limits() {
+        let src_bytes = pdf_with_indirect_struct_parents_and_limits();
+        let src = write_pdf("048limits-src", &src_bytes);
+        let (port, _captured, server) = spawn_mock(Scenario::Happy);
+        let mut config = config_for(port);
+        config.ocr = false;
+        let out = temp_path("048limits-out");
+        redraw_synthetic(&src, &out, 1, "make it blue", &config)
+            .await
+            .expect("redraw with indirect StructParents");
+        server.join().expect("server thread");
+        let doc = lopdf::Document::load(&out).expect("load output");
+        let parent_tree = output_parent_tree(&doc);
+        let kids_arr = match parent_tree.get(b"Kids").expect("kids") {
+            Object::Array(items) => items.clone(),
+            other => panic!("Kids is {other:?}"),
+        };
+        assert_eq!(kids_arr.len(), 2, "both leaves stay: {kids_arr:?}");
+        let leaf_a = crate::resolve_dict(&doc, &kids_arr[0]).expect("leaf_a");
+        assert!(
+            nums_keys(&doc, &leaf_a).is_empty(),
+            "indirect StructParents key 0 must be removed from leaf_a"
+        );
+        assert!(
+            leaf_a.get(b"Limits").is_err(),
+            "emptied leaf must lose /Limits: {leaf_a:?}"
+        );
+        let leaf_b = crate::resolve_dict(&doc, &kids_arr[1]).expect("leaf_b");
+        assert_eq!(
+            nums_keys(&doc, &leaf_b),
+            vec![1, 2],
+            "other keys stay in leaf_b"
+        );
+        let root_limits = match parent_tree.get(b"Limits").expect("root limits") {
+            Object::Array(items) => items
+                .iter()
+                .map(|item| item.as_i64().expect("limit bound"))
+                .collect::<Vec<_>>(),
+            other => panic!("Limits is {other:?}"),
+        };
+        assert_eq!(
+            root_limits,
+            vec![1, 2],
+            "root /Limits must shrink after key 0 removal"
         );
         let _ = std::fs::remove_file(&src);
         let _ = std::fs::remove_file(&out);
