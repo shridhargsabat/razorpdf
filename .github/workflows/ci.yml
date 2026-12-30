@@ -16,6 +16,10 @@ jobs:
   rust:
     name: test + clippy + fmt
     runs-on: ubuntu-latest
+    env:
+      # The redraw wire test must FAIL (not silently skip to its error
+      # branch) if pdftoppm disappears despite the install step below.
+      RAZORPDF_REQUIRE_POPPLER: "1"
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable

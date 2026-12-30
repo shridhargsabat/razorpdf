@@ -37,6 +37,10 @@ jobs:
   test:
     name: test + clippy + fmt
     runs-on: ubuntu-latest
+    env:
+      # The redraw wire test must FAIL (not silently skip to its error
+      # branch) if pdftoppm disappears despite the install step below.
+      RAZORPDF_REQUIRE_POPPLER: "1"
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -48,6 +52,13 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+      # redraw_pdf_page needs a REAL raster via pdftoppm. Without this
+      # the release gate's wire test can only exercise its error
+      # branch; with it the mock-endpoint success path runs (mirrors
+      # ci.yml). RAZORPDF_REQUIRE_POPPLER above makes a missing
+      # pdftoppm fail the test instead of silently skipping.
+      - name: poppler (pdftoppm for redraw wire test)
+        run: sudo apt-get update && sudo apt-get install -y poppler-utils
       - name: fmt
         run: cargo fmt --all -- --check
       - name: clippy
