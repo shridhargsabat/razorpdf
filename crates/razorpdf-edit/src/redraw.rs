@@ -623,7 +623,7 @@ fn map_point(x: f64, y: f64, page_box: &[f64; 4], rotate: i64) -> (f64, f64) {
 /// multiple of 8, non-finite input, or a non-quarter turn.
 fn transformed_quad_points(values: &[f64], page_box: &[f64; 4], rotate: i64) -> Option<Vec<f64>> {
     if values.is_empty()
-        || values.len() % 8 != 0
+        || !values.len().is_multiple_of(8)
         || !values.iter().chain(page_box).all(|value| value.is_finite())
         || !matches!(rotate.rem_euclid(360), 0 | 90 | 180 | 270)
     {
@@ -637,7 +637,7 @@ fn transformed_quad_points(values: &[f64], page_box: &[f64; 4], rotate: i64) -> 
         _ => [0, 1, 2, 3],
     };
     let mut out = Vec::with_capacity(values.len());
-    for quad in values.chunks_exact(8) {
+    for quad in values.as_chunks::<8>().0 {
         let corners: Vec<(f64, f64)> = (0..4)
             .map(|i| map_point(quad[2 * i], quad[2 * i + 1], page_box, rotate))
             .collect();
@@ -857,10 +857,11 @@ fn detach_struct_elem_dict(
 /// - a bare integer MCID under an element tied to the page;
 /// - a marked-content reference (direct or indirect) tied to the
 ///   page (its own `/Pg`, or inherited from the enclosing element).
-/// Structure-element children are always kept (recursed into and
-/// detached in place) so the tree shape survives; indirect objects
-/// are visited once (`visited`) and the walk is capped by `budget`
-/// decremented on attempt, so cyclic or huge trees terminate.
+///   Structure-element children are always kept (recursed into and
+///   detached in place) so the tree shape survives; indirect objects
+///   are visited once (`visited`) and the walk is capped by `budget`
+///   decremented on attempt, so cyclic or huge trees terminate.
+#[allow(clippy::too_many_arguments)]
 fn detach_k_entry(
     doc: &mut lopdf::Document,
     entry: &Object,
@@ -1011,9 +1012,7 @@ fn scrub_parent_tree(
     };
     match parent_tree {
         Object::Reference(id) => {
-            let Some(dict) = crate::resolve_dict(doc, parent_tree) else {
-                return None;
-            };
+            let dict = crate::resolve_dict(doc, parent_tree)?;
             if let Some(nums) = scrubbed_nums(doc, &dict) {
                 let mut dict = dict;
                 dict.set("Nums", nums);
