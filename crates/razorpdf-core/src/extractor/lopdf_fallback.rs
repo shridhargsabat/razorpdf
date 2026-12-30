@@ -74,7 +74,7 @@ pub fn extract_document(pdf: &[u8], _source_path: &str) -> Result<Vec<RawPageEle
     let mut out: Vec<RawPageElements> = inputs
         .into_par_iter()
         .map(|input| {
-            let content = Content::decode(&input.content_bytes).context("decode content stream")?;
+            let content = decode_content_guarded(&input.content_bytes)?;
             let mut state = WalkState::new(
                 input.origin_x,
                 input.top_y,
@@ -125,6 +125,35 @@ pub fn extract_page(pdf: &[u8], page_index: usize) -> Result<RawPageElements> {
         .into_iter()
         .nth(page_index)
         .context("page index out of range")
+}
+
+/// Decode content-stream bytes under a panic guard (N8, opus-review §3).
+///
+/// lopdf's content parser `unwrap`s on missing inline-image keys
+/// (`parser/mod.rs:672` — a crafted `BI /W 1 /H 1 /BPC 8 ID x EI` stream
+/// with no `/ColorSpace` panics `Content::decode`). Extraction runs over
+/// untrusted documents, so a lopdf panic must surface as a typed error,
+/// never unwind through the caller. This mirrors the edit crate's
+/// `decode_content_guarded` (N15) for the core decode sites.
+fn decode_content_guarded(bytes: &[u8]) -> Result<Content> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| Content::decode(bytes))) {
+        Ok(Ok(content)) => Ok(content),
+        Ok(Err(source)) => {
+            Err::<Content, lopdf::Error>(source).context("content stream failed to decode")
+        }
+        Err(payload) => {
+            let message = if let Some(text) = payload.downcast_ref::<&str>() {
+                (*text).to_string()
+            } else if let Some(text) = payload.downcast_ref::<String>() {
+                text.clone()
+            } else {
+                "unknown panic payload".to_string()
+            };
+            Err(anyhow::anyhow!(
+                "content stream failed to decode: the PDF parser panicked: {message}"
+            ))
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -489,7 +518,7 @@ fn collect_xobjects_in(
         // propagate like the page level instead of skipping silently.
         let content_bytes =
             stream_bytes(stream).with_context(|| format!("form {name} content stream"))?;
-        let content = Content::decode(&content_bytes)
+        let content = decode_content_guarded(&content_bytes)
             .with_context(|| format!("form {name} content operations"))?;
         let (nested_forms, nested_images) =
             collect_xobjects_in(doc, form_resources, &fonts, depth + 1, visited)?;
@@ -2015,5 +2044,136 @@ mod tests {
         let orphan = &p.form_fields[2];
         assert_eq!(orphan.name, "HiddenNote");
         assert_eq!(orphan.value, "secret");
+    }
+
+    /// N8 (opus-review §3): a crafted inline image with NO colour space
+    /// (`BI /W 1 /H 1 /BPC 8 ID x EI`) makes lopdf `unwrap` the missing
+    /// `/ColorSpace` key inside `Content::decode`. Core extraction must
+    /// turn that panic into a typed error, at BOTH decode sites (page
+    /// content in `extract_document`, Form XObject content in
+    /// `collect_xobjects_in`) — the edit crate got this guard as N15,
+    /// core did not.
+    const CRAFTED_INLINE_IMAGE: &[u8] = b"q BI /W 1 /H 1 /BPC 8 ID x EI Q\n";
+
+    fn assert_crafted_bytes_present(pdf: &[u8], site: &str) {
+        // Non-vacuous: the mutated fixture really carries the crafted
+        // bytes (streams are saved unfiltered after the Filter removal).
+        let text = String::from_utf8_lossy(pdf);
+        assert!(
+            text.contains("BI /W 1 /H 1 /BPC 8"),
+            "N8: {site} fixture must contain the crafted inline image"
+        );
+    }
+
+    fn assert_decode_typed_error(err: &anyhow::Error, site: &str) {
+        let msg = format!("{err:?}");
+        assert!(
+            msg.contains("content stream failed to decode"),
+            "N8: {site} error must say the content stream failed to decode, got: {msg}"
+        );
+        assert!(
+            msg.to_lowercase().contains("panick"),
+            "N8: {site} error must name the parser panic cause, got: {msg}"
+        );
+    }
+
+    /// Single-col fixture with its page content stream(s) replaced by
+    /// `content` (first stream crafted bytes, any others emptied).
+    fn pdf_with_page_content_replaced(content: &[u8]) -> Vec<u8> {
+        let bytes = test_fixtures::single_col_clean_pdf();
+        let mut doc = Document::load_mem(&bytes).expect("reload fixture");
+        let page_id = *doc.get_pages().get(&1).expect("page 1");
+        let contents = {
+            let page = match doc.get_object_mut(page_id) {
+                Ok(Object::Dictionary(d)) => d,
+                other => panic!("page dict: {other:?}"),
+            };
+            page.get(b"Contents").expect("page Contents").clone()
+        };
+        let ids: Vec<ObjectId> = match &contents {
+            Object::Reference(id) => vec![*id],
+            Object::Array(items) => items
+                .iter()
+                .filter_map(|i| match i {
+                    Object::Reference(id) => Some(*id),
+                    _ => None,
+                })
+                .collect(),
+            other => panic!("unexpected Contents shape: {other:?}"),
+        };
+        assert!(
+            !ids.is_empty(),
+            "N8: fixture page must have a content stream"
+        );
+        for (i, id) in ids.iter().enumerate() {
+            if let Ok(Object::Stream(stream)) = doc.get_object_mut(*id) {
+                stream.content = if i == 0 { content.to_vec() } else { Vec::new() };
+                let _ = stream.dict.remove(b"Filter");
+                // lopdf does not recompute /Length on save; a stale
+                // length corrupts the object boundary on reload.
+                stream
+                    .dict
+                    .set("Length", Object::Integer(stream.content.len() as i64));
+            }
+        }
+        let mut buf = Vec::new();
+        doc.save_to(&mut buf).expect("fixture pdf serialize");
+        buf
+    }
+
+    /// XObject-form fixture with the `Fm0` form stream replaced by
+    /// `content`.
+    fn pdf_with_form_content_replaced(content: &[u8]) -> Vec<u8> {
+        let bytes = test_fixtures::xobject_form_pdf();
+        let mut doc = Document::load_mem(&bytes).expect("reload fixture");
+        let page_id = *doc.get_pages().get(&1).expect("page 1");
+        let form_id = {
+            let page = resolve_dict(&doc, doc.get_object(page_id).expect("page object"))
+                .expect("page dict")
+                .clone();
+            let resources = resolve_dict(&doc, page.get(b"Resources").expect("Resources"))
+                .expect("resources dict")
+                .clone();
+            let xobjects = resolve_dict(&doc, resources.get(b"XObject").expect("XObject dict"))
+                .expect("xobject dict")
+                .clone();
+            let form_ref = xobjects.get(b"Fm0").expect("Fm0 xobject").clone();
+            match form_ref {
+                Object::Reference(id) => id,
+                other => panic!("Fm0 must be a reference, got {other:?}"),
+            }
+        };
+        if let Ok(Object::Stream(stream)) = doc.get_object_mut(form_id) {
+            stream.content = content.to_vec();
+            let _ = stream.dict.remove(b"Filter");
+            // lopdf does not recompute /Length on save; a stale length
+            // corrupts the object boundary on reload.
+            stream
+                .dict
+                .set("Length", Object::Integer(stream.content.len() as i64));
+        } else {
+            panic!("Fm0 object must be a stream");
+        }
+        let mut buf = Vec::new();
+        doc.save_to(&mut buf).expect("fixture pdf serialize");
+        buf
+    }
+
+    #[test]
+    fn crafted_inline_image_page_content_returns_typed_error_n8() {
+        let pdf = pdf_with_page_content_replaced(CRAFTED_INLINE_IMAGE);
+        assert_crafted_bytes_present(&pdf, "page content");
+        let err = extract_page(&pdf, 0)
+            .expect_err("N8: crafted inline image in page content must not panic");
+        assert_decode_typed_error(&err, "page content");
+    }
+
+    #[test]
+    fn crafted_inline_image_form_content_returns_typed_error_n8() {
+        let pdf = pdf_with_form_content_replaced(CRAFTED_INLINE_IMAGE);
+        assert_crafted_bytes_present(&pdf, "form content");
+        let err = extract_page(&pdf, 0)
+            .expect_err("N8: crafted inline image in form content must not panic");
+        assert_decode_typed_error(&err, "form content");
     }
 }
