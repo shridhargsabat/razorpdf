@@ -3,6 +3,95 @@
 All notable changes to razorpdf are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
+## [0.4.8] - 2026-12-31
+
+### Fixed
+
+- `split` only visits a tiling pattern when an `scn`/`SCN` operand
+  names it and a soft-mask group when a `gs` operator selects its
+  ExtGState, so an unused resource-less pattern no longer keeps a
+  removed page's `/XObject`s alive and cannot fail the split; the
+  `/Pattern` category itself is still not pruned. Page `/Contents`
+  is charged once (not twice) against the shared 64 MiB
+  FlateDecode/ASCII85Decode walk budget, and the walk is skipped
+  entirely when no statically reachable context holds a non-empty
+  `/XObject`, so walk errors cannot block a split with nothing to
+  prune. Direct (inline) Type-3 font dictionaries are now queued
+  once per (resource context, font name) rather than once per `Tf`
+  occurrence. `merge` compares `/DR` entries by canonical content
+  key and reuses an identical entry once instead of duplicating it
+  (conflicting entries keep fresh keys, and appearance `/DA`
+  references are not rewritten to them); the canonical walk is
+  charged a 100,000-visit / 16 MiB budget and exhaustion is treated
+  as not-equal. Predictor row sizing in the split walk's inflate
+  path uses checked arithmetic and rejects a predicted row larger
+  than the available data before allocating.
+- `flatten` treats an appearance stream that cannot be decoded
+  (including one whose decode panics in the underlying parser) as
+  drawable and bakes it as-is, rather than aborting the flatten.
+  The WinAnsi gate now applies only to text/dropdown appearances
+  generated during the same run — an existing drawable appearance
+  and button widgets bake whatever the value's encoding — and
+  PDFDocEncoding bytes in the 0x80–0x9F range (plus 0xA0, the Euro
+  sign) are decoded to their characters before re-encoding. A
+  valued text/dropdown field whose appearance paints only
+  decoration (no value-showing `Tj`/`TJ`/`'`/`"` text, `Do` or
+  inline image) has its appearance regenerated where safe; a
+  decoration-only appearance stays acceptable for an unvalued
+  widget. String `/V` values are judged on their decoded text, so
+  `<FEFF>` counts as empty, and signature fields carry no display
+  value: an invisible signature widget is detached without being
+  baked or reported (so no signature survives beside a stripped
+  `/SigFlags`), while a visible one falls away like a pushbutton.
+  Under `/NeedAppearances`, a multiline or comb field (or a
+  newline-valued field) with a value-showing appearance keeps that
+  appearance instead of being regenerated on one line, and an
+  empty value regenerates as draw-nothing. Appearance bytes
+  resolve indirect `/Filter`/`/DecodeParms` before decoding, and
+  a cyclic field tree no longer hangs the `/Fields` rewrite.
+- `replace_text` measures a font that declares no `/Encoding` by
+  the face's built-in encoding: StandardEncoding for the canonical
+  base-14 text faces, SymbolEncoding widths for Symbol and
+  ZapfDingbatsEncoding widths for ZapfDingbats (which no longer
+  fall through to Helvetica metrics); an encoding dictionary
+  without `/BaseEncoding` likewise starts from the built-in
+  widths, while explicit WinAnsiEncoding/PDFDocEncoding/
+  MacRomanEncoding reset to the WinAnsi tables. Glyph-width gaps
+  are filled per face (`multiply`/`divide` in each face's own
+  tables, and `fi`/`fl`/`lslash` for Helvetica-Oblique). A shared
+  content-stream original that was cloned away from and afterwards
+  has no remaining referrer is pruned from the saved output, so
+  editing every occurrence of a repeated stream no longer leaves
+  the old text in the file; an original still drawn by an
+  unselected page is kept. The sharing check fails closed: an
+  unselected page whose `/Contents` cannot be expanded counts as
+  sharing the stream, so the selected page's stream is cloned
+  rather than rewritten in place.
+- `redraw_page` passes only the `/Pg`-based tie of a structure
+  element to its `/K` children; an MCR-only tie strips text keys
+  but no longer deletes another page's bare MCID or `/Pg` from a
+  paragraph spanning pages. Structure depth counts elements only
+  (the 64 cap is 64 elements), and the structure detach runs
+  before the image-endpoint call, so a budget or depth failure is
+  a typed error with no wasted request and no output written.
+  The ParentTree `/Kids` walk is depth-capped at 64 levels and
+  charged against the shared structure budget instead of risking
+  a stack overflow on a crafted chain. `/ActualText`, `/Alt`,
+  `/E` and `/T` are stripped from any element whose whole subtree
+  belongs to the redrawn page, with `/T` also stripped on a tied
+  element. On rotated pages a FreeText annotation's `/CL` rotates
+  with its `/L`; an indirect `/StructParents` resolves, and the
+  ParentTree `/Limits` are recomputed after removals (removed
+  when emptied).
+- Documentation: the shipped `[0.4.5]` and `[0.4.6]` CHANGELOG
+  entries are restored to the text those releases actually shipped,
+  with forward pointers to the releases that completed each shape;
+  the `[0.4.7]` bullets are rescoped to the shapes and categories
+  actually fixed, and the README documents the flatten limits
+  (generated-appearance WinAnsi scope, decoration-only
+  regeneration, `/NeedAppearances` exemptions, undecodable
+  appearances and signature widgets).
+
 ## [0.4.7] - 2026-12-30
 
 ### Fixed
