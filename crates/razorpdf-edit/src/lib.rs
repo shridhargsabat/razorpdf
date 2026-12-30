@@ -25,10 +25,9 @@
 //! - Encrypted inputs cannot be edited unless they open with an empty user
 //!   password; otherwise `merge`/`split`/`rotate` fail with
 //!   [`EditError::Encrypted`] saying to decrypt first (see [`decrypt`]).
-//!   Encryption uses AES-256 with [`lopdf::Permissions::all`]. An empty
-//!   *user* password is rejected by [`encrypt`] (it would produce a file
-//!   anyone can open); an empty *owner* password is passed through to
-//!   lopdf.
+//!   Encryption uses AES-256 with [`lopdf::Permissions::all`]. Empty
+//!   *user* and *owner* passwords are both rejected by [`encrypt`] (they
+//!   would produce a file anyone can open).
 //! - `merge` combines the AcroForm `/Fields` of every input into the
 //!   output catalog's `/AcroForm` (other AcroForm keys: first input wins,
 //!   `/DR` font entries are merged without overriding earlier ones), so
@@ -2532,9 +2531,8 @@ fn random_key_with(
 /// V5 password limit, after lopdf's SASLprep normalisation); a longer user
 /// or owner password is rejected with [`EditError::Encrypt`] before any
 /// output is written, naming the limit but never the password. An empty
-/// *user* password is likewise rejected before any output is written: it
-/// would produce a PDF anyone can open without a password. (An empty
-/// owner password is passed through to lopdf.)
+/// *user* or *owner* password is likewise rejected before any output is
+/// written: it would produce a PDF anyone can open without a password.
 pub fn encrypt(
     input: &Path,
     out: &Path,
@@ -2547,6 +2545,15 @@ pub fn encrypt(
             reason: "user password must not be empty (an empty user password \
                      produces a PDF anyone can open); provide a non-empty \
                      user password"
+                .to_string(),
+        });
+    }
+    if owner_password.is_empty() {
+        return Err(EditError::Encrypt {
+            path: input.to_path_buf(),
+            reason: "owner password must not be empty (an empty owner password \
+                     produces a PDF anyone can open); provide a non-empty \
+                     owner password"
                 .to_string(),
         });
     }
@@ -5050,6 +5057,32 @@ mod tests {
         assert!(
             err.to_string().contains("empty"),
             "D26: error must name the empty password cause: {err}"
+        );
+        assert!(!out.exists(), "D26: no output may be written on rejection");
+        let _ = std::fs::remove_file(&src);
+    }
+
+    #[test]
+    fn encrypt_rejects_empty_owner_password_d26() {
+        let src = write_pdf(
+            "d26-owner-src",
+            &razorpdf_core::test_fixtures::single_col_clean_pdf(),
+        );
+        let out = temp_path("d26-owner-out");
+        let _ = std::fs::remove_file(&out);
+        // Pre-fix this returned Ok and produced an anyone-openable file
+        // (lopdf's reader authenticates an empty owner password on its
+        // empty-first path); it must now be rejected like an empty user.
+        let err = encrypt(&src, &out, "userpw", "")
+            .expect_err("D26: empty owner password must be rejected");
+        assert!(
+            matches!(err, EditError::Encrypt { .. }),
+            "D26: expected Encrypt error for empty owner, got {err:?}"
+        );
+        let msg = err.to_string();
+        assert!(
+            msg.contains("owner") && msg.contains("empty"),
+            "D26: error must name owner + empty cause: {msg}"
         );
         assert!(!out.exists(), "D26: no output may be written on rejection");
         let _ = std::fs::remove_file(&src);
