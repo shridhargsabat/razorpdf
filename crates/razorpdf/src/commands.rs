@@ -427,7 +427,9 @@ pub fn fill_form(input: &Path, output: &Path, values_path: &Path, flatten: bool)
 }
 
 /// The JSON report [`fill_form`] prints, including the names of
-/// hidden fields skipped by flattening (`hidden_skipped`, N14).
+/// hidden fields skipped by flattening (`hidden_skipped`, N14) and
+/// valued fields flatten could not draw and kept live
+/// (`unflattenable`, D8 residual).
 fn fill_form_json(
     input: &Path,
     output: &Path,
@@ -454,6 +456,7 @@ fn fill_form_json(
         "flatten": flatten,
         "filled": count,
         "hidden_skipped": report.hidden_skipped,
+        "unflattenable": report.unflattenable,
     }))
 }
 
@@ -538,18 +541,30 @@ mod tests {
     /// Hand-assembled with a computed xref table: this crate has no
     /// lopdf dependency to build fixtures with.
     fn hidden_field_pdf() -> Vec<u8> {
+        one_widget_pdf("SecretField", "shh-value", "[72 620 272 640]", Some(36))
+    }
+
+    /// Same hand-assembled shape with a caller-chosen widget: `flags`
+    /// is the `/F` bitfield (None = visible widget).
+    fn one_widget_pdf(name: &str, value: &str, rect: &str, flags: Option<u32>) -> Vec<u8> {
         fn stream_obj(dict: &str, body: &[u8]) -> Vec<u8> {
             let mut obj = format!("<< {dict} /Length {} >>\nstream\n", body.len()).into_bytes();
             obj.extend_from_slice(body);
             obj.extend_from_slice(b"\nendstream");
             obj
         }
+        let fields = flags.map_or_else(String::new, |f| format!("/F {f} "));
+        let widget = format!(
+            "<< /Type /Annot /Subtype /Widget /FT /Tx /T ({name}) /V ({value}) \
+             /Rect {rect} {fields}/DA (/Helv 12 Tf 0 g) /AP << /N 7 0 R >> >>"
+        )
+        .into_bytes();
         let objs: Vec<Vec<u8>> = vec![
             b"<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [5 0 R] >> >>".to_vec(),
             b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
             b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Annots [5 0 R] /Resources << /Font << /F1 6 0 R >> >> >>".to_vec(),
             stream_obj("", b"BT /F1 11 Tf 72 700 Td (Hidden page) Tj ET"),
-            b"<< /Type /Annot /Subtype /Widget /FT /Tx /T (SecretField) /V (shh-value) /Rect [72 620 272 640] /F 36 /DA (/Helv 12 Tf 0 g) /AP << /N 7 0 R >> >>".to_vec(),
+            widget,
             b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>".to_vec(),
             stream_obj(
                 "/Type /XObject /Subtype /Form /BBox [0 0 200 20] /Resources << /Font << /F1 6 0 R >> >>",
@@ -606,6 +621,11 @@ mod tests {
         );
         assert_eq!(report["filled"], 1, "{report}");
         assert_eq!(report["flatten"], true, "{report}");
+        assert_eq!(
+            report["unflattenable"],
+            serde_json::json!([]),
+            "hidden fixture must not report unflattenable: {report}"
+        );
         assert!(out.exists(), "flattened output must exist");
         assert!(
             razorpdf_edit::list_fields(&out)
@@ -622,6 +642,50 @@ mod tests {
             serde_json::json!([]),
             "{report2}"
         );
+        assert_eq!(report2["unflattenable"], serde_json::json!([]), "{report2}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fill_form_flatten_report_names_unflattenable() {
+        // D8 residual surface: a valued, visible widget that cannot
+        // be drawn (degenerate zero-width /Rect) is KEPT as a live
+        // field by flatten and must be named in the CLI report's
+        // `unflattenable` — pre-fix the CLI discarded it.
+        let dir = std::env::temp_dir().join(format!("razorpdf-cmd-unflat-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let src = dir.join("stuck.pdf");
+        std::fs::write(
+            &src,
+            one_widget_pdf("StuckField", "KeepMe99", "[72 620 72 640]", None),
+        )
+        .expect("write fixture");
+        // Non-vacuity: the fixture really carries the valued field.
+        let before = razorpdf_edit::list_fields(&src).expect("list fixture fields");
+        assert_eq!(before.len(), 1, "{before:?}");
+        assert_eq!(before[0].name, "StuckField", "{before:?}");
+        assert_eq!(before[0].value.as_deref(), Some("KeepMe99"), "{before:?}");
+        let values_path = dir.join("values.json");
+        std::fs::write(&values_path, r#"{"StuckField": "KeepMe99"}"#).expect("write values");
+
+        let out = dir.join("out.pdf");
+        let report = fill_form_json(&src, &out, &values_path, true).expect("fill flatten");
+        assert_eq!(
+            report["unflattenable"],
+            serde_json::json!(["StuckField"]),
+            "kept valued field must reach the CLI report: {report}"
+        );
+        assert_eq!(report["hidden_skipped"], serde_json::json!([]), "{report}");
+        // The kept field survives as a live field with its value.
+        let kept = razorpdf_edit::list_fields(&out).expect("list flattened");
+        assert_eq!(kept.len(), 1, "{kept:?}");
+        assert_eq!(kept[0].name, "StuckField", "{kept:?}");
+        assert_eq!(kept[0].value.as_deref(), Some("KeepMe99"), "{kept:?}");
+
+        // Without flatten nothing is kept back: key present, empty list.
+        let out2 = dir.join("out2.pdf");
+        let report2 = fill_form_json(&src, &out2, &values_path, false).expect("fill no flatten");
+        assert_eq!(report2["unflattenable"], serde_json::json!([]), "{report2}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

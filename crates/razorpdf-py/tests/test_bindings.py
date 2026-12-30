@@ -224,22 +224,24 @@ def test_canvas_source_kwarg():
         raise AssertionError("expected ValueError")
 
 
-def _hidden_field_pdf_bytes():
+def _hidden_field_pdf_bytes(name=b"SecretField", value=b"shh-value", rect=b"[72 620 272 640]", flags=b"36"):
     # Minimal one-page PDF whose only field is a text widget with
-    # /F 36 (Print|NoView - hidden for flatten purposes, N14).
+    # /F 36 (Print|NoView - hidden for flatten purposes, N14) by
+    # default; pass name/value/rect/flags for other one-widget shapes.
     # Hand-assembled with a computed xref table.
     def stream_obj(dict_extra, body):
         head = f"<< {dict_extra} /Length {len(body)} >>\nstream\n".encode()
         return head + body + b"\nendstream"
 
+    flag_part = b"/F " + flags + b" " if flags else b""
     objs = [
         b"<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [5 0 R] >> >>",
         b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
         b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R "
         b"/Annots [5 0 R] /Resources << /Font << /F1 6 0 R >> >> >>",
         stream_obj("", b"BT /F1 11 Tf 72 700 Td (Hidden page) Tj ET"),
-        b"<< /Type /Annot /Subtype /Widget /FT /Tx /T (SecretField) "
-        b"/V (shh-value) /Rect [72 620 272 640] /F 36 "
+        b"<< /Type /Annot /Subtype /Widget /FT /Tx /T (" + name + b") "
+        b"/V (" + value + b") /Rect " + rect + b" " + flag_part +
         b"/DA (/Helv 12 Tf 0 g) /AP << /N 7 0 R >> >>",
         b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica "
         b"/Encoding /WinAnsiEncoding >>",
@@ -281,6 +283,7 @@ def test_fill_form_flatten_reports_hidden_skipped():
         src, out, {"SecretField": "new-value"}, flatten=True
     )
     assert result["hidden_skipped"] == ["SecretField"], result
+    assert result["unflattenable"] == [], result
     assert result["filled"] == 1, result
     assert result["flatten"] is True, result
     assert os.path.exists(out), result
@@ -288,6 +291,48 @@ def test_fill_form_flatten_reports_hidden_skipped():
 
     # Without flatten nothing is skipped: key present, empty list.
     result2 = razorpdf.fill_form(src, out, {"SecretField": "new-value"})
+    assert result2["hidden_skipped"] == [], result2
+    assert result2["unflattenable"] == [], result2
+
+
+def test_fill_form_flatten_reports_unflattenable():
+    import razorpdf
+
+    # D8 residual surface: a valued, visible widget that cannot be
+    # drawn (degenerate zero-width /Rect) is KEPT as a live field by
+    # flatten and must be named in `unflattenable`.
+    src = "/tmp/razorpdf-py-stuck.pdf"
+    out = "/tmp/razorpdf-py-stuck-out.pdf"
+    with open(src, "wb") as fh:
+        fh.write(
+            _hidden_field_pdf_bytes(
+                name=b"StuckField",
+                value=b"KeepMe99",
+                rect=b"[72 620 72 640]",
+                flags=b"",
+            )
+        )
+    # Non-vacuity: the fixture really carries the valued field.
+    before = razorpdf.form_fields(src)
+    assert len(before) == 1, before
+    assert before[0]["name"] == "StuckField", before
+    assert before[0]["value"] == "KeepMe99", before
+
+    result = razorpdf.fill_form(src, out, {"StuckField": "KeepMe99"}, flatten=True)
+    assert result["unflattenable"] == ["StuckField"], result
+    assert result["hidden_skipped"] == [], result
+    assert result["filled"] == 1, result
+    assert result["flatten"] is True, result
+    assert os.path.exists(out), result
+    # The kept field survives as a live field with its value.
+    kept = razorpdf.form_fields(out)
+    assert len(kept) == 1, kept
+    assert kept[0]["name"] == "StuckField", kept
+    assert kept[0]["value"] == "KeepMe99", kept
+
+    # Without flatten nothing is kept back: key present, empty list.
+    result2 = razorpdf.fill_form(src, out, {"StuckField": "KeepMe99"})
+    assert result2["unflattenable"] == [], result2
     assert result2["hidden_skipped"] == [], result2
 
 
@@ -312,6 +357,7 @@ def main():
         test_missing_file_raises,
         test_canvas_source_kwarg,
         test_fill_form_flatten_reports_hidden_skipped,
+        test_fill_form_flatten_reports_unflattenable,
         test_threads_parse_concurrently,
     ]
     for test in tests:
