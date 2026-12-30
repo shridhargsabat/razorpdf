@@ -92,6 +92,22 @@ pub(crate) const MAX_OBJECT_DEPTH: usize = 128;
 /// still completes in milliseconds.
 const MAX_EXPANDED_CONTENT_REFS: usize = 100_000;
 
+/// Budgets for the `/DR` canonical-key walk ([`canonical_object_key`]).
+/// Counts every object visit, so a doubling DAG of shared references
+/// (each level referencing the previous object twice) is cut off after
+/// a bounded, countable amount of work instead of re-expanding
+/// exponentially; stream coded bytes are charged against the byte
+/// budget BEFORE they are copied into the key, so a DAG whose visits
+/// stay under the visit cap but whose repeated stream content would
+/// multiply the key bytes is cut off too. Both caps sit far above a
+/// real font/resource dictionary (a handful of entries plus, for an
+/// embedded font, one font-program stream). On exhaustion the caller
+/// treats the entries as NOT equal and takes the conflict (rename)
+/// path, so both resources survive — only the identical-content dedup
+/// is missed for pathological inputs, never correctness.
+const MAX_CANONICAL_KEY_VISITS: usize = 100_000;
+const MAX_CANONICAL_KEY_BYTES: usize = 16 * 1024 * 1024;
+
 /// Total decompressed bytes charged per target page in
 /// `add_page_content`'s graphics-state scan ([`open_q_depth`]). The
 /// visit budget alone does not bound bytes there: a page whose
@@ -968,32 +984,57 @@ fn rename_field_root(target: &mut Document, field: Object, new_name: &str) -> Ob
 /// Dictionary entries are sorted by key; streams contribute their
 /// dictionary and coded content; reference cycles contribute a
 /// fixed marker. Depth is capped like other object walks here.
-fn canonical_object_key(doc: &Document, obj: &Object) -> Vec<u8> {
+///
+/// The walk is BUDGETED (see [`MAX_CANONICAL_KEY_VISITS`] /
+/// [`MAX_CANONICAL_KEY_BYTES`]): every visit is charged, and every
+/// stream's coded bytes are charged before being copied into the
+/// key, so a doubling DAG of shared references cannot re-expand
+/// exponentially or multiply stream bytes without bound. On
+/// exhaustion this returns `None`; the caller must then treat the
+/// entries as not equal (conflict/rename path), never as equal.
+fn canonical_object_key(doc: &Document, obj: &Object) -> Option<Vec<u8>> {
+    /// Returns `false` once either budget is exhausted; callers abort
+    /// the whole walk immediately so the remaining work is never done.
     fn write_key(
         doc: &Document,
         obj: &Object,
         out: &mut Vec<u8>,
         active: &mut HashSet<ObjectId>,
         depth: usize,
-    ) {
+        visits_left: &mut usize,
+    ) -> bool {
+        if *visits_left == 0 {
+            return false;
+        }
+        *visits_left -= 1;
         if depth > MAX_OBJECT_DEPTH {
             out.extend_from_slice(b"<deep>");
-            return;
+            return true;
+        }
+        // Keys, markers and debug renderings grow `out` too: a walk
+        // that appends a lot through many small objects is still
+        // bounded by the byte budget, checked on every visit.
+        if out.len() > MAX_CANONICAL_KEY_BYTES {
+            return false;
         }
         match obj {
             Object::Reference(id) => {
                 if !active.insert(*id) {
                     out.extend_from_slice(b"<cycle>");
-                    return;
+                    return true;
                 }
-                match doc.get_object(*id) {
+                let ok = match doc.get_object(*id) {
                     Ok(inner) => {
                         let inner = inner.clone();
-                        write_key(doc, &inner, out, active, depth + 1);
+                        write_key(doc, &inner, out, active, depth + 1, visits_left)
                     }
-                    Err(_) => out.extend_from_slice(b"<dangling>"),
-                }
+                    Err(_) => {
+                        out.extend_from_slice(b"<dangling>");
+                        true
+                    }
+                };
                 active.remove(id);
+                ok
             }
             Object::Dictionary(dict) => {
                 let mut entries: Vec<(&Vec<u8>, &Object)> = dict.iter().collect();
@@ -1002,34 +1043,73 @@ fn canonical_object_key(doc: &Document, obj: &Object) -> Vec<u8> {
                 for (key, value) in entries {
                     out.extend_from_slice(format!("{}:", key.len()).as_bytes());
                     out.extend_from_slice(key);
-                    write_key(doc, value, out, active, depth + 1);
+                    if !write_key(doc, value, out, active, depth + 1, visits_left) {
+                        return false;
+                    }
                 }
                 out.extend_from_slice(b">>");
+                true
             }
             Object::Stream(stream) => {
-                write_key(
+                if !write_key(
                     doc,
                     &Object::Dictionary(stream.dict.clone()),
                     out,
                     active,
                     depth + 1,
-                );
+                    visits_left,
+                ) {
+                    return false;
+                }
+                // Charge the coded bytes BEFORE copying them in: a
+                // DAG-shared stream visited repeatedly must count
+                // once per visit against the byte budget, not just
+                // once per distinct object.
+                if stream.content.len() > MAX_CANONICAL_KEY_BYTES.saturating_sub(out.len()) {
+                    return false;
+                }
                 out.extend_from_slice(format!("stream{}:", stream.content.len()).as_bytes());
                 out.extend_from_slice(&stream.content);
+                true
             }
             Object::Array(items) => {
                 out.push(b'[');
                 for item in items {
-                    write_key(doc, item, out, active, depth + 1);
+                    if !write_key(doc, item, out, active, depth + 1, visits_left) {
+                        return false;
+                    }
                 }
                 out.push(b']');
+                true
             }
-            other => out.extend_from_slice(format!("{other:?}").as_bytes()),
+            other => {
+                let rendered = format!("{other:?}");
+                if rendered.len() > MAX_CANONICAL_KEY_BYTES.saturating_sub(out.len()) {
+                    return false;
+                }
+                out.extend_from_slice(rendered.as_bytes());
+                true
+            }
         }
     }
     let mut out = Vec::new();
-    write_key(doc, obj, &mut out, &mut HashSet::new(), 0);
-    out
+    let mut visits_left = MAX_CANONICAL_KEY_VISITS;
+    if write_key(doc, obj, &mut out, &mut HashSet::new(), 0, &mut visits_left) {
+        Some(out)
+    } else {
+        None
+    }
+}
+
+/// Whether two `/DR` entries have identical canonical content.
+/// Budget exhaustion on either side is NOT equality: the entries
+/// fall through to the conflict (rename) path so neither resource
+/// is dropped, at the cost of one duplicate entry.
+fn canonical_objects_equal(doc: &Document, a: &Object, b: &Object) -> bool {
+    match (canonical_object_key(doc, a), canonical_object_key(doc, b)) {
+        (Some(key_a), Some(key_b)) => key_a == key_b,
+        _ => false,
+    }
 }
 
 /// Union one input's `/DR` dictionary into the accumulated merge (N9):
@@ -1065,10 +1145,7 @@ fn merge_dr_dict(target: &Document, entry: &mut Dictionary, dr_dict: &Dictionary
                         Ok(current) if &current == sub_value => {
                             // Identical entry already present.
                         }
-                        Ok(current)
-                            if canonical_object_key(target, &current)
-                                == canonical_object_key(target, sub_value) =>
-                        {
+                        Ok(current) if canonical_objects_equal(target, &current, &sub_value) => {
                             // Identical CONTENT under a different
                             // renumbered reference (P3): reuse the
                             // existing key instead of duplicating the
@@ -9790,6 +9867,136 @@ mod tests {
         for p in [&a, &b, &out] {
             let _ = std::fs::remove_file(p);
         }
+    }
+
+    /// The object id of the `/DR /Font /Helv` entry in `doc`.
+    fn loaded_dr_helv_ref(doc: &Document) -> ObjectId {
+        let catalog_id = doc
+            .trailer
+            .get(b"Root")
+            .expect("Root")
+            .as_reference()
+            .expect("catalog ref");
+        let acro_id = doc
+            .get_dictionary(catalog_id)
+            .expect("catalog")
+            .get(b"AcroForm")
+            .expect("AcroForm")
+            .clone()
+            .as_reference()
+            .expect("acro ref");
+        let dr_dict = resolve_dict(
+            doc,
+            doc.get_dictionary(acro_id)
+                .expect("acro")
+                .get(b"DR")
+                .expect("DR"),
+        )
+        .expect("DR dict");
+        resolve_dict(doc, dr_dict.get(b"Font").expect("DR /Font"))
+            .expect("DR fonts")
+            .get(b"Helv")
+            .expect("Helv")
+            .clone()
+            .as_reference()
+            .expect("Helv ref")
+    }
+
+    /// An `n9_form_pdf` whose /DR /Helv font carries a doubling-DAG
+    /// `/DAG` entry: each level is a dictionary referencing the
+    /// previous level TWICE, so naive re-expansion of the chain
+    /// costs ~2^levels visits for `levels` source objects.
+    fn n9_form_pdf_with_dr_dag_font(tag: &str, levels: usize) -> PathBuf {
+        let src = n9_form_pdf(
+            tag,
+            &format!("form-{tag}"),
+            "Child",
+            "V",
+            &["Helv"],
+            &[],
+            false,
+        );
+        let mut doc = Document::load(&src).expect("load DAG DR variant source");
+        let mut leaf = Dictionary::new();
+        leaf.set("Leaf", Object::Integer(1));
+        let mut prev = doc.add_object(Object::Dictionary(leaf));
+        for _ in 0..levels {
+            let mut node = Dictionary::new();
+            node.set("A", Object::Reference(prev));
+            node.set("B", Object::Reference(prev));
+            prev = doc.add_object(Object::Dictionary(node));
+        }
+        let helv_id = loaded_dr_helv_ref(&doc);
+        doc.get_dictionary_mut(helv_id)
+            .expect("Helv dict")
+            .set("DAG", Object::Reference(prev));
+        save(&mut doc, &src).expect("save DAG DR variant source");
+        src
+    }
+
+    #[test]
+    fn n048a_r2_merge_dr_doubling_dag_font_is_bounded_and_renamed() {
+        // Round-2 blocker: a crafted /DR font whose object graph
+        // doubles per level made `canonical_object_key` re-expand
+        // exponentially (~156 ms already at level 19, growing 2x per
+        // level). The budgeted walk must cut it off: canonical key
+        // is `None`, the entries read as not-equal, and merge takes
+        // the conflict path — both fonts kept, later one renamed —
+        // instead of hanging or dropping an entry. Pre-fix this
+        // fixture deduped to a single Helv (and took exponential
+        // time in the comparison).
+        let a = n9_form_pdf_with_dr_dag_font("n048a-r2-daga", 19);
+        let doc = Document::load(&a).expect("reload DAG fixture");
+        let helv = loaded_dr_helv_ref(&doc);
+        assert!(
+            canonical_object_key(&doc, &Object::Reference(helv)).is_none(),
+            "level-19 doubling DAG must exhaust the canonical visit budget"
+        );
+        drop(doc);
+        let b = n9_form_pdf_with_dr_dag_font("n048a-r2-dagb", 19);
+        let out = temp_path("n048a-r2-dr-out");
+        merge(&[a.clone(), b.clone()], &out, false).expect("merge doubling-DAG DR fonts");
+        let fonts = merged_dr_fonts(&out);
+        assert_eq!(
+            fonts,
+            vec![
+                ("Helv".to_string(), "Helvetica".to_string()),
+                ("Helv_2".to_string(), "Helvetica".to_string()),
+            ],
+            "over-budget /DR fonts must fall back to rename, keeping both, got {fonts:?}"
+        );
+        for p in [&a, &b, &out] {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+
+    #[test]
+    fn n048a_r2_canonical_stream_bytes_are_charged_per_visit() {
+        // The byte budget, not the visit budget, must bound a DAG
+        // whose shared LEAF is a large stream: 12 doubling levels
+        // revisit the leaf 4096 times (~16k visits, far under the
+        // visit cap) but would copy 4096 x 64 KiB into the key
+        // without a per-visit stream-byte charge.
+        let mut doc = Document::with_version("1.7");
+        let leaf = doc.add_object(Object::Stream(lopdf::Stream::new(
+            Dictionary::new(),
+            vec![b'x'; 64 * 1024],
+        )));
+        assert!(
+            canonical_object_key(&doc, &Object::Reference(leaf)).is_some(),
+            "a single 64 KiB stream must be within the canonical byte budget"
+        );
+        let mut prev = leaf;
+        for _ in 0..12 {
+            let mut node = Dictionary::new();
+            node.set("A", Object::Reference(prev));
+            node.set("B", Object::Reference(prev));
+            prev = doc.add_object(Object::Dictionary(node));
+        }
+        assert!(
+            canonical_object_key(&doc, &Object::Reference(prev)).is_none(),
+            "repeated stream bytes in a doubling DAG must exhaust the byte budget"
+        );
     }
 
     // ---- 0.4.8 fix A repro tests (opus-review §3 N11/N12/N13, P3) ----
