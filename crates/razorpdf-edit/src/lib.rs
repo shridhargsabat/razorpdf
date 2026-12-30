@@ -13,7 +13,8 @@
 //!   as-is from their source page.
 //! - `split` drops the document outline, because outline destinations may
 //!   point at pages that were removed. It likewise drops catalog entries
-//!   (`/StructTreeRoot`, `/OpenAction`, `/Dests`, `/Names`) and AcroForm
+//!   (`/StructTreeRoot`, `/OpenAction`, `/Dests`, `/Names`), the AcroForm
+//!   `/XFA` (whose datasets carry values for removed pages too), and
 //!   fields/annotations that reference removed pages, and prunes
 //!   page-level `/XObject` entries (including in a shared `/Resources`)
 //!   that kept pages do not draw — so removed pages' annotations/form
@@ -1061,6 +1062,27 @@ fn strip_split_leftovers(doc: &mut Document, removed_pages: &HashSet<ObjectId>) 
         }
         removed.extend(drop_fields);
     }
+    // N1: `/XFA` datasets hold form values for ALL pages (kept and
+    // removed), and nothing downstream filters them by page — so drop
+    // `/XFA` whenever pages were removed. The (now unreachable) XFA
+    // streams are dropped by the caller's prune, values and all.
+    if let Some(catalog_id) = catalog_id {
+        let acro_obj = match doc.get_object(catalog_id) {
+            Ok(Object::Dictionary(catalog)) => catalog.get(b"AcroForm").ok().cloned(),
+            _ => None,
+        };
+        match acro_obj {
+            Some(Object::Reference(acro_id)) => remove_xfa_from_object(doc, acro_id),
+            Some(Object::Dictionary(_)) => {
+                if let Ok(Object::Dictionary(catalog)) = doc.get_object_mut(catalog_id) {
+                    if let Ok(Object::Dictionary(acro_dict)) = catalog.get_mut(b"AcroForm") {
+                        acro_dict.remove(b"XFA");
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
     for obj in doc.objects.values_mut() {
         *obj = scrub_removed_refs(obj, &removed, 0).unwrap_or(Object::Null);
     }
@@ -1085,6 +1107,20 @@ fn strip_split_leftovers(doc: &mut Document, removed_pages: &HashSet<ObjectId>) 
                 let _ = catalog.remove(b"AcroForm");
             }
         }
+    }
+}
+
+/// Remove `/XFA` from the object `id` (a dictionary, or a stream's
+/// dictionary) when present (N1).
+fn remove_xfa_from_object(doc: &mut Document, id: ObjectId) {
+    match doc.get_object_mut(id) {
+        Ok(Object::Dictionary(dict)) => {
+            dict.remove(b"XFA");
+        }
+        Ok(Object::Stream(stream)) => {
+            stream.dict.remove(b"XFA");
+        }
+        _ => {}
     }
 }
 
@@ -1204,15 +1240,90 @@ pub(crate) fn materialise_inherited_page_attrs(doc: &mut Document, page_id: Obje
 /// bound over untrusted input, like [`MAX_EXPANDED_CONTENT_REFS`].
 const MAX_XOBJECT_STREAM_VISITS: usize = 10_000;
 
-/// A stream's own `/Resources` (resolved), if it has one. `None` means
-/// resource lookup falls back to the enclosing context (page, or the
-/// nearest ancestor form that has its own `/Resources`).
-fn stream_own_resources(doc: &Document, stream: &lopdf::Stream) -> Option<Dictionary> {
-    stream
-        .dict
-        .get(b"Resources")
-        .ok()
-        .and_then(|res| resolve_dict(doc, res))
+/// Maximum joined byte size of one page's `/Contents` streams while
+/// computing the XObject names it uses (N8/N12). Streams are joined
+/// with newlines before parsing (a token may legally split across the
+/// boundary), but the join is charged against this cap — repeated
+/// references to an already-seen stream are only charged once for
+/// consecutive repeats and the decompressed bytes are cached per
+/// stream id, so a hostile repeated-reference array cannot force
+/// unbounded copying.
+const MAX_JOINED_CONTENT_BYTES: usize = 64 * 1024 * 1024;
+
+/// A stream's own `/Resources` (resolved dict plus the raw entry),
+/// if it has one. `None` means resource lookup falls back to the
+/// enclosing context (page, or the nearest ancestor form that has its
+/// own `/Resources`).
+fn stream_own_resources(doc: &Document, stream: &lopdf::Stream) -> Option<(Dictionary, Object)> {
+    let raw = stream.dict.get(b"Resources").ok()?.clone();
+    let dict = resolve_dict(doc, &raw)?;
+    Some((dict, raw))
+}
+
+/// Resolve one object reference (or each element of an array) to a
+/// direct copy, for handing lopdf stream decoding values it can read.
+fn resolve_entry(doc: &Document, obj: &Object) -> Object {
+    match obj {
+        Object::Reference(id) => doc.get_object(*id).cloned().unwrap_or_else(|_| obj.clone()),
+        Object::Array(items) => {
+            Object::Array(items.iter().map(|i| resolve_entry(doc, i)).collect())
+        }
+        other => other.clone(),
+    }
+}
+
+/// Decompressed bytes of a stream, resolving indirect `/Filter` and
+/// `/DecodeParms` entries first (N8). lopdf's `decompressed_content`
+/// silently returns the raw (still compressed) bytes when `/Filter`
+/// is a reference, because `filters()` cannot read it — resolving the
+/// entries to direct values on a clone makes the decode work.
+fn decoded_stream_bytes(doc: &Document, stream: &lopdf::Stream) -> Result<Vec<u8>, lopdf::Error> {
+    fn contains_reference(obj: &Object) -> bool {
+        match obj {
+            Object::Reference(_) => true,
+            Object::Array(items) => items.iter().any(contains_reference),
+            _ => false,
+        }
+    }
+    let needs_resolution = [
+        b"Filter".as_slice(),
+        b"DecodeParms".as_slice(),
+        b"DP".as_slice(),
+    ]
+    .iter()
+    .any(|key| matches!(stream.dict.get(key), Ok(obj) if contains_reference(obj)));
+    if !needs_resolution {
+        return stream.decompressed_content();
+    }
+    let mut resolved = stream.clone();
+    for key in [
+        b"Filter".as_slice(),
+        b"DecodeParms".as_slice(),
+        b"DP".as_slice(),
+    ] {
+        if let Ok(value) = stream.dict.get(key) {
+            let value = value.clone();
+            resolved.dict.set(key, resolve_entry(doc, &value));
+        }
+    }
+    resolved.decompressed_content()
+}
+
+/// Decoded bytes of an indirect stream, cached per object id so a
+/// stream referenced/endlessly redrawn many times is decoded once
+/// (N12).
+fn cached_decoded_bytes(
+    doc: &Document,
+    id: ObjectId,
+    stream: &lopdf::Stream,
+    cache: &mut HashMap<ObjectId, std::sync::Arc<Vec<u8>>>,
+) -> Result<std::sync::Arc<Vec<u8>>, lopdf::Error> {
+    if let Some(bytes) = cache.get(&id) {
+        return Ok(bytes.clone());
+    }
+    let bytes = std::sync::Arc::new(decoded_stream_bytes(doc, stream)?);
+    cache.insert(id, bytes.clone());
+    Ok(bytes)
 }
 
 /// One resource namespace a content stream can be drawn in. Resource
@@ -1222,12 +1333,20 @@ fn stream_own_resources(doc: &Document, stream: &lopdf::Stream) -> Option<Dictio
 /// the page's own resources (inherited unchanged by forms/appearances
 /// that have no `/Resources` of their own); `id` distinguishes contexts
 /// for the visit-once set, so the same stream drawn under two different
-/// contexts is evaluated in both.
+/// contexts is evaluated in both. `owner`/`resources_obj` identify the
+/// object whose `/Resources` entry defines a non-page context (the
+/// stream or font dictionary object holding it), so that context's
+/// `/XObject` entries can be pruned by the names used in it (N2);
+/// they are `None` for the page context and for inline streams, which
+/// cannot be repointed.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum ResourceContextId {
     Page,
     /// Context is the own `/Resources` of the stream with this id.
     Stream(ObjectId),
+    /// Context is the own `/Resources` of a non-stream owner object
+    /// (a Type-3 font dictionary) with this id.
+    Owner(ObjectId),
     /// Context is the own `/Resources` of an inline stream; fresh ids
     /// are safe because an inline stream cannot be referenced back.
     Inline(u64),
@@ -1238,6 +1357,8 @@ struct ResourceContext {
     dict: Dictionary,
     page_scoped: bool,
     id: ResourceContextId,
+    owner: Option<ObjectId>,
+    resources_obj: Option<Object>,
 }
 
 /// The context a stream's content executes in: its own resolved
@@ -1252,7 +1373,7 @@ fn child_context(
     inline_contexts: &mut u64,
 ) -> ResourceContext {
     match stream_own_resources(doc, stream) {
-        Some(dict) => {
+        Some((dict, raw)) => {
             let id = match stream_id {
                 Some(stream_id) => ResourceContextId::Stream(stream_id),
                 None => {
@@ -1264,19 +1385,57 @@ fn child_context(
                 dict,
                 page_scoped: false,
                 id,
+                owner: stream_id,
+                resources_obj: Some(raw),
             }
         }
         None => parent.clone(),
     }
 }
 
+/// Whether a stream is a form XObject (something with content to
+/// recurse into), following the `/Subtype` name through a reference.
+fn stream_is_form(doc: &Document, stream: &lopdf::Stream) -> bool {
+    match stream.dict.get(b"Subtype") {
+        Ok(Object::Name(subtype)) => subtype.as_slice() == b"Form",
+        Ok(Object::Reference(id)) => matches!(
+            doc.get_object(*id),
+            Ok(Object::Name(subtype)) if subtype.as_slice() == b"Form"
+        ),
+        Ok(_) => false,
+        Err(_) => true,
+    }
+}
+
+/// One unit of work for [`used_xobject_names`]: an indirect stream by
+/// id (decoded once via the per-id cache, never cloned per
+/// reference), an inline stream, or a page's joined `/Contents`
+/// bytes (N8/N12).
+enum XObjectWork {
+    Indirect(ObjectId, ResourceContext),
+    Inline(lopdf::Stream, ResourceContext),
+    Joined(Vec<u8>, ResourceContext),
+}
+
+/// Names a kept page draws, per namespace (see [`used_xobject_names`]).
+struct UsedXObjects {
+    /// Names drawn in the page's own namespace.
+    page_names: HashSet<Vec<u8>>,
+    /// Names drawn in each resource context, by context id.
+    by_context: HashMap<ResourceContextId, HashSet<Vec<u8>>>,
+    /// Every context encountered, by id (owner/resources for pruning).
+    contexts: HashMap<ResourceContextId, ResourceContext>,
+}
+
 /// Collect every stream reachable under an annotation `/AP` value
 /// (appearance dicts nest states; streams can be inline or indirect).
-/// Depth- and count-bounded over untrusted input.
+/// Indirect streams are collected by id, never cloned per reference
+/// (N12). Depth- and count-bounded over untrusted input. Each entry
+/// is `(id, inline stream)`: exactly one of the two is `Some`.
 fn collect_ap_streams(
     doc: &Document,
     obj: &Object,
-    out: &mut Vec<(lopdf::Stream, Option<ObjectId>)>,
+    out: &mut Vec<(Option<ObjectId>, Option<lopdf::Stream>)>,
     depth: usize,
     remaining: &mut usize,
 ) -> Result<(), EditError> {
@@ -1291,8 +1450,8 @@ fn collect_ap_streams(
     *remaining -= 1;
     match obj {
         Object::Reference(id) => match doc.get_object(*id) {
-            Ok(Object::Stream(stream)) => {
-                out.push((stream.clone(), Some(*id)));
+            Ok(Object::Stream(_)) => {
+                out.push((Some(*id), None));
                 Ok(())
             }
             Ok(other) => {
@@ -1302,7 +1461,7 @@ fn collect_ap_streams(
             Err(_) => Ok(()),
         },
         Object::Stream(stream) => {
-            out.push((stream.clone(), None));
+            out.push((None, Some(stream.clone())));
             Ok(())
         }
         Object::Dictionary(dict) => {
@@ -1323,6 +1482,94 @@ fn collect_ap_streams(
     }
 }
 
+/// Enqueue the glyph procedures of a Type-3 font selected by a `Tf`
+/// operator (N18). Glyph procs without their own `/Resources` execute
+/// in the font's `/Resources` when the font dictionary has one, else
+/// in the enclosing context — the page's for page content — exactly
+/// like nested forms, so an XObject only a glyph proc draws counts as
+/// used in that namespace and survives pruning.
+fn enqueue_type3_charprocs(
+    doc: &Document,
+    context: &ResourceContext,
+    font_name: &[u8],
+    worklist: &mut Vec<XObjectWork>,
+    inline_contexts: &mut u64,
+) {
+    let Some(fonts) = context
+        .dict
+        .get(b"Font")
+        .ok()
+        .and_then(|obj| resolve_dict(doc, obj))
+    else {
+        return;
+    };
+    let Ok(font_obj) = fonts.get(font_name) else {
+        return;
+    };
+    let font_obj = font_obj.clone();
+    let font_id = font_obj.as_reference().ok();
+    let Some(font_dict) = resolve_dict(doc, &font_obj) else {
+        return;
+    };
+    let subtype_is_type3 = match font_dict.get(b"Subtype") {
+        Ok(obj) => matches!(resolve_entry(doc, obj), Object::Name(n) if n.as_slice() == b"Type3"),
+        Err(_) => false,
+    };
+    if !subtype_is_type3 {
+        return;
+    }
+    let Ok(charprocs_obj) = font_dict.get(b"CharProcs") else {
+        return;
+    };
+    let charprocs_obj = charprocs_obj.clone();
+    let Some(charprocs) = resolve_dict(doc, &charprocs_obj) else {
+        return;
+    };
+    // Glyph procs inherit the font's own /Resources when it has one.
+    let font_context = match font_dict.get(b"Resources") {
+        Ok(raw) => {
+            let raw = raw.clone();
+            match resolve_dict(doc, &raw) {
+                Some(dict) => {
+                    let id = match font_id {
+                        Some(fid) => ResourceContextId::Owner(fid),
+                        None => {
+                            *inline_contexts += 1;
+                            ResourceContextId::Inline(*inline_contexts)
+                        }
+                    };
+                    ResourceContext {
+                        dict,
+                        page_scoped: false,
+                        id,
+                        owner: font_id,
+                        resources_obj: Some(raw),
+                    }
+                }
+                None => context.clone(),
+            }
+        }
+        Err(_) => context.clone(),
+    };
+    for (_, proc_obj) in charprocs.iter() {
+        match proc_obj {
+            Object::Reference(id) => {
+                if let Ok(Object::Stream(stream)) = doc.get_object(*id) {
+                    let stream = stream.clone();
+                    let ctx =
+                        child_context(doc, &stream, Some(*id), &font_context, inline_contexts);
+                    worklist.push(XObjectWork::Indirect(*id, ctx));
+                }
+            }
+            Object::Stream(stream) => {
+                let ctx = child_context(doc, stream, None, &font_context, inline_contexts);
+                worklist.push(XObjectWork::Inline(stream.clone(), ctx));
+            }
+            _ => {}
+        }
+    }
+}
+
 /// Page `/XObject` names actually drawn by one page **in the page's own
 /// resource namespace**: every `Do` operand in the page content and in
 /// the page's annotation appearance (`/AP`) streams that resolves
@@ -1338,13 +1585,19 @@ fn collect_ap_streams(
 /// forms terminate; a stream that cannot be decompressed or strictly
 /// parsed is a typed `Parse` error — the caller must not claim the
 /// page's unused XObjects were removed when it cannot know what the
-/// page draws.
+/// page draws. Page `/Contents` streams are joined with newlines and
+/// parsed once (a token may split across the boundary, N8), indirect
+/// streams are queued by id and decoded once via a per-id cache
+/// (N12), Type-3 glyph procedures selected by `Tf` are visited as
+/// streams in the font/page context (N18), and names used in each
+/// non-page context are recorded so the caller can prune that
+/// context's own `/Resources` (N2).
 fn used_xobject_names(
     doc: &mut Document,
     page_id: ObjectId,
     path: &Path,
     page_resources: &Dictionary,
-) -> Result<HashSet<Vec<u8>>, EditError> {
+) -> Result<UsedXObjects, EditError> {
     // The page's own /XObject entries, for the exact-entry check above.
     let page_xobjects: Option<Dictionary> = page_resources
         .get(b"XObject")
@@ -1354,11 +1607,20 @@ fn used_xobject_names(
         dict: page_resources.clone(),
         page_scoped: true,
         id: ResourceContextId::Page,
+        owner: None,
+        resources_obj: None,
     };
     let mut inline_contexts: u64 = 0;
-    let mut worklist: Vec<(lopdf::Stream, Option<ObjectId>, ResourceContext)> = Vec::new();
+    let mut decoded_cache: HashMap<ObjectId, std::sync::Arc<Vec<u8>>> = HashMap::new();
+    let mut worklist: Vec<XObjectWork> = Vec::new();
     // Page content streams (indirect arrays spliced by the bounded
     // expander; an over-budget page reports the typed budget error).
+    // The streams are JOINED with newlines and parsed once (N8): a
+    // token may legally split across the boundary (`/I1` ending one
+    // stream, `Do` starting the next). Work is queued by object id
+    // and decoded bytes are cached per stream (N12); consecutive
+    // repeats of the same stream contribute once to the join, and the
+    // joined size is capped at MAX_JOINED_CONTENT_BYTES.
     let contents_obj = doc
         .get_dictionary(page_id)
         .ok()
@@ -1374,13 +1636,26 @@ fn used_xobject_names(
             &mut remaining,
             MAX_EXPANDED_CONTENT_REFS,
         )?;
+        let mut joined: Vec<u8> = Vec::new();
+        let mut prev_id: Option<ObjectId> = None;
+        let mut any_stream = false;
         for reference in refs {
             let Ok(id) = reference.as_reference() else {
                 continue;
             };
-            match doc.get_object(id) {
+            if prev_id == Some(id) {
+                continue;
+            }
+            prev_id = Some(id);
+            let bytes = match doc.get_object(id) {
                 Ok(Object::Stream(stream)) => {
-                    worklist.push((stream.clone(), Some(id), page_context.clone()));
+                    let stream = stream.clone();
+                    cached_decoded_bytes(doc, id, &stream, &mut decoded_cache).map_err(
+                        |source| EditError::Parse {
+                            path: path.to_path_buf(),
+                            source,
+                        },
+                    )?
                 }
                 _ => {
                     return Err(EditError::Parse {
@@ -1391,7 +1666,18 @@ fn used_xobject_names(
                         },
                     });
                 }
+            };
+            if joined.len() + bytes.len() + 1 > MAX_JOINED_CONTENT_BYTES {
+                return Err(EditError::ContentExpansionTooLarge {
+                    limit: MAX_JOINED_CONTENT_BYTES,
+                });
             }
+            joined.extend_from_slice(&bytes);
+            joined.push(b'\n');
+            any_stream = true;
+        }
+        if any_stream {
+            worklist.push(XObjectWork::Joined(joined, page_context.clone()));
         }
     }
     // Annotation appearance streams of this page.
@@ -1414,50 +1700,119 @@ fn used_xobject_names(
         if let Some(annot) = resolve_dict(doc, item) {
             if let Ok(ap) = annot.get(b"AP") {
                 let ap = ap.clone();
-                let mut streams: Vec<(lopdf::Stream, Option<ObjectId>)> = Vec::new();
+                let mut streams: Vec<(Option<ObjectId>, Option<lopdf::Stream>)> = Vec::new();
                 let mut remaining = MAX_XOBJECT_STREAM_VISITS;
                 collect_ap_streams(doc, &ap, &mut streams, 0, &mut remaining)?;
-                for (stream, id) in streams {
-                    let context =
-                        child_context(doc, &stream, id, &page_context, &mut inline_contexts);
-                    worklist.push((stream, id, context));
+                for (id, inline) in streams {
+                    if let Some(id) = id {
+                        if let Ok(Object::Stream(stream)) = doc.get_object(id) {
+                            let stream = stream.clone();
+                            let context = child_context(
+                                doc,
+                                &stream,
+                                Some(id),
+                                &page_context,
+                                &mut inline_contexts,
+                            );
+                            worklist.push(XObjectWork::Indirect(id, context));
+                        }
+                    } else if let Some(stream) = inline {
+                        let context =
+                            child_context(doc, &stream, None, &page_context, &mut inline_contexts);
+                        worklist.push(XObjectWork::Inline(stream, context));
+                    }
                 }
             }
         }
     }
 
     let mut used: HashSet<Vec<u8>> = HashSet::new();
+    let mut by_context: HashMap<ResourceContextId, HashSet<Vec<u8>>> = HashMap::new();
+    let mut contexts: HashMap<ResourceContextId, ResourceContext> = HashMap::new();
     let mut visited: HashSet<(ObjectId, ResourceContextId)> = HashSet::new();
     let mut visits = 0usize;
-    while let Some((stream, stream_id, context)) = worklist.pop() {
-        if let Some(id) = stream_id {
-            if !visited.insert((id, context.id)) {
-                continue;
+    while let Some(work) = worklist.pop() {
+        let (context, raw): (ResourceContext, std::sync::Arc<Vec<u8>>) = match work {
+            XObjectWork::Indirect(id, ctx) => {
+                if !visited.insert((id, ctx.id)) {
+                    continue;
+                }
+                visits += 1;
+                if visits > MAX_XOBJECT_STREAM_VISITS {
+                    return Err(EditError::ContentExpansionTooLarge {
+                        limit: MAX_XOBJECT_STREAM_VISITS,
+                    });
+                }
+                let stream = match doc.get_object(id) {
+                    Ok(Object::Stream(stream)) => stream.clone(),
+                    _ => continue,
+                };
+                let bytes = cached_decoded_bytes(doc, id, &stream, &mut decoded_cache).map_err(
+                    |source| EditError::Parse {
+                        path: path.to_path_buf(),
+                        source,
+                    },
+                )?;
+                (ctx, bytes)
             }
-        }
-        visits += 1;
-        if visits > MAX_XOBJECT_STREAM_VISITS {
-            return Err(EditError::ContentExpansionTooLarge {
-                limit: MAX_XOBJECT_STREAM_VISITS,
-            });
-        }
-        let raw = stream
-            .decompressed_content()
-            .map_err(|source| EditError::Parse {
+            XObjectWork::Inline(stream, ctx) => {
+                visits += 1;
+                if visits > MAX_XOBJECT_STREAM_VISITS {
+                    return Err(EditError::ContentExpansionTooLarge {
+                        limit: MAX_XOBJECT_STREAM_VISITS,
+                    });
+                }
+                let bytes =
+                    decoded_stream_bytes(doc, &stream).map_err(|source| EditError::Parse {
+                        path: path.to_path_buf(),
+                        source,
+                    })?;
+                (ctx, std::sync::Arc::new(bytes))
+            }
+            XObjectWork::Joined(bytes, ctx) => {
+                visits += 1;
+                if visits > MAX_XOBJECT_STREAM_VISITS {
+                    return Err(EditError::ContentExpansionTooLarge {
+                        limit: MAX_XOBJECT_STREAM_VISITS,
+                    });
+                }
+                (ctx, std::sync::Arc::new(bytes))
+            }
+        };
+        contexts
+            .entry(context.id)
+            .or_insert_with(|| context.clone());
+        let content = lopdf::content::Content::decode_strict(raw.as_slice()).map_err(|source| {
+            EditError::Parse {
                 path: path.to_path_buf(),
                 source,
-            })?;
-        let content =
-            lopdf::content::Content::decode_strict(&raw).map_err(|source| EditError::Parse {
-                path: path.to_path_buf(),
-                source,
-            })?;
+            }
+        })?;
         let xobjects = context
             .dict
             .get(b"XObject")
             .ok()
             .and_then(|obj| resolve_dict(doc, obj));
         for operation in &content.operations {
+            // A Type-3 font selection makes its glyph procedures part
+            // of what this context draws (N18).
+            if operation.operator == "Tf" {
+                if let Some(font_name) = operation
+                    .operands
+                    .first()
+                    .and_then(|obj| obj.as_name().ok())
+                {
+                    let font_name = font_name.to_vec();
+                    enqueue_type3_charprocs(
+                        doc,
+                        &context,
+                        &font_name,
+                        &mut worklist,
+                        &mut inline_contexts,
+                    );
+                }
+                continue;
+            }
             if operation.operator != "Do" {
                 continue;
             }
@@ -1467,6 +1822,10 @@ fn used_xobject_names(
             let Ok(name) = name_obj.as_name() else {
                 continue;
             };
+            by_context
+                .entry(context.id)
+                .or_default()
+                .insert(name.to_vec());
             // Only a `Do` in the page's own namespace keeps a page-level
             // entry: a same-named entry of a nested form's own
             // /Resources is a different entry and must not (N2 round 2).
@@ -1490,42 +1849,107 @@ fn used_xobject_names(
             if draws_page_entry {
                 used.insert(name.to_vec());
             }
-            let (entry_stream, entry_id) = match &entry {
-                Object::Reference(id) => match doc.get_object(*id) {
-                    Ok(Object::Stream(form)) => (form.clone(), Some(*id)),
-                    _ => continue,
-                },
-                Object::Stream(form) => (form.clone(), None),
-                _ => continue,
-            };
             // Only form XObjects have content to recurse into; images
             // and PostScript XObjects are drawn, not parsed.
-            let is_form = match entry_stream.dict.get(b"Subtype") {
-                Ok(Object::Name(subtype)) => subtype.as_slice() == b"Form",
-                Ok(Object::Reference(id)) => matches!(
-                    doc.get_object(*id),
-                    Ok(Object::Name(subtype)) if subtype.as_slice() == b"Form"
-                ),
-                Ok(_) => false,
-                Err(_) => true,
-            };
-            if !is_form {
-                continue;
+            match &entry {
+                Object::Reference(id) => {
+                    let is_form = match doc.get_object(*id) {
+                        Ok(Object::Stream(form)) => stream_is_form(doc, form),
+                        _ => false,
+                    };
+                    if !is_form {
+                        continue;
+                    }
+                    let stream = match doc.get_object(*id) {
+                        Ok(Object::Stream(form)) => form.clone(),
+                        _ => continue,
+                    };
+                    let form_context =
+                        child_context(doc, &stream, Some(*id), &context, &mut inline_contexts);
+                    worklist.push(XObjectWork::Indirect(*id, form_context));
+                }
+                Object::Stream(form) => {
+                    if !stream_is_form(doc, form) {
+                        continue;
+                    }
+                    let form_context =
+                        child_context(doc, form, None, &context, &mut inline_contexts);
+                    worklist.push(XObjectWork::Inline(form.clone(), form_context));
+                }
+                _ => continue,
             }
-            let form_context =
-                child_context(doc, &entry_stream, entry_id, &context, &mut inline_contexts);
-            worklist.push((entry_stream, entry_id, form_context));
         }
     }
-    Ok(used)
+    Ok(UsedXObjects {
+        page_names: used,
+        by_context,
+        contexts,
+    })
+}
+
+/// The current `/Resources` entry of an owner object (dictionary or
+/// stream dictionary), cloned.
+fn owner_resources_entry(doc: &Document, owner_id: ObjectId) -> Option<Object> {
+    match doc.get_object(owner_id) {
+        Ok(Object::Dictionary(dict)) => dict.get(b"Resources").ok().cloned(),
+        Ok(Object::Stream(stream)) => stream.dict.get(b"Resources").ok().cloned(),
+        _ => None,
+    }
+}
+
+/// Set the `/Resources` entry of an owner object (dictionary or
+/// stream dictionary).
+fn set_owner_resources(doc: &mut Document, owner_id: ObjectId, value: Object) {
+    match doc.get_object_mut(owner_id) {
+        Ok(Object::Dictionary(dict)) => {
+            dict.set("Resources", value);
+        }
+        Ok(Object::Stream(stream)) => {
+            stream.dict.set("Resources", value);
+        }
+        _ => {}
+    }
+}
+
+/// Prune the `/XObject` entries of one resources dictionary clone,
+/// keeping only `used_names`; returns the pruned dictionary when
+/// anything was dropped.
+fn pruned_resources_dict(
+    doc: &Document,
+    resources_obj: &Object,
+    used_names: &HashSet<Vec<u8>>,
+) -> Option<Dictionary> {
+    let resources = resolve_dict(doc, resources_obj)?;
+    let xobject_obj = resources.get(b"XObject").ok()?.clone();
+    let xobjects = resolve_dict(doc, &xobject_obj)?;
+    let mut pruned = xobjects.clone();
+    let mut changed = false;
+    for key in xobjects.iter().map(|(k, _)| k.clone()).collect::<Vec<_>>() {
+        if !used_names.contains(&key) {
+            pruned.remove(&key);
+            changed = true;
+        }
+    }
+    if !changed {
+        return None;
+    }
+    let mut new_resources = resources;
+    if pruned.iter().count() == 0 {
+        new_resources.remove(b"XObject");
+    } else {
+        new_resources.set("XObject", Object::Dictionary(pruned));
+    }
+    Some(new_resources)
 }
 
 /// Drop `/XObject` entries of one kept page that the page never draws
-/// (content, nested forms and annotation appearances — see
-/// [`used_xobject_names`]). A `/Resources` dict shared with other pages
-/// is cloned (as a fresh object when indirect) before pruning, so other
-/// pages keep their own view; the caller's prune then removes the
-/// dropped scans/forms for good.
+/// (content, nested forms, Type-3 CharProcs and annotation appearances
+/// — see [`used_xobject_names`]), including entries reachable only
+/// through a kept form's own shared `/Resources` (per-context pruning,
+/// N2). A `/Resources` dict shared with other pages is cloned (as a
+/// fresh object when indirect) before pruning, so other pages keep
+/// their own view; the caller's prune then removes the dropped
+/// scans/forms for good.
 fn prune_unused_page_xobjects(
     doc: &mut Document,
     page_id: ObjectId,
@@ -1535,49 +1959,60 @@ fn prune_unused_page_xobjects(
         Ok(dict) => dict.get(b"Resources").ok().cloned(),
         Err(_) => None,
     };
-    let Some(resources_obj) = resources_obj else {
-        return Ok(());
-    };
-    let Some(resources) = resolve_dict(doc, &resources_obj) else {
-        return Ok(());
-    };
-    let Some(xobject_obj) = resources.get(b"XObject").ok().cloned() else {
-        return Ok(());
-    };
-    let Some(xobjects) = resolve_dict(doc, &xobject_obj) else {
-        return Ok(());
-    };
-    if xobjects.iter().count() == 0 {
-        return Ok(());
-    }
+    let resources = resources_obj
+        .as_ref()
+        .and_then(|obj| resolve_dict(doc, obj))
+        .unwrap_or_default();
     let used = used_xobject_names(doc, page_id, path, &resources)?;
-    let mut pruned = xobjects.clone();
-    let mut changed = false;
-    for key in xobjects.iter().map(|(k, _)| k.clone()).collect::<Vec<_>>() {
-        if !used.contains(&key) {
-            pruned.remove(&key);
-            changed = true;
-        }
-    }
-    if !changed {
-        return Ok(());
-    }
-    let mut new_resources = resources.clone();
-    if pruned.iter().count() == 0 {
-        new_resources.remove(b"XObject");
-    } else {
-        new_resources.set("XObject", Object::Dictionary(pruned));
-    }
-    match &resources_obj {
-        Object::Reference(_) => {
-            let new_id = doc.add_object(Object::Dictionary(new_resources));
-            if let Ok(page) = doc.get_dictionary_mut(page_id) {
-                page.set("Resources", Object::Reference(new_id));
+    // Page-level pruning: clone the page's resources when shared.
+    if let Some(resources_obj) = &resources_obj {
+        if let Some(new_resources) = pruned_resources_dict(doc, resources_obj, &used.page_names) {
+            match resources_obj {
+                Object::Reference(_) => {
+                    let new_id = doc.add_object(Object::Dictionary(new_resources));
+                    if let Ok(page) = doc.get_dictionary_mut(page_id) {
+                        page.set("Resources", Object::Reference(new_id));
+                    }
+                }
+                _ => {
+                    if let Ok(page) = doc.get_dictionary_mut(page_id) {
+                        page.set("Resources", Object::Dictionary(new_resources));
+                    }
+                }
             }
         }
-        _ => {
-            if let Ok(page) = doc.get_dictionary_mut(page_id) {
-                page.set("Resources", Object::Dictionary(new_resources));
+    }
+    // Per-context pruning (N2): a kept form (or Type-3 font) whose own
+    // `/Resources` is the same shared dictionary as a removed page's
+    // would otherwise keep every entry alive through that path alone.
+    // Prune each such context's dictionary by the names drawn in it,
+    // always cloning (fresh object when indirect) and repointing only
+    // the owning stream/font, never mutating the shared original.
+    for (context_id, context) in &used.contexts {
+        if context.page_scoped {
+            continue;
+        }
+        let Some(owner_id) = context.owner else {
+            continue;
+        };
+        if context.resources_obj.is_none() {
+            continue;
+        }
+        let empty = HashSet::new();
+        let used_names = used.by_context.get(context_id).unwrap_or(&empty);
+        let Some(current_entry) = owner_resources_entry(doc, owner_id) else {
+            continue;
+        };
+        let Some(new_resources) = pruned_resources_dict(doc, &current_entry, used_names) else {
+            continue;
+        };
+        match &current_entry {
+            Object::Reference(_) => {
+                let new_id = doc.add_object(Object::Dictionary(new_resources));
+                set_owner_resources(doc, owner_id, Object::Reference(new_id));
+            }
+            _ => {
+                set_owner_resources(doc, owner_id, Object::Dictionary(new_resources));
             }
         }
     }
@@ -4667,6 +5102,512 @@ mod tests {
         assert!(
             pattern_entries.get(b"Pat1").is_ok(),
             "P6: kept page must still carry /Pat1 in /Pattern (documented residual)"
+        );
+        let _ = std::fs::remove_file(&src);
+        let _ = std::fs::remove_file(&out);
+    }
+
+    // ---- 0.4.5 fix A: split integrity (N1 XFA, N2 nested shared
+    // resources, N8 parse regression, N18 Type-3 CharProcs, N12 budget) ----
+
+    fn scan_image_stream(doc: &mut Document, marker: &[u8]) -> ObjectId {
+        let mut dict = Dictionary::new();
+        dict.set("Type", Object::Name(b"XObject".to_vec()));
+        dict.set("Subtype", Object::Name(b"Image".to_vec()));
+        dict.set("Width", Object::Integer(1));
+        dict.set("Height", Object::Integer(1));
+        dict.set("ColorSpace", Object::Name(b"DeviceGray".to_vec()));
+        dict.set("BitsPerComponent", Object::Integer(8));
+        doc.add_object(Object::Stream(lopdf::Stream::new(dict, marker.to_vec())))
+    }
+
+    fn shared_xobject_resources(
+        doc: &mut Document,
+        font_id: ObjectId,
+        entries: &[(&str, ObjectId)],
+    ) -> ObjectId {
+        let mut fonts = Dictionary::new();
+        fonts.set("F1", Object::Reference(font_id));
+        let mut xobjects = Dictionary::new();
+        for (name, id) in entries {
+            xobjects.set(*name, Object::Reference(*id));
+        }
+        let mut shared = Dictionary::new();
+        shared.set("Font", Object::Dictionary(fonts));
+        shared.set("XObject", Object::Dictionary(xobjects));
+        doc.add_object(Object::Dictionary(shared))
+    }
+
+    #[test]
+    fn split_removes_xfa_when_pages_removed_n1() {
+        fn make_widget(doc: &mut Document, page: ObjectId, parent: ObjectId) -> ObjectId {
+            let mut widget = Dictionary::new();
+            widget.set("Type", Object::Name(b"Annot".to_vec()));
+            widget.set("Subtype", Object::Name(b"Widget".to_vec()));
+            widget.set("P", Object::Reference(page));
+            widget.set("Parent", Object::Reference(parent));
+            widget.set("Rect", mediabox(100, 100));
+            let widget_id = doc.add_object(Object::Dictionary(widget));
+            if let Ok(page_dict) = doc.get_dictionary_mut(page) {
+                let mut annots = match page_dict.get(b"Annots") {
+                    Ok(Object::Array(items)) => items.clone(),
+                    _ => Vec::new(),
+                };
+                annots.push(Object::Reference(widget_id));
+                page_dict.set("Annots", Object::Array(annots));
+            }
+            widget_id
+        }
+        fn make_field(doc: &mut Document, name: &str, value: &str, widget: ObjectId) -> ObjectId {
+            let mut field = Dictionary::new();
+            field.set("FT", Object::Name(b"Tx".to_vec()));
+            field.set("T", Object::string_literal(name));
+            field.set("V", Object::string_literal(value));
+            field.set("Kids", Object::Array(vec![Object::Reference(widget)]));
+            doc.add_object(Object::Dictionary(field))
+        }
+
+        let mut doc = Document::with_version("1.7");
+        let font_id = minimal_font(&mut doc);
+        let mut root = Dictionary::new();
+        root.set("Type", Object::Name(b"Pages".to_vec()));
+        let root_id = doc.add_object(Object::Dictionary(root));
+        let p1 = text_page(&mut doc, font_id, root_id, "KEPTONE");
+        let p2 = text_page(&mut doc, font_id, root_id, "REMOVEDTWO");
+
+        // Placeholder field ids are patched after widgets exist below by
+        // building widgets first with a temp parent, then fields.
+        let keep_field_holder = doc.add_object(Object::Dictionary(Dictionary::new()));
+        let gone_field_holder = doc.add_object(Object::Dictionary(Dictionary::new()));
+        let keep_widget = make_widget(&mut doc, p1, keep_field_holder);
+        let gone_widget = make_widget(&mut doc, p2, gone_field_holder);
+        // Rebuild real fields and set widget /Parent back (holders drop out).
+        let keep_id = make_field(&mut doc, "KeepField", "KEPTVAL", keep_widget);
+        let gone_id = make_field(&mut doc, "GoneField", "GONEVAL", gone_widget);
+        for (widget, field) in [(keep_widget, keep_id), (gone_widget, gone_id)] {
+            if let Ok(dict) = doc.get_dictionary_mut(widget) {
+                dict.set("Parent", Object::Reference(field));
+            }
+        }
+        let xfa_id = doc.add_object(Object::Stream(lopdf::Stream::new(
+            Dictionary::new(),
+            b"<datasets><Keep>KEEPXFAVAL</Keep><Gone>REMOVEDXFAVAL</Gone></datasets>".to_vec(),
+        )));
+        let mut acro = Dictionary::new();
+        acro.set(
+            "Fields",
+            Object::Array(vec![Object::Reference(keep_id), Object::Reference(gone_id)]),
+        );
+        acro.set(
+            "XFA",
+            Object::Array(vec![
+                Object::string_literal("datasets"),
+                Object::Reference(xfa_id),
+            ]),
+        );
+        let acro_id = doc.add_object(Object::Dictionary(acro));
+
+        let src = finish_doc(
+            &mut doc,
+            root_id,
+            &[p1, p2],
+            &[("AcroForm", Object::Reference(acro_id))],
+            "n1xfa-src",
+        );
+        let src_doc = Document::load(&src).expect("load src");
+        assert!(
+            graph_contains_marker(&src_doc, b"REMOVEDXFAVAL"),
+            "N1: fixture source must contain the removed page's XFA value"
+        );
+        let out = temp_path("n1xfa-out");
+        let report = split(&src, "1", &out, None).expect("split keeping page 1");
+        assert_eq!(report.page_count, 1);
+        let out_doc = Document::load(&out).expect("reload split output");
+        for obj in out_doc.objects.values() {
+            if let Some(dict) = resolve_dict(&out_doc, obj) {
+                assert!(
+                    dict.get(b"XFA").is_err(),
+                    "N1: /XFA must be removed when pages are removed"
+                );
+            }
+            assert!(
+                !object_contains_marker(obj, b"REMOVEDXFAVAL"),
+                "N1: removed page's XFA datasets value leaked into split output"
+            );
+        }
+        let fields = list_fields(&out).expect("list_fields on split output");
+        assert!(
+            fields.iter().any(|f| f.name == "KeepField"),
+            "N1: kept-page field must survive: {fields:?}"
+        );
+        let _ = std::fs::remove_file(&src);
+        let _ = std::fs::remove_file(&out);
+    }
+
+    #[test]
+    fn split_prunes_form_resources_sharing_page_dict_n2() {
+        let mut doc = Document::with_version("1.7");
+        let font_id = minimal_font(&mut doc);
+        let mut root = Dictionary::new();
+        root.set("Type", Object::Name(b"Pages".to_vec()));
+        let root_id = doc.add_object(Object::Dictionary(root));
+        let kept_scan = scan_image_stream(&mut doc, b"KEPTSCAN-N2SHARED");
+        let removed_scan = scan_image_stream(&mut doc, b"REMOVEDSCAN-N2SHARED");
+
+        // Shared resource object (obj2 in the review repro): page dict AND
+        // the form's own /Resources both point at it.
+        let shared_id = {
+            let mut xobjects = Dictionary::new();
+            // /Fm patched in below once the form exists.
+            xobjects.set("I1", Object::Reference(kept_scan));
+            xobjects.set("I2", Object::Reference(removed_scan));
+            let mut fonts = Dictionary::new();
+            fonts.set("F1", Object::Reference(font_id));
+            let mut shared = Dictionary::new();
+            shared.set("Font", Object::Dictionary(fonts));
+            shared.set("XObject", Object::Dictionary(xobjects));
+            doc.add_object(Object::Dictionary(shared))
+        };
+        let mut form_dict = Dictionary::new();
+        form_dict.set("Type", Object::Name(b"XObject".to_vec()));
+        form_dict.set("Subtype", Object::Name(b"Form".to_vec()));
+        form_dict.set("BBox", mediabox(10, 10));
+        form_dict.set("Resources", Object::Reference(shared_id));
+        let form_id = doc.add_object(Object::Stream(lopdf::Stream::new(
+            form_dict,
+            b"q /I1 Do Q\n".to_vec(),
+        )));
+        if let Ok(Object::Dictionary(shared)) = doc.get_object_mut(shared_id) {
+            let xobjects = shared.get_mut(b"XObject").expect("xobject dict");
+            if let Object::Dictionary(xo) = xobjects {
+                xo.set("Fm", Object::Reference(form_id));
+            }
+        }
+
+        let make_page = |doc: &mut Document, content: &[u8]| -> ObjectId {
+            let content_id = add_stream_object(doc, Dictionary::new(), content.to_vec());
+            let mut page = Dictionary::new();
+            page.set("Type", Object::Name(b"Page".to_vec()));
+            page.set("Parent", Object::Reference(root_id));
+            page.set("MediaBox", mediabox(612, 792));
+            page.set("Contents", Object::Reference(content_id));
+            page.set("Resources", Object::Reference(shared_id));
+            doc.add_object(Object::Dictionary(page))
+        };
+        let p1 = make_page(&mut doc, b"q /Fm Do Q\n");
+        let p2 = make_page(&mut doc, b"q /I2 Do Q\n");
+
+        let src = finish_doc(&mut doc, root_id, &[p1, p2], &[], "n2shared-src");
+        let src_doc = Document::load(&src).expect("load src");
+        assert!(
+            graph_contains_marker(&src_doc, b"REMOVEDSCAN-N2SHARED"),
+            "N2 shared: fixture source must contain the removed scan"
+        );
+        let out = temp_path("n2shared-out");
+        let report = split(&src, "1", &out, None).expect("split keeping page 1");
+        assert_eq!(report.page_count, 1);
+        let out_doc = Document::load(&out).expect("reload split output");
+        assert!(
+            !graph_contains_marker(&out_doc, b"REMOVEDSCAN-N2SHARED"),
+            "N2 shared: removed scan stayed reachable via the kept form's shared /Resources"
+        );
+        assert!(
+            graph_contains_marker(&out_doc, b"KEPTSCAN-N2SHARED"),
+            "N2 shared: kept scan drawn by the form must survive"
+        );
+        // The form's own (cloned) resources must keep /I1 and drop /I2.
+        let out_page_id = *out_doc.get_pages().get(&1).expect("page 1");
+        let page_dict = out_doc.get_dictionary(out_page_id).expect("page dict");
+        let resources = resolve_dict(&out_doc, page_dict.get(b"Resources").expect("resources"))
+            .expect("page resources");
+        let xobjs = resolve_dict(&out_doc, resources.get(b"XObject").expect("xobject dict"))
+            .expect("page xobjects");
+        let fm_id = xobjs
+            .get(b"Fm")
+            .expect("Fm kept at page level")
+            .as_reference()
+            .expect("Fm reference");
+        let fm_stream = match out_doc.get_object(fm_id).expect("form object") {
+            Object::Stream(s) => s.clone(),
+            other => panic!("N2 shared: Fm must be a form stream, got {other:?}"),
+        };
+        let fm_resources = resolve_dict(
+            &out_doc,
+            fm_stream.dict.get(b"Resources").expect("form resources"),
+        )
+        .expect("form resources dict");
+        let fm_xobjs = resolve_dict(
+            &out_doc,
+            fm_resources.get(b"XObject").expect("form xobjects"),
+        )
+        .expect("form xobject entries");
+        assert!(
+            fm_xobjs.get(b"I1").is_ok(),
+            "N2 shared: form-context /I1 (drawn by the form) must be kept"
+        );
+        assert!(
+            fm_xobjs.get(b"I2").is_err(),
+            "N2 shared: form-context /I2 (only removed page draws it) must be pruned"
+        );
+        let _ = std::fs::remove_file(&src);
+        let _ = std::fs::remove_file(&out);
+    }
+
+    #[test]
+    fn split_joins_contents_streams_before_parsing_n8() {
+        let mut doc = Document::with_version("1.7");
+        let font_id = minimal_font(&mut doc);
+        let mut root = Dictionary::new();
+        root.set("Type", Object::Name(b"Pages".to_vec()));
+        let root_id = doc.add_object(Object::Dictionary(root));
+        let kept_scan = scan_image_stream(&mut doc, b"KEPTSCAN-N8JOIN");
+        let removed_scan = scan_image_stream(&mut doc, b"REMOVEDSCAN-N8JOIN");
+        let shared_id = shared_xobject_resources(
+            &mut doc,
+            font_id,
+            &[("I1", kept_scan), ("I2", removed_scan)],
+        );
+        // Token split across the stream boundary: A ends with the name
+        // operand, B starts with the operator (valid per spec).
+        let a_id = add_stream_object(&mut doc, Dictionary::new(), b"q /I1".to_vec());
+        let b_id = add_stream_object(&mut doc, Dictionary::new(), b"Do Q\n".to_vec());
+        let mut p1 = Dictionary::new();
+        p1.set("Type", Object::Name(b"Page".to_vec()));
+        p1.set("Parent", Object::Reference(root_id));
+        p1.set("MediaBox", mediabox(612, 792));
+        p1.set(
+            "Contents",
+            Object::Array(vec![Object::Reference(a_id), Object::Reference(b_id)]),
+        );
+        p1.set("Resources", Object::Reference(shared_id));
+        let p1_id = doc.add_object(Object::Dictionary(p1));
+        let p2_content = add_stream_object(&mut doc, Dictionary::new(), b"q /I2 Do Q\n".to_vec());
+        let mut p2 = Dictionary::new();
+        p2.set("Type", Object::Name(b"Page".to_vec()));
+        p2.set("Parent", Object::Reference(root_id));
+        p2.set("MediaBox", mediabox(612, 792));
+        p2.set("Contents", Object::Reference(p2_content));
+        p2.set("Resources", Object::Reference(shared_id));
+        let p2_id = doc.add_object(Object::Dictionary(p2));
+
+        let src = finish_doc(&mut doc, root_id, &[p1_id, p2_id], &[], "n8join-src");
+        let out = temp_path("n8join-out");
+        let report = split(&src, "1", &out, None).expect("split keeping page 1");
+        assert_eq!(report.page_count, 1);
+        let out_doc = Document::load(&out).expect("reload split output");
+        assert!(
+            graph_contains_marker(&out_doc, b"KEPTSCAN-N8JOIN"),
+            "N8 join: scan drawn by a token split across content streams must survive"
+        );
+        assert!(
+            !graph_contains_marker(&out_doc, b"REMOVEDSCAN-N8JOIN"),
+            "N8 join: removed page's scan must be pruned"
+        );
+        let _ = std::fs::remove_file(&src);
+        let _ = std::fs::remove_file(&out);
+    }
+
+    #[test]
+    fn split_resolves_indirect_filter_n8() {
+        let mut doc = Document::with_version("1.7");
+        let font_id = minimal_font(&mut doc);
+        let mut root = Dictionary::new();
+        root.set("Type", Object::Name(b"Pages".to_vec()));
+        let root_id = doc.add_object(Object::Dictionary(root));
+        let kept_scan = scan_image_stream(&mut doc, b"KEPTSCAN-N8FILTER");
+        let removed_scan = scan_image_stream(&mut doc, b"REMOVEDSCAN-N8FILTER");
+        let shared_id = shared_xobject_resources(
+            &mut doc,
+            font_id,
+            &[("I1", kept_scan), ("I2", removed_scan)],
+        );
+        let filter_name_id = doc.add_object(Object::Name(b"FlateDecode".to_vec()));
+        let plain = format!("%{}\nq /I1 Do Q\n", "a".repeat(512)).into_bytes();
+        let mut stream = lopdf::Stream::new(Dictionary::new(), plain);
+        stream.compress().expect("compress fixture stream");
+        stream.dict.set("Filter", Object::Reference(filter_name_id));
+        let content_id = doc.add_object(Object::Stream(stream));
+
+        let make_page = |doc: &mut Document, contents: Object| -> ObjectId {
+            let mut page = Dictionary::new();
+            page.set("Type", Object::Name(b"Page".to_vec()));
+            page.set("Parent", Object::Reference(root_id));
+            page.set("MediaBox", mediabox(612, 792));
+            page.set("Contents", contents);
+            page.set("Resources", Object::Reference(shared_id));
+            doc.add_object(Object::Dictionary(page))
+        };
+        let p1 = make_page(&mut doc, Object::Reference(content_id));
+        let p2_content = add_stream_object(&mut doc, Dictionary::new(), b"q /I2 Do Q\n".to_vec());
+        let p2 = make_page(&mut doc, Object::Reference(p2_content));
+
+        let src = finish_doc(&mut doc, root_id, &[p1, p2], &[], "n8filter-src");
+        let src_doc = Document::load(&src).expect("load src");
+        let has_indirect_filter = src_doc.objects.values().any(|obj| {
+            matches!(obj, Object::Stream(s)
+                if matches!(s.dict.get(b"Filter"), Ok(Object::Reference(_))))
+        });
+        assert!(
+            has_indirect_filter,
+            "N8 filter: fixture source must really carry an indirect /Filter"
+        );
+        let out = temp_path("n8filter-out");
+        let report = split(&src, "1", &out, None).expect("split keeping page 1");
+        assert_eq!(report.page_count, 1);
+        let out_doc = Document::load(&out).expect("reload split output");
+        assert!(
+            graph_contains_marker(&out_doc, b"KEPTSCAN-N8FILTER"),
+            "N8 filter: scan drawn through an indirect-/Filter stream must survive"
+        );
+        assert!(
+            !graph_contains_marker(&out_doc, b"REMOVEDSCAN-N8FILTER"),
+            "N8 filter: removed page's scan must be pruned"
+        );
+        let _ = std::fs::remove_file(&src);
+        let _ = std::fs::remove_file(&out);
+    }
+
+    #[test]
+    fn split_keeps_type3_charproc_xobject_n18() {
+        let mut doc = Document::with_version("1.7");
+        let mut root = Dictionary::new();
+        root.set("Type", Object::Name(b"Pages".to_vec()));
+        let root_id = doc.add_object(Object::Dictionary(root));
+        let glyph_scan = scan_image_stream(&mut doc, b"GLYPHSCAN-N18");
+        let removed_scan = scan_image_stream(&mut doc, b"REMOVEDSCAN-N18");
+        // Glyph procedure with NO /Resources of its own: names resolve
+        // against the page resources.
+        let proc_id = doc.add_object(Object::Stream(lopdf::Stream::new(
+            Dictionary::new(),
+            b"q /GlyphImg Do Q\n".to_vec(),
+        )));
+        let mut charprocs = Dictionary::new();
+        charprocs.set("A", Object::Reference(proc_id));
+        let mut font = Dictionary::new();
+        font.set("Type", Object::Name(b"Font".to_vec()));
+        font.set("Subtype", Object::Name(b"Type3".to_vec()));
+        font.set("Name", Object::Name(b"T3".to_vec()));
+        font.set("FontBBox", mediabox(10, 10));
+        font.set(
+            "FontMatrix",
+            Object::Array(vec![
+                Object::Real(0.001),
+                Object::Integer(0),
+                Object::Integer(0),
+                Object::Real(0.001),
+                Object::Integer(0),
+                Object::Integer(0),
+            ]),
+        );
+        font.set("CharProcs", Object::Dictionary(charprocs));
+        font.set("Encoding", Object::Dictionary(Dictionary::new()));
+        font.set("FirstChar", Object::Integer(65));
+        font.set("LastChar", Object::Integer(65));
+        font.set("Widths", Object::Array(vec![Object::Integer(1000)]));
+        let type3_id = doc.add_object(Object::Dictionary(font));
+
+        let mut fonts = Dictionary::new();
+        fonts.set("T3", Object::Reference(type3_id));
+        let mut xobjects = Dictionary::new();
+        xobjects.set("GlyphImg", Object::Reference(glyph_scan));
+        xobjects.set("RemovedImg", Object::Reference(removed_scan));
+        let mut shared = Dictionary::new();
+        shared.set("Font", Object::Dictionary(fonts));
+        shared.set("XObject", Object::Dictionary(xobjects));
+        let shared_id = doc.add_object(Object::Dictionary(shared));
+
+        let make_page = |doc: &mut Document, content: &[u8]| -> ObjectId {
+            let content_id = add_stream_object(doc, Dictionary::new(), content.to_vec());
+            let mut page = Dictionary::new();
+            page.set("Type", Object::Name(b"Page".to_vec()));
+            page.set("Parent", Object::Reference(root_id));
+            page.set("MediaBox", mediabox(612, 792));
+            page.set("Contents", Object::Reference(content_id));
+            page.set("Resources", Object::Reference(shared_id));
+            doc.add_object(Object::Dictionary(page))
+        };
+        let p1 = make_page(&mut doc, b"BT /T3 24 Tf 72 700 Td (A) Tj ET\n");
+        let p2 = make_page(&mut doc, b"q /RemovedImg Do Q\n");
+
+        let src = finish_doc(&mut doc, root_id, &[p1, p2], &[], "n18-src");
+        let src_doc = Document::load(&src).expect("load src");
+        assert!(
+            graph_contains_marker(&src_doc, b"GLYPHSCAN-N18"),
+            "N18: fixture source must contain the glyph scan"
+        );
+        let out = temp_path("n18-out");
+        let report = split(&src, "1", &out, None).expect("split keeping page 1");
+        assert_eq!(report.page_count, 1);
+        let out_doc = Document::load(&out).expect("reload split output");
+        assert!(
+            graph_contains_marker(&out_doc, b"GLYPHSCAN-N18"),
+            "N18: XObject drawn only from a Type-3 CharProc must survive split"
+        );
+        assert!(
+            !graph_contains_marker(&out_doc, b"REMOVEDSCAN-N18"),
+            "N18: removed page's scan must be pruned"
+        );
+        let _ = std::fs::remove_file(&src);
+        let _ = std::fs::remove_file(&out);
+    }
+
+    #[test]
+    fn split_repeated_content_refs_stay_bounded_n12() {
+        let mut doc = Document::with_version("1.7");
+        let font_id = minimal_font(&mut doc);
+        let mut root = Dictionary::new();
+        root.set("Type", Object::Name(b"Pages".to_vec()));
+        let root_id = doc.add_object(Object::Dictionary(root));
+        let kept_scan = scan_image_stream(&mut doc, b"KEPTSCAN-N12");
+        let removed_scan = scan_image_stream(&mut doc, b"REMOVEDSCAN-N12");
+        let shared_id = shared_xobject_resources(
+            &mut doc,
+            font_id,
+            &[("I1", kept_scan), ("I2", removed_scan)],
+        );
+        // One ~1 MiB stream referenced 32,768 times: cloning it per
+        // reference (the pre-fix behaviour) copies ~32 GiB; queueing
+        // ids and caching the decoded bytes touches it once.
+        let big = format!("%{}\nq /I1 Do Q\n", "a".repeat(1024 * 1024)).into_bytes();
+        let content_id = add_stream_object(&mut doc, Dictionary::new(), big);
+        let mut p1 = Dictionary::new();
+        p1.set("Type", Object::Name(b"Page".to_vec()));
+        p1.set("Parent", Object::Reference(root_id));
+        p1.set("MediaBox", mediabox(612, 792));
+        p1.set(
+            "Contents",
+            Object::Array(vec![Object::Reference(content_id); 32_768]),
+        );
+        p1.set("Resources", Object::Reference(shared_id));
+        let p1_id = doc.add_object(Object::Dictionary(p1));
+        let p2_content = add_stream_object(&mut doc, Dictionary::new(), b"q /I2 Do Q\n".to_vec());
+        let mut p2 = Dictionary::new();
+        p2.set("Type", Object::Name(b"Page".to_vec()));
+        p2.set("Parent", Object::Reference(root_id));
+        p2.set("MediaBox", mediabox(612, 792));
+        p2.set("Contents", Object::Reference(p2_content));
+        p2.set("Resources", Object::Reference(shared_id));
+        let p2_id = doc.add_object(Object::Dictionary(p2));
+
+        let src = finish_doc(&mut doc, root_id, &[p1_id, p2_id], &[], "n12-src");
+        let out = temp_path("n12-out");
+        let started = std::time::Instant::now();
+        let report = split(&src, "1", &out, None).expect("split keeping page 1");
+        let elapsed = started.elapsed();
+        eprintln!("N12 split elapsed: {elapsed:?}");
+        assert_eq!(report.page_count, 1);
+        assert!(
+            elapsed < std::time::Duration::from_millis(1500),
+            "N12: split over 32,768 references to one stream must stay bounded, took {elapsed:?}"
+        );
+        let out_doc = Document::load(&out).expect("reload split output");
+        assert!(
+            graph_contains_marker(&out_doc, b"KEPTSCAN-N12"),
+            "N12: kept scan must survive"
+        );
+        assert!(
+            !graph_contains_marker(&out_doc, b"REMOVEDSCAN-N12"),
+            "N12: removed page's scan must be pruned"
         );
         let _ = std::fs::remove_file(&src);
         let _ = std::fs::remove_file(&out);
