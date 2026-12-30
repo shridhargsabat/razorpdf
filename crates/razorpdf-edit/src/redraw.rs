@@ -704,7 +704,7 @@ fn transformed_ink_list(
         Object::Reference(id) => matches!(doc.get_object(*id), Ok(Object::Array(_))),
         _ => false,
     };
-    if items.iter().any(|item| is_stroke_array(item)) {
+    if items.iter().any(is_stroke_array) {
         let mut strokes = Vec::with_capacity(items.len());
         for item in &items {
             let values = numbers_from_object(doc, item)?;
@@ -3637,9 +3637,9 @@ mod tests {
 
     fn output_parent_tree(doc: &lopdf::Document) -> Dictionary {
         let catalog = doc.catalog().expect("catalog");
-        let root = crate::resolve_dict(&doc, catalog.get(b"StructTreeRoot").expect("root"))
+        let root = crate::resolve_dict(doc, catalog.get(b"StructTreeRoot").expect("root"))
             .expect("struct root dict");
-        crate::resolve_dict(&doc, root.get(b"ParentTree").expect("parent tree"))
+        crate::resolve_dict(doc, root.get(b"ParentTree").expect("parent tree"))
             .expect("parent tree dict")
     }
 
