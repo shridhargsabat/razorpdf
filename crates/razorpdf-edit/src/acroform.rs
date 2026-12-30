@@ -31,7 +31,19 @@
 //!   hidden widgets are never baked. "Empty" includes streams that
 //!   draw nothing (no painting operator: `/Tx BMC EMC`, `q Q`, …);
 //!   `/NeedAppearances true` forces regeneration even of a stale
-//!   drawable appearance. A valued field whose appearance
+//!   drawable appearance — except multiline/comb fields whose good
+//!   appearance is kept, and empty values, which regenerate as
+//!   "draw nothing" instead of baking a stale appearance (0.4.8).
+//!   For a valued text/dropdown field the appearance must actually
+//!   SHOW a value (non-empty text-showing operator or `Do`);
+//!   decoration alone is regenerated. An existing appearance is
+//!   baked as-is whatever the value's encoding — the WinAnsi gate
+//!   applies only to appearances this run generates, and only to
+//!   text/dropdown fields. Undecodable appearances (including
+//!   indirect `/Filter` streams and crafted inline images) are
+//!   treated as drawable and baked as-is, never judged from raw
+//!   coded bytes and never a panic. Signature fields carry no
+//!   display value and are detached like pushbuttons. A valued field whose appearance
 //!   still cannot be drawn (degenerate `/Rect`, no page, a state
 //!   no appearance can be synthesised for, a value with no
 //!   WinAnsiEncoding byte, an array/stream `/V`, or a password
@@ -53,9 +65,10 @@ use lopdf::{Dictionary, Document, Object, ObjectId};
 use serde::{Serialize, Serializer};
 
 use crate::{
-    add_page_content, add_page_resource, add_stream_object, decode_pdf_text, encode_pdf_text,
-    escape_pdf_literal, fmt_num, get_page_resource, load, rect_from_object, resolve_dict, save,
-    winansi_byte, winansi_bytes, EditError, MAX_OBJECT_DEPTH,
+    add_page_content, add_page_resource, add_stream_object, decode_content_guarded,
+    decode_pdf_text, encode_pdf_text, escape_pdf_literal, fmt_num, get_page_resource,
+    guard_content_parse, load, rect_from_object, resolve_dict, save, winansi_byte, winansi_bytes,
+    ContentDecodeFailure, EditError, MAX_OBJECT_DEPTH,
 };
 
 /// Kind of an AcroForm field, as reported by [`list_fields`].
@@ -143,6 +156,67 @@ struct FieldInfo {
     flags: i64,
 }
 
+/// One PDFDocEncoding byte as a Unicode char (N2, 0.4.8): the
+/// 0x80–0x9F repertoire (bullet, daggers, quotes, dashes, ligatures,
+/// …) plus 0xA0 = Euro (see `lib.rs` on `encode_pdf_text`). Every
+/// other byte maps to itself, matching the Latin-1 approximation in
+/// `decode_pdf_text`: ASCII and Latin-1 supplement agree in both
+/// encodings. Undefined slots (e.g. 0x9F, 0xAD) keep their byte as a
+/// C1/Latin-1 char, which the WinAnsi check then refuses — safe.
+fn pdfdoc_char(byte: u8) -> char {
+    match byte {
+        0x80 => '\u{2022}',
+        0x81 => '\u{2020}',
+        0x82 => '\u{2021}',
+        0x83 => '\u{2026}',
+        0x84 => '\u{2014}',
+        0x85 => '\u{2013}',
+        0x86 => '\u{0192}',
+        0x87 => '\u{2044}',
+        0x88 => '\u{2039}',
+        0x89 => '\u{203A}',
+        0x8A => '\u{2212}',
+        0x8B => '\u{2030}',
+        0x8C => '\u{201E}',
+        0x8D => '\u{201C}',
+        0x8E => '\u{201D}',
+        0x8F => '\u{2018}',
+        0x90 => '\u{2019}',
+        0x91 => '\u{201A}',
+        0x92 => '\u{2122}',
+        0x93 => '\u{FB01}',
+        0x94 => '\u{FB02}',
+        0x95 => '\u{0141}',
+        0x96 => '\u{0152}',
+        0x97 => '\u{0160}',
+        0x98 => '\u{0178}',
+        0x99 => '\u{017D}',
+        0x9A => '\u{0131}',
+        0x9B => '\u{0142}',
+        0x9C => '\u{0153}',
+        0x9D => '\u{0161}',
+        0x9E => '\u{017E}',
+        0xA0 => '\u{20AC}',
+        _ => byte as char,
+    }
+}
+
+/// Decode a PDF text string for FIELD values (N2, 0.4.8): UTF-16BE/LE
+/// with BOM via `decode_pdf_text`, else PDFDocEncoding via
+/// [`pdfdoc_char`]. `decode_pdf_text` alone maps PDFDoc bytes
+/// 0x80–0x9F to C1 controls, which no WinAnsi font can draw — a
+/// curly quote stored as PDFDoc 0x8D then looked unrepresentable.
+/// Local to this file so `lib.rs` stays untouched.
+fn decode_field_text(bytes: &[u8]) -> String {
+    if bytes.len() >= 2
+        && ((bytes[0] == 0xFE && bytes[1] == 0xFF) || (bytes[0] == 0xFF && bytes[1] == 0xFE))
+    {
+        decode_pdf_text(bytes)
+    } else {
+        bytes.iter().map(|&b| pdfdoc_char(b)).collect()
+    }
+}
+
 fn object_text(doc: &Document, obj: &Object) -> Option<String> {
     let resolved;
     let obj = match obj {
@@ -153,7 +227,7 @@ fn object_text(doc: &Document, obj: &Object) -> Option<String> {
         other => other,
     };
     match obj {
-        Object::String(bytes, _) => Some(decode_pdf_text(bytes)),
+        Object::String(bytes, _) => Some(decode_field_text(bytes)),
         Object::Name(name) => Some(String::from_utf8_lossy(name).into_owned()),
         Object::Integer(value) => Some(value.to_string()),
         Object::Boolean(value) => Some(value.to_string()),
@@ -183,7 +257,10 @@ fn object_has_value(doc: &Document, obj: &Object) -> bool {
     };
     match obj {
         Object::Null => false,
-        Object::String(bytes, _) => !bytes.is_empty(),
+        // N4 (0.4.8): judged on the DECODED string — a lone BOM
+        // (`<FEFF>`, an empty UTF-16BE string) has raw bytes but
+        // shows nothing, so it is not a value.
+        Object::String(bytes, _) => !decode_field_text(bytes).is_empty(),
         Object::Name(name) => !name.is_empty(),
         Object::Array(items) => !items.is_empty(),
         Object::Stream(stream) => !stream.content.is_empty(),
@@ -257,6 +334,10 @@ const FF_RADIO: i64 = 1 << 15;
 const FF_PUSHBUTTON: i64 = 1 << 16;
 /// `/Ff` bit 14 (1-based): Password text field (N9).
 const FF_PASSWORD: i64 = 1 << 13;
+/// `/Ff` bit 13 (1-based): Multiline text field (N5, 0.4.8).
+const FF_MULTILINE: i64 = 1 << 12;
+/// `/Ff` bit 25 (1-based): Comb text field (N5, 0.4.8).
+const FF_COMB: i64 = 1 << 24;
 
 /// Classify a field from its `/FT` name and `/Ff` flags.
 fn classify(ft: Option<&[u8]>, flags: i64) -> FieldType {
@@ -991,14 +1072,101 @@ const PAINTING_OPERATORS: &[&str] = &[
 /// Parsed with lopdf so operator-like bytes inside a string literal
 /// cannot masquerade as painting; on a decode failure, any
 /// non-whitespace byte counts as content (the pre-N2 behaviour).
+///
+/// N1 (0.4.8): the decode goes through `decode_content_guarded` —
+/// a crafted inline image without a colour space panics inside
+/// lopdf's parser, and that panic must never reach flatten. Chosen
+/// semantics for an undecodable/panicking stream: treat it as
+/// drawable (bake the Form XObject as-is, the v0.4.6 behaviour)
+/// rather than aborting the whole flatten with a typed error.
 fn stream_has_painting_operator(bytes: &[u8]) -> bool {
-    match lopdf::content::Content::decode(bytes) {
+    match decode_content_guarded(bytes, false) {
         Ok(content) => content
             .operations
             .iter()
             .any(|op| PAINTING_OPERATORS.contains(&op.operator.as_str())),
         Err(_) => bytes.iter().any(|b| !b.is_ascii_whitespace()),
     }
+}
+
+/// Whether an operand carries a non-empty text string (N3, 0.4.8):
+/// a literal/hex string whose decoded text is non-empty, or (for
+/// `TJ` arrays) any array element that does.
+fn operand_string_nonempty(obj: &Object) -> bool {
+    match obj {
+        Object::String(bytes, _) => !decode_field_text(bytes).is_empty(),
+        Object::Array(items) => items.iter().any(operand_string_nonempty),
+        _ => false,
+    }
+}
+
+/// Whether one operation SHOWS a field value (N3, 0.4.8): a
+/// text-showing operator with a non-empty string, an XObject
+/// invocation (`Do`), or an inline image (`BI`). Decoration-only
+/// operations (`re f`, `S`, empty `Tj`, …) never count.
+fn operation_shows_value(op: &lopdf::content::Operation) -> bool {
+    match op.operator.as_str() {
+        "Do" | "BI" => true,
+        "Tj" | "TJ" => op.operands.first().is_some_and(operand_string_nonempty),
+        "'" | "\"" => op.operands.last().is_some_and(operand_string_nonempty),
+        _ => false,
+    }
+}
+
+/// Whether content-stream bytes show a value (N3, 0.4.8). Like
+/// [`stream_has_painting_operator`], an undecodable stream counts
+/// as showing (non-whitespace bytes) — never a panic, never a
+/// silent regeneration over artwork we could not read (N1/N6).
+fn stream_has_value_painting_operator(bytes: &[u8]) -> bool {
+    match decode_content_guarded(bytes, false) {
+        Ok(content) => content.operations.iter().any(operation_shows_value),
+        Err(_) => bytes.iter().any(|b| !b.is_ascii_whitespace()),
+    }
+}
+
+/// Resolve one `/Filter`-style entry to a direct value for lopdf
+/// (N6, 0.4.8): references resolve one hop, arrays elementwise,
+/// bounded so a cyclic filter array cannot recurse forever. This
+/// mirrors `lib.rs`'s private `stream_with_resolved_filters`
+/// helper locally — acroform must resolve indirect filters before
+/// judging an appearance, because lopdf's `decompressed_content`
+/// silently returns the still-coded bytes for an indirect filter.
+fn resolve_filter_entry(doc: &Document, obj: &Object, depth: usize) -> Object {
+    if depth > 16 {
+        return obj.clone();
+    }
+    match obj {
+        Object::Reference(id) => doc.get_object(*id).cloned().unwrap_or_else(|_| obj.clone()),
+        Object::Array(items) => Object::Array(
+            items
+                .iter()
+                .map(|item| resolve_filter_entry(doc, item, depth + 1))
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
+/// Decompressed bytes of a stream with indirect `/Filter`,
+/// `/DecodeParms` and `/DP` entries resolved first (N6, 0.4.8),
+/// under the lopdf panic guard (N1). `Err` means undecodable —
+/// callers treat that as drawable, never as empty.
+fn stream_bytes_resolved(
+    doc: &Document,
+    stream: &lopdf::Stream,
+) -> Result<Vec<u8>, ContentDecodeFailure> {
+    let mut resolved = stream.clone();
+    for key in [
+        b"Filter".as_slice(),
+        b"DecodeParms".as_slice(),
+        b"DP".as_slice(),
+    ] {
+        if let Ok(value) = stream.dict.get(key) {
+            let value = value.clone();
+            resolved.dict.set(key, resolve_filter_entry(doc, &value, 0));
+        }
+    }
+    guard_content_parse(|| resolved.decompressed_content())
 }
 
 /// Whether the catalog `/AcroForm` asks viewers to regenerate
@@ -1024,30 +1192,52 @@ fn acroform_need_appearances(doc: &Document) -> bool {
 /// Whether an appearance stream carries no drawable content (the
 /// same decompressed-or-raw view [`flatten_widget`] bakes from):
 /// zero bytes, or bytes invoking no painting operator (N2).
+/// Bytes are resolved through [`stream_bytes_resolved`] (N6,
+/// 0.4.8): an undecodable stream counts as drawable, never empty.
 fn appearance_stream_is_empty(doc: &Document, ap_id: ObjectId) -> bool {
     match doc.get_object(ap_id) {
-        Ok(Object::Stream(stream)) => {
-            let bytes = stream
-                .decompressed_content()
-                .unwrap_or_else(|_| stream.content.clone());
-            !stream_has_painting_operator(&bytes)
-        }
+        Ok(Object::Stream(stream)) => match stream_bytes_resolved(doc, stream) {
+            Ok(bytes) => !stream_has_painting_operator(&bytes),
+            Err(_) => stream.content.is_empty(),
+        },
         _ => true,
+    }
+}
+
+/// Whether an appearance stream SHOWS a value (N3, 0.4.8): a
+/// text-showing operator with a non-empty string, a `Do`, or an
+/// inline image — or undecodable bytes (treated as showing, N1/N6).
+fn appearance_stream_shows_value(doc: &Document, ap_id: ObjectId) -> bool {
+    match doc.get_object(ap_id) {
+        Ok(Object::Stream(stream)) => match stream_bytes_resolved(doc, stream) {
+            Ok(bytes) => stream_has_value_painting_operator(&bytes),
+            Err(_) => !stream.content.is_empty(),
+        },
+        _ => false,
     }
 }
 
 /// Whether a widget currently has an appearance [`flatten_widget`]
 /// can bake: a resolvable, non-empty appearance stream on a
-/// non-degenerate `/Rect`.
-fn widget_appearance_is_drawable(doc: &Document, widget_id: ObjectId) -> bool {
+/// non-degenerate `/Rect`. For a VALUED text/dropdown widget the
+/// appearance must also SHOW the value (N3, 0.4.8) — decoration
+/// alone does not count; for every other widget any painting
+/// operator counts, as before.
+fn widget_appearance_is_drawable(doc: &Document, info: &FieldInfo, widget_id: ObjectId) -> bool {
     let Some(ap_id) = widget_appearance_stream(doc, widget_id) else {
         return false;
     };
-    if appearance_stream_is_empty(doc, ap_id) {
+    let rect = widget_rect(doc, widget_id);
+    if !(rect.iter().all(|v| v.is_finite()) && rect[2] > rect[0] && rect[3] > rect[1]) {
         return false;
     }
-    let rect = widget_rect(doc, widget_id);
-    rect.iter().all(|v| v.is_finite()) && rect[2] > rect[0] && rect[3] > rect[1]
+    if matches!(info.field_type, FieldType::Text | FieldType::Dropdown)
+        && widget_has_display_value(doc, info, widget_id)
+    {
+        appearance_stream_shows_value(doc, ap_id)
+    } else {
+        !appearance_stream_is_empty(doc, ap_id)
+    }
 }
 
 /// Whether the field carries a value that is meant to be SEEN (so
@@ -1056,6 +1246,15 @@ fn widget_appearance_is_drawable(doc: &Document, widget_id: ObjectId) -> bool {
 /// its empty `/Off` appearance loses nothing either.
 fn field_has_display_value(doc: &Document, info: &FieldInfo) -> bool {
     match &info.field_type {
+        // N4 (0.4.8): signature fields are excluded from the
+        // display-value test. An invisible signature (`/Rect [0 0 0
+        // 0]`, /V a signature dictionary) shows nothing and must not
+        // be kept + reported — a surviving signature in a retained
+        // /AcroForm would outlive its stripped /SigFlags. Detaching
+        // it (v0.4.6 behaviour) is the handling chosen here; a
+        // visible signature widget bakes/falls away like a
+        // pushbutton (no persistent display value either).
+        FieldType::Other(name) if name == "Sig" => false,
         FieldType::Text | FieldType::Dropdown | FieldType::Other(_) => {
             // N4: any non-empty /V object counts, not only scalars
             // object_text can read (arrays, rich-text streams).
@@ -1076,6 +1275,20 @@ fn field_has_display_value(doc: &Document, info: &FieldInfo) -> bool {
 /// Password values are never baked to page content on flatten.
 fn field_is_password(info: &FieldInfo) -> bool {
     matches!(info.field_type, FieldType::Text) && info.flags & FF_PASSWORD != 0
+}
+
+/// Whether a text-like field is multiline or comb (N5, 0.4.8): the
+/// `/Ff` Multiline (bit 13) or Comb (bit 25) flag, or a scalar value
+/// containing a newline. Regenerating such a field's appearance
+/// from `/V` (one clipped line, newlines as spaces, unspaced comb
+/// text) is strictly worse than its existing appearance, so
+/// `/NeedAppearances` must not force it.
+fn field_is_multiline_or_comb(doc: &Document, info: &FieldInfo) -> bool {
+    if info.flags & FF_MULTILINE != 0 || info.flags & FF_COMB != 0 {
+        return true;
+    }
+    field_value(doc, info.field_id)
+        .is_some_and(|value| value.contains('\n') || value.contains('\r'))
 }
 
 /// Whether the field's scalar value can be drawn with base-14
@@ -1175,33 +1388,76 @@ fn appearance_matrix(doc: &Document, dict: &Dictionary) -> [f64; 6] {
 /// the empty `/Off` stream when the displayed state is off.
 /// Password fields (N9) and values with no WinAnsi byte (N3) are
 /// never regenerated here: the flatten loop keeps them live instead.
-fn ensure_widget_appearance(doc: &mut Document, info: &FieldInfo, widget_id: ObjectId) {
+/// Returns whether this call generated a new appearance (the
+/// flatten loop's WinAnsi gate applies only to generated
+/// appearances, N2 0.4.8).
+fn ensure_widget_appearance(doc: &mut Document, info: &FieldInfo, widget_id: ObjectId) -> bool {
     if widget_is_hidden(doc, widget_id) {
-        return;
+        return false;
     }
     if field_is_password(info) {
-        return;
+        return false;
     }
     let force_regenerate = acroform_need_appearances(doc);
+    let existing_appearance = widget_appearance_stream(doc, widget_id);
+    let shows_value =
+        existing_appearance.is_some_and(|ap_id| appearance_stream_shows_value(doc, ap_id));
+    let generic_drawable =
+        existing_appearance.is_some_and(|ap_id| !appearance_stream_is_empty(doc, ap_id));
+    let is_text_like = matches!(info.field_type, FieldType::Text | FieldType::Dropdown);
     if !force_regenerate
-        && widget_appearance_stream(doc, widget_id)
-            .is_some_and(|ap_id| !appearance_stream_is_empty(doc, ap_id))
+        && (if is_text_like {
+            shows_value
+        } else {
+            generic_drawable
+        })
     {
-        return;
+        // Existing appearance is usable as-is (N3: for text-like
+        // fields "usable" means it actually shows a value, not
+        // merely paints decoration).
+        return false;
+    }
+    if force_regenerate
+        && is_text_like
+        && shows_value
+        && field_is_multiline_or_comb(doc, info)
+        && field_value(doc, info.field_id).is_some_and(|value| !value.is_empty())
+    {
+        // N5 (0.4.8): regenerating a multiline/comb appearance from
+        // /V (newlines as spaces, one clipped line, unspaced comb
+        // text) is strictly worse than the drawable original —
+        // keep it even under /NeedAppearances. An EMPTY value is
+        // exempt from the exemption: "draw nothing" below replaces
+        // the stale appearance instead of baking it.
+        return false;
     }
     match &info.field_type {
         FieldType::Text | FieldType::Dropdown => {
             let Some(value) = field_value(doc, info.field_id) else {
-                return;
+                return false;
             };
             if value.is_empty() {
-                return;
+                if force_regenerate {
+                    // N5 (0.4.8): under /NeedAppearances an empty
+                    // value means "draw nothing" — replace any stale
+                    // appearance with an empty one rather than
+                    // baking the stale text.
+                    let rect = widget_rect(doc, widget_id);
+                    let ap_id = button_state_stream(doc, rect, false);
+                    if let Ok(dict) = doc.get_dictionary_mut(widget_id) {
+                        let mut ap = Dictionary::new();
+                        ap.set("N", Object::Reference(ap_id));
+                        dict.set("AP", Object::Dictionary(ap));
+                        return true;
+                    }
+                }
+                return false;
             }
             // N3: winansi_bytes would bake unmappable characters as
             // `?` and discard the real value on flatten — refuse to
             // generate; the caller keeps + reports the field.
             if !field_value_is_winansi_representable(doc, info) {
-                return;
+                return false;
             }
             let display = value.replace(['\n', '\r'], " ");
             let rect = widget_rect(doc, widget_id);
@@ -1212,7 +1468,9 @@ fn ensure_widget_appearance(doc: &mut Document, info: &FieldInfo, widget_id: Obj
                 let mut ap = Dictionary::new();
                 ap.set("N", Object::Reference(ap_id));
                 dict.set("AP", Object::Dictionary(ap));
+                return true;
             }
+            false
         }
         FieldType::Checkbox | FieldType::Radio => {
             let as_name = doc
@@ -1243,7 +1501,7 @@ fn ensure_widget_appearance(doc: &mut Document, info: &FieldInfo, widget_id: Obj
             // (Under /NeedAppearances the same applies: an /Off widget
             // shows nothing either way.)
             if !show_on && widget_appearance_stream(doc, widget_id).is_some() {
-                return;
+                return false;
             }
             let rect = widget_rect(doc, widget_id);
             let on_id = button_state_stream(doc, rect, true);
@@ -1269,9 +1527,11 @@ fn ensure_widget_appearance(doc: &mut Document, info: &FieldInfo, widget_id: Obj
                     };
                     dict.set("AS", Object::Name(widget_as.as_bytes().to_vec()));
                 }
+                return true;
             }
+            false
         }
-        FieldType::PushButton | FieldType::Other(_) => {}
+        FieldType::PushButton | FieldType::Other(_) => false,
     }
 }
 
@@ -1334,17 +1594,18 @@ fn flatten_widget(
     if rect_w <= 0.0 || rect_h <= 0.0 {
         return None;
     }
-    let (ap_content, ap_dict) = match doc.get_object(ap_id) {
-        Ok(Object::Stream(stream)) => (
-            stream
-                .decompressed_content()
-                .unwrap_or_else(|_| stream.content.clone()),
-            stream.dict.clone(),
-        ),
+    let (decoded_ap, ap_dict) = match doc.get_object(ap_id) {
+        Ok(Object::Stream(stream)) => (stream_bytes_resolved(doc, stream), stream.dict.clone()),
         _ => return None,
     };
-    if !stream_has_painting_operator(&ap_content) {
-        return None;
+    // N6 (0.4.8): judge the RESOLVED bytes; an undecodable stream
+    // (including one whose indirect filter could not be resolved)
+    // is treated as drawable and baked as-is below, never judged
+    // from its raw coded bytes.
+    if let Ok(bytes) = &decoded_ap {
+        if !stream_has_painting_operator(bytes) {
+            return None;
+        }
     }
 
     // Spec placement: the form's own /Matrix is applied by the renderer
@@ -1460,10 +1721,21 @@ fn clean_field_tree(
     removed_fields: &HashSet<ObjectId>,
     removed_widgets: &HashSet<ObjectId>,
     depth: usize,
+    visited: &mut HashSet<ObjectId>,
 ) -> Vec<ObjectId> {
     let mut kept = Vec::new();
     for id in ids {
         if removed_fields.contains(&id) || removed_widgets.contains(&id) {
+            continue;
+        }
+        // N15 (0.4.8): a visited set bounds the walk — without it a
+        // cyclic /Kids list (e.g. a field listing itself twice)
+        // recursed exponentially under the depth cap alone. A
+        // back-edge to an already-visited node counts as kept (the
+        // node itself is an ancestor being kept), so a self-kid
+        // does not drop its own parent.
+        if !visited.insert(id) {
+            kept.push(id);
             continue;
         }
         let kids: Vec<ObjectId> = doc
@@ -1490,6 +1762,7 @@ fn clean_field_tree(
                 removed_fields,
                 removed_widgets,
                 depth + 1,
+                visited,
             );
             if kept_kids.is_empty() {
                 continue;
@@ -1552,7 +1825,14 @@ fn retain_unflattened_fields(
             _ => Vec::new(),
         })
         .unwrap_or_default();
-    let kept = clean_field_tree(doc, top_ids, removed_fields, removed_widgets, 0);
+    let kept = clean_field_tree(
+        doc,
+        top_ids,
+        removed_fields,
+        removed_widgets,
+        0,
+        &mut HashSet::new(),
+    );
     let fields_array = Object::Array(kept.iter().map(|id| Object::Reference(*id)).collect());
     // N10: the retained AcroForm must not keep the full-form datasets:
     // /XFA carries every field's value (flattened and hidden ones
@@ -1749,7 +2029,11 @@ pub fn fill_form_with_report(
             // Generate a missing (or empty) appearance first (never
             // drop a valued field), then bake it — hidden widgets are
             // detached without being baked and reported here (N16).
-            ensure_widget_appearance(&mut doc, info, widget_id);
+            // `generated_appearance` records whether THIS run created
+            // the appearance (N2, 0.4.8): only generated appearances
+            // pass through `winansi_bytes`, so only they are subject
+            // to the WinAnsi gate below.
+            let generated_appearance = ensure_widget_appearance(&mut doc, info, widget_id);
             if widget_is_hidden(&doc, widget_id) {
                 if !report.hidden_skipped.contains(&info.name) {
                     report.hidden_skipped.push(info.name.clone());
@@ -1757,7 +2041,7 @@ pub fn fill_form_with_report(
                 detach_widget_from_page(&mut doc, widget_id, page_id);
                 continue;
             }
-            if valued && !widget_appearance_is_drawable(&doc, widget_id) {
+            if valued && !widget_appearance_is_drawable(&doc, info, widget_id) {
                 // Nothing drawable to bake (degenerate rect, or an
                 // empty appearance regeneration cannot fix): keep the
                 // widget attached and report the field.
@@ -1768,14 +2052,30 @@ pub fn fill_form_with_report(
                 }
                 continue;
             }
+            if valued && field_is_password(info) {
+                // N9: a password value must never bake as readable
+                // page text — keep it live and reported, even when
+                // a drawable appearance stream exists to bake.
+                kept_fields.insert(info.field_id);
+                kept_widgets.insert(widget_id);
+                if !report.unflattenable.contains(&info.name) {
+                    report.unflattenable.push(info.name.clone());
+                }
+                continue;
+            }
             if valued
-                && (field_is_password(info) || !field_value_is_winansi_representable(&doc, info))
+                && generated_appearance
+                && matches!(info.field_type, FieldType::Text | FieldType::Dropdown)
+                && !field_value_is_winansi_representable(&doc, info)
             {
-                // N9/N3: a password value must never bake as readable
-                // page text, and a value with no WinAnsi byte would
-                // bake as `?`s discarding the original — keep both
-                // live and reported instead, even when an appearance
-                // stream exists to bake.
+                // N3/N2 (0.4.8): a value with no WinAnsi byte would
+                // bake as `?`s discarding the original — but ONLY
+                // when this run generated the appearance through
+                // `winansi_bytes`. An existing appearance carries
+                // its own fonts and never passes through WinAnsi
+                // encoding, so a non-WinAnsi value behind a good
+                // existing /AP bakes fine; buttons draw no text and
+                // are never gated here either.
                 kept_fields.insert(info.field_id);
                 kept_widgets.insert(widget_id);
                 if !report.unflattenable.contains(&info.name) {
@@ -4386,7 +4686,7 @@ mod tests {
         );
         let out_bytes = std::fs::read(&out).expect("read output");
         assert!(
-            !out_bytes.windows(16).any(|w| w == b"XFAPACKETSECRET"),
+            !out_bytes.windows(15).any(|w| w == b"XFAPACKETSECRET"),
             "N10: XFA dataset left in the retained AcroForm"
         );
         let flat = Document::load(&out).expect("reload flattened");
@@ -4647,6 +4947,602 @@ mod tests {
             fields.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(),
             vec!["KeptChoice"],
             "P3: kept radio field must survive: {fields:?}"
+        );
+        let _ = std::fs::remove_file(&src);
+        let _ = std::fs::remove_file(&out);
+    }
+
+    // ---- 0.4.8 fix B (opus-review-047 §3/§4): N1–N6, N15, weak pins ----
+
+    fn all_stream_text(path: &Path) -> String {
+        let doc = Document::load(path).expect("reload scan");
+        let mut out = String::new();
+        for obj in doc.objects.values() {
+            if let Object::Stream(stream) = obj {
+                let bytes = stream
+                    .decompressed_content()
+                    .unwrap_or_else(|_| stream.content.clone());
+                out.push_str(&String::from_utf8_lossy(&bytes));
+                out.push('\n');
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn n1_crafted_inline_image_appearance_flattens_without_panic_048b() {
+        // N1: a visible widget whose /AP /N is a colour-space-less
+        // inline image (`BI … ID x EI`) must not panic flatten
+        // (lopdf unwraps the missing colour space on decode).
+        // Chosen semantics: an undecodable appearance is treated as
+        // drawable and baked as-is (the v0.4.6 behaviour), never a crash.
+        let (src, _id) = single_text_fixture(
+            "n1craftedbi",
+            "CraftedBI",
+            "Tx",
+            Object::string_literal(""),
+            Some(b"BI /W 1 /H 1 /BPC 8 ID x EI"),
+            (72.0, 620.0, 300.0, 640.0),
+            &[],
+        );
+        let out = temp_path("n1craftedbi-out");
+        let report =
+            fill_form_with_report(&src, &out, &BTreeMap::new(), true).expect("flatten crafted BI");
+        assert!(
+            report.unflattenable.is_empty() && report.hidden_skipped.is_empty(),
+            "N1: crafted BI field must flatten cleanly: {report:?}"
+        );
+        assert!(
+            list_fields(&out).expect("list").is_empty(),
+            "N1: crafted BI field must be flattened away"
+        );
+        let content = page_content_bytes(&out);
+        assert!(
+            String::from_utf8_lossy(&content).contains("RZPDELFlat"),
+            "N1: undecodable appearance must be baked as a Form XObject: {}",
+            String::from_utf8_lossy(&content)
+        );
+        let _ = std::fs::remove_file(&src);
+        let _ = std::fs::remove_file(&out);
+    }
+
+    #[test]
+    fn n2_non_winansi_value_with_good_appearance_is_flattened_048b() {
+        // Repro A: /V outside WinAnsi (東京) with a correct existing
+        // appearance (embedded-font text) must bake the appearance.
+        let (src, _id) = single_text_fixture(
+            "n2tokyoap",
+            "TokyoField",
+            "Tx",
+            encode_pdf_text("東京"),
+            Some(b"BT /Helv 12 Tf 4 6 Td (TokyoAP99) Tj ET\n"),
+            (72.0, 620.0, 300.0, 640.0),
+            &[],
+        );
+        let out = temp_path("n2tokyoap-out");
+        let report =
+            fill_form_with_report(&src, &out, &BTreeMap::new(), true).expect("flatten Tokyo AP");
+        assert!(
+            report.unflattenable.is_empty(),
+            "N2A: valued field with a good existing AP must flatten: {report:?}"
+        );
+        assert!(
+            list_fields(&out).expect("list").is_empty(),
+            "N2A: field must be flattened away"
+        );
+        assert!(
+            page_content_bytes(&out)
+                .windows(9)
+                .any(|w| w == b"TokyoAP99"),
+            "N2A: existing appearance text was not baked"
+        );
+        let _ = std::fs::remove_file(&src);
+        let _ = std::fs::remove_file(&out);
+
+        // Repro B: English text with a curly quote / em dash stored as
+        // PDFDocEncoding bytes 0x80–0x9F (0x8D/0x8E quotes, 0x84 dash),
+        // no /AP: must decode properly, re-encode to WinAnsi, generate
+        // and bake — not be refused as non-WinAnsi.
+        let (src, _id) = single_text_fixture(
+            "n2pdfdoc",
+            "PdfDocField",
+            "Tx",
+            Object::String(
+                vec![0x8D, b'H', b'i', 0x8E, 0x84],
+                lopdf::StringFormat::Literal,
+            ),
+            None,
+            (72.0, 620.0, 300.0, 640.0),
+            &[],
+        );
+        let out = temp_path("n2pdfdoc-out");
+        let report =
+            fill_form_with_report(&src, &out, &BTreeMap::new(), true).expect("flatten PDFDoc /V");
+        assert!(
+            report.unflattenable.is_empty(),
+            "N2B: PDFDoc-encoded value must flatten: {report:?}"
+        );
+        assert!(
+            list_fields(&out).expect("list").is_empty(),
+            "N2B: field must be flattened away"
+        );
+        let content = page_content_bytes(&out);
+        assert!(
+            content.windows(6).any(|w| w == b"\\223Hi"),
+            "N2B: curly quote must re-encode as WinAnsi 0x93 (\\223Hi): {}",
+            String::from_utf8_lossy(&content)
+        );
+        let _ = std::fs::remove_file(&src);
+        let _ = std::fs::remove_file(&out);
+
+        // Repro C: a checkbox whose export name is not WinAnsi draws no
+        // text; with a drawable /AP it must flatten like any button.
+        let mut doc = Document::with_version("1.7");
+        let content_id = crate::add_stream_object(
+            &mut doc,
+            Dictionary::new(),
+            b"BT /F1 11 Tf 72 700 Td (PageHead) Tj ET\n".to_vec(),
+        );
+        let export = "東京".as_bytes().to_vec();
+        let ap = ap_with_bbox_matrix(&mut doc, "BtnMark99", [0, 0, 20, 20], None);
+        let btn_id = merged_widget(
+            &mut doc,
+            "Btn",
+            "ExoticBtn",
+            Object::Name(export.clone()),
+            (72.0, 590.0, 92.0, 610.0),
+            &[("AS", Object::Name(export)), ("AP", ap)],
+        );
+        let src = finish_doc(
+            &mut doc,
+            "n2btnap",
+            vec![btn_id],
+            vec![btn_id],
+            content_id,
+            None,
+        );
+        let out = temp_path("n2btnap-out");
+        let report =
+            fill_form_with_report(&src, &out, &BTreeMap::new(), true).expect("flatten exotic btn");
+        assert!(
+            report.unflattenable.is_empty(),
+            "N2C: button with non-WinAnsi export + good AP must flatten: {report:?}"
+        );
+        assert!(
+            list_fields(&out).expect("list").is_empty(),
+            "N2C: button field must be flattened away"
+        );
+        assert!(
+            page_content_bytes(&out)
+                .windows(9)
+                .any(|w| w == b"BtnMark99"),
+            "N2C: button appearance was not baked"
+        );
+        let _ = std::fs::remove_file(&src);
+        let _ = std::fs::remove_file(&out);
+    }
+
+    #[test]
+    fn n3_decoration_only_appearance_for_valued_text_is_regenerated_048b() {
+        // N3: an appearance painting only decoration (fill rect, or an
+        // empty Tj) shows no value; for a VALUED text field it must be
+        // regenerated from /V instead of baking an empty box.
+        for (label, ap_bytes) in [
+            ("decor", &b"q 0.9 g 0 0 200 20 re f Q /Tx BMC EMC\n"[..]),
+            ("emptytj", &b"BT /Helv 12 Tf 4 6 Td () Tj ET\n"[..]),
+        ] {
+            let (src, _id) = single_text_fixture(
+                &format!("n3value{label}"),
+                "DecorField",
+                "Tx",
+                Object::string_literal("KeepMe99"),
+                Some(ap_bytes),
+                (72.0, 620.0, 300.0, 640.0),
+                &[],
+            );
+            let out = temp_path(&format!("n3value{label}-out"));
+            let report =
+                fill_form_with_report(&src, &out, &BTreeMap::new(), true).expect("flatten decor");
+            assert!(
+                report.unflattenable.is_empty(),
+                "N3 {label}: valued field must be regenerated, not kept: {report:?}"
+            );
+            assert!(
+                list_fields(&out).expect("list").is_empty(),
+                "N3 {label}: field must be flattened away"
+            );
+            assert!(
+                page_content_bytes(&out)
+                    .windows(8)
+                    .any(|w| w == b"KeepMe99"),
+                "N3 {label}: value lost behind a decoration-only AP"
+            );
+            let _ = std::fs::remove_file(&src);
+            let _ = std::fs::remove_file(&out);
+        }
+        // Rule stated in the PR body: decoration-only streams stay
+        // acceptable for UNVALUED widgets (nothing to show is lost).
+        let (src, _id) = single_text_fixture(
+            "n3unvalueddecor",
+            "EmptyDecor",
+            "Tx",
+            Object::string_literal(""),
+            Some(b"q 0.9 g 0 0 200 20 re f Q\n"),
+            (72.0, 620.0, 300.0, 640.0),
+            &[],
+        );
+        let out = temp_path("n3unvalueddecor-out");
+        let report =
+            fill_form_with_report(&src, &out, &BTreeMap::new(), true).expect("flatten unvalued");
+        assert!(
+            report.unflattenable.is_empty(),
+            "N3 unvalued: decoration-only AP must still bake: {report:?}"
+        );
+        assert!(
+            list_fields(&out).expect("list").is_empty(),
+            "N3 unvalued: field must be flattened away"
+        );
+        assert!(
+            String::from_utf8_lossy(&page_content_bytes(&out)).contains("RZPDELFlat"),
+            "N3 unvalued: decoration appearance must be baked"
+        );
+        let _ = std::fs::remove_file(&src);
+        let _ = std::fs::remove_file(&out);
+    }
+
+    #[test]
+    fn n4_empty_utf16_and_invisible_signature_are_not_valued_048b() {
+        // Repro A: /V <FEFF> (empty UTF-16BE) with no /AP shows nothing;
+        // it must not be kept + reported as valued.
+        let (src, _id) = single_text_fixture(
+            "n4emptyutf16",
+            "EmptyUtf16",
+            "Tx",
+            Object::String(vec![0xFE, 0xFF], lopdf::StringFormat::Hexadecimal),
+            None,
+            (72.0, 620.0, 300.0, 640.0),
+            &[],
+        );
+        let out = temp_path("n4emptyutf16-out");
+        let report =
+            fill_form_with_report(&src, &out, &BTreeMap::new(), true).expect("flatten <FEFF>");
+        assert!(
+            report.unflattenable.is_empty() && report.hidden_skipped.is_empty(),
+            "N4A: empty UTF-16 /V must not be reported: {report:?}"
+        );
+        assert!(
+            list_fields(&out).expect("list").is_empty(),
+            "N4A: empty-valued field must be flattened away"
+        );
+        let _ = std::fs::remove_file(&src);
+        let _ = std::fs::remove_file(&out);
+
+        // Repro B: an invisible signature field (/Rect all zero, /V a
+        // signature dictionary). Sig fields are excluded from the
+        // display-value test: the widget is detached (its zero rect
+        // can bake nothing) and never reported as unflattenable, so
+        // no signature survives in a retained /AcroForm.
+        let mut doc = Document::with_version("1.7");
+        let content_id = crate::add_stream_object(
+            &mut doc,
+            Dictionary::new(),
+            b"BT /F1 11 Tf 72 700 Td (PageHead) Tj ET\n".to_vec(),
+        );
+        let mut sig = Dictionary::new();
+        sig.set("Type", Object::Name(b"Sig".to_vec()));
+        sig.set("Filter", Object::Name(b"Adobe.PPKLS".to_vec()));
+        sig.set("ByteRange", Object::Array(vec![Object::Integer(0)]));
+        let sig_id = merged_widget(
+            &mut doc,
+            "Sig",
+            "SigField",
+            Object::Dictionary(sig),
+            (0.0, 0.0, 0.0, 0.0),
+            &[],
+        );
+        let ctrl_ap = ap_with_bbox_matrix(&mut doc, "Control99", [0, 0, 200, 20], None);
+        let ctrl_id = merged_widget(
+            &mut doc,
+            "Tx",
+            "Control",
+            Object::string_literal("Control99"),
+            (72.0, 580.0, 300.0, 600.0),
+            &[("AP", ctrl_ap)],
+        );
+        let src = finish_doc(
+            &mut doc,
+            "n4sig",
+            vec![sig_id, ctrl_id],
+            vec![sig_id, ctrl_id],
+            content_id,
+            None,
+        );
+        let out = temp_path("n4sig-out");
+        let report =
+            fill_form_with_report(&src, &out, &BTreeMap::new(), true).expect("flatten sig");
+        assert!(
+            report.unflattenable.is_empty(),
+            "N4B: invisible signature must not be reported unflattenable: {report:?}"
+        );
+        assert!(
+            list_fields(&out).expect("list").is_empty(),
+            "N4B: signature and control must both leave the field tree"
+        );
+        assert!(
+            page_content_bytes(&out)
+                .windows(9)
+                .any(|w| w == b"Control99"),
+            "N4B control: sibling was not baked (flatten did not run)"
+        );
+        let _ = std::fs::remove_file(&src);
+        let _ = std::fs::remove_file(&out);
+    }
+
+    #[test]
+    fn n5_need_appearances_exempts_multiline_comb_and_clears_empty_048b() {
+        // Repro A1: multi-line VALUE (newline) whose correct multi-line
+        // /AP must not be force-regenerated into one clipped line.
+        let (src, _id) = single_text_fixture(
+            "n5multilineval",
+            "MultiLineVal",
+            "Tx",
+            Object::string_literal("LineOne99\nLineTwo99"),
+            Some(b"BT /Helv 12 Tf 4 30 Td (LineOne99) Tj ET BT /Helv 12 Tf 4 10 Td (LineTwo99) Tj ET\n"),
+            (72.0, 620.0, 300.0, 640.0),
+            &[],
+        );
+        set_acroform_entries(&src, &[("NeedAppearances", Object::Boolean(true))]);
+        let out = temp_path("n5multilineval-out");
+        let report =
+            fill_form_with_report(&src, &out, &BTreeMap::new(), true).expect("flatten multiline");
+        assert!(report.unflattenable.is_empty(), "N5A1: {report:?}");
+        let all = all_stream_text(&out);
+        assert!(
+            all.contains("(LineOne99)") && all.contains("(LineTwo99)"),
+            "N5A1: original multi-line AP must be kept: {all}"
+        );
+        assert!(
+            !all.contains("(LineOne99 LineTwo99)"),
+            "N5A1: newline must not be flattened into one regenerated line: {all}"
+        );
+        let _ = std::fs::remove_file(&src);
+        let _ = std::fs::remove_file(&out);
+
+        // Repro A2: multiline FLAG (Ff bit 13 = 4096) exempts a good AP
+        // even when the current value is single-line.
+        let (src, _id) = single_text_fixture(
+            "n5multilineflag",
+            "MultiLineFlag",
+            "Tx",
+            Object::string_literal("Alpha99"),
+            Some(b"BT /Helv 12 Tf 4 6 Td (OrigAlpha99) Tj ET\n"),
+            (72.0, 620.0, 300.0, 640.0),
+            &[("Ff", Object::Integer(4096))],
+        );
+        set_acroform_entries(&src, &[("NeedAppearances", Object::Boolean(true))]);
+        let out = temp_path("n5multilineflag-out");
+        let report =
+            fill_form_with_report(&src, &out, &BTreeMap::new(), true).expect("flatten ml flag");
+        assert!(report.unflattenable.is_empty(), "N5A2: {report:?}");
+        let all = all_stream_text(&out);
+        assert!(
+            all.contains("(OrigAlpha99)"),
+            "N5A2: multiline field's good AP must be kept under /NeedAppearances: {all}"
+        );
+        assert!(
+            !all.contains("(Alpha99)"),
+            "N5A2: appearance must not be regenerated for a multiline field: {all}"
+        );
+        let _ = std::fs::remove_file(&src);
+        let _ = std::fs::remove_file(&out);
+
+        // Repro A3: comb FLAG (Ff bit 25 = 1<<24) exempts a good AP.
+        let (src, _id) = single_text_fixture(
+            "n5combflag",
+            "CombFlag",
+            "Tx",
+            Object::string_literal("ABC12399"),
+            Some(b"BT /Helv 12 Tf 4 6 Td (A B C 1 2 3 9 9) Tj ET\n"),
+            (72.0, 620.0, 300.0, 640.0),
+            &[("Ff", Object::Integer(1 << 24))],
+        );
+        set_acroform_entries(&src, &[("NeedAppearances", Object::Boolean(true))]);
+        let out = temp_path("n5combflag-out");
+        let report =
+            fill_form_with_report(&src, &out, &BTreeMap::new(), true).expect("flatten comb");
+        assert!(report.unflattenable.is_empty(), "N5A3: {report:?}");
+        let all = all_stream_text(&out);
+        assert!(
+            all.contains("(A B C 1 2 3 9 9)"),
+            "N5A3: comb field's spaced AP must be kept under /NeedAppearances: {all}"
+        );
+        assert!(
+            !all.contains("(ABC12399)"),
+            "N5A3: appearance must not be regenerated unspaced for a comb field: {all}"
+        );
+        let _ = std::fs::remove_file(&src);
+        let _ = std::fs::remove_file(&out);
+
+        // Repro B: /V () with a stale /AP drawing OLD, under
+        // /NeedAppearances: "draw nothing" — the stale text must not bake.
+        let (src, _id) = single_text_fixture(
+            "n5emptystale",
+            "EmptyStale",
+            "Tx",
+            Object::string_literal(""),
+            Some(b"BT /Helv 12 Tf 4 6 Td (OLDStale99) Tj ET\n"),
+            (72.0, 620.0, 300.0, 640.0),
+            &[],
+        );
+        set_acroform_entries(&src, &[("NeedAppearances", Object::Boolean(true))]);
+        let out = temp_path("n5emptystale-out");
+        let report =
+            fill_form_with_report(&src, &out, &BTreeMap::new(), true).expect("flatten empty");
+        assert!(
+            report.unflattenable.is_empty(),
+            "N5B: empty value must not be reported: {report:?}"
+        );
+        assert!(
+            list_fields(&out).expect("list").is_empty(),
+            "N5B: empty-valued field must be flattened away"
+        );
+        assert!(
+            !all_stream_text(&out).contains("OLDStale99"),
+            "N5B: stale appearance baked despite empty /V under /NeedAppearances"
+        );
+        let _ = std::fs::remove_file(&src);
+        let _ = std::fs::remove_file(&out);
+    }
+
+    #[test]
+    fn n6_indirect_filter_appearance_is_baked_048b() {
+        // N6: an appearance whose /Filter is an INDIRECT reference
+        // (12 0 R) must be resolved before judging whether it paints;
+        // the (pushbutton) widget must bake its Form XObject, not be
+        // detached silently. Both Flate and ASCIIHex variants.
+        for (label, filter_name) in [
+            ("flate", &b"FlateDecode"[..]),
+            ("asciihex", &b"ASCIIHexDecode"[..]),
+        ] {
+            let mut doc = Document::with_version("1.7");
+            let content_id = crate::add_stream_object(
+                &mut doc,
+                Dictionary::new(),
+                b"BT /F1 11 Tf 72 700 Td (PageHead) Tj ET\n".to_vec(),
+            );
+            let filter_id = doc.add_object(Object::Name(filter_name.to_vec()));
+            // The ASCIIHex plain is chosen so its hex coding parses
+            // (lopdf lenient decode) as the single non-painting
+            // operator `A`: judged from raw bytes it looks drawless,
+            // only the resolved decode shows the `re f` painting.
+            let plain: &[u8] = if filter_name == b"FlateDecode" {
+                b"BT /Helv 12 Tf 4 6 Td (Caption99) Tj ET\n"
+            } else {
+                b"%\n0 0 200 20 re f\n"
+            };
+            let coded: Vec<u8> = if filter_name == b"FlateDecode" {
+                // Really compress (lopdf's Stream::compress no-ops
+                // when the saving is under its 19-byte margin).
+                use std::io::Write;
+                let mut encoder =
+                    flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::best());
+                encoder.write_all(plain).expect("compress AP fixture");
+                encoder.finish().expect("finish AP fixture")
+            } else {
+                let mut hex: Vec<u8> = plain
+                    .iter()
+                    .flat_map(|b| format!("{b:02X}").into_bytes())
+                    .collect();
+                hex.push(b'>');
+                hex
+            };
+            let mut ap_dict = Dictionary::new();
+            ap_dict.set("Filter", Object::Reference(filter_id));
+            let ap_id = doc.add_object(Object::Stream(lopdf::Stream::new(ap_dict, coded)));
+            let mut ap = Dictionary::new();
+            ap.set("N", Object::Reference(ap_id));
+            let widget_id = merged_widget(
+                &mut doc,
+                "Btn",
+                "Pushy",
+                Object::Name(b"Off".to_vec()),
+                (72.0, 620.0, 300.0, 640.0),
+                &[
+                    ("Ff", Object::Integer(1 << 16)),
+                    ("AP", Object::Dictionary(ap)),
+                ],
+            );
+            let src = finish_doc(
+                &mut doc,
+                &format!("n6indirect{label}"),
+                vec![widget_id],
+                vec![widget_id],
+                content_id,
+                None,
+            );
+            let out = temp_path(&format!("n6indirect{label}-out"));
+            let report = fill_form_with_report(&src, &out, &BTreeMap::new(), true)
+                .expect("flatten indirect-filter AP");
+            assert!(report.unflattenable.is_empty(), "N6 {label}: {report:?}");
+            assert!(
+                list_fields(&out).expect("list").is_empty(),
+                "N6 {label}: pushbutton field must be flattened away"
+            );
+            let page = String::from_utf8_lossy(&page_content_bytes(&out)).into_owned();
+            assert!(
+                page.contains("/RZPDELFlat1 Do"),
+                "N6 {label}: indirect-filter appearance must be baked, not detached: {page}"
+            );
+            let _ = std::fs::remove_file(&src);
+            let _ = std::fs::remove_file(&out);
+        }
+    }
+
+    #[test]
+    fn n15_clean_field_tree_with_self_kids_terminates_048b() {
+        // N15: field X with /Kids [X X] plus a kept sibling reached
+        // exponential recursion pre-fix (depth cap only, no visited
+        // set). This test hangs pre-fix; post-fix it returns at once
+        // with each id kept exactly once.
+        let mut doc = Document::with_version("1.7");
+        let x_id = doc.add_object(Object::Dictionary(Dictionary::new()));
+        let y_id = doc.add_object(Object::Dictionary(Dictionary::new()));
+        if let Ok(Object::Dictionary(dict)) = doc.get_object_mut(x_id) {
+            dict.set(
+                "Kids",
+                Object::Array(vec![Object::Reference(x_id), Object::Reference(x_id)]),
+            );
+        }
+        let kept = clean_field_tree(
+            &mut doc,
+            vec![x_id, y_id],
+            &HashSet::new(),
+            &HashSet::new(),
+            0,
+            &mut HashSet::new(),
+        );
+        assert_eq!(
+            kept,
+            vec![x_id, y_id],
+            "N15: cyclic /Kids must terminate, each kept field once"
+        );
+    }
+
+    #[test]
+    fn n9_password_with_drawable_ap_is_still_kept_048b() {
+        // Both-sides pin (§4): a password field WITH a drawable /AP is
+        // still kept + reported (never baked), even though its
+        // appearance could be drawn.
+        let (src, _id) = single_text_fixture(
+            "n9pwdrawable",
+            "PwDrawable",
+            "Tx",
+            Object::string_literal("Secret99"),
+            Some(b"BT /Helv 12 Tf 4 6 Td (Secret99) Tj ET\n"),
+            (72.0, 620.0, 300.0, 640.0),
+            &[("Ff", Object::Integer(8192))],
+        );
+        let out = temp_path("n9pwdrawable-out");
+        let report =
+            fill_form_with_report(&src, &out, &BTreeMap::new(), true).expect("flatten password");
+        assert_eq!(
+            report.unflattenable,
+            vec!["PwDrawable".to_string()],
+            "N9 drawable-AP: password must be kept + reported: {report:?}"
+        );
+        assert_eq!(
+            list_fields(&out)
+                .expect("list kept")
+                .iter()
+                .map(|f| f.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["PwDrawable"],
+            "N9 drawable-AP: password field must survive live"
+        );
+        let page = String::from_utf8_lossy(&page_content_bytes(&out)).into_owned();
+        assert!(
+            !page.contains("RZPDELFlat"),
+            "N9 drawable-AP: password appearance must not be baked onto the page: {page}"
         );
         let _ = std::fs::remove_file(&src);
         let _ = std::fs::remove_file(&out);
