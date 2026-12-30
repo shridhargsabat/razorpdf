@@ -12,13 +12,16 @@ All notable changes to razorpdf are documented here. The format follows
   dangling `/Contents`, or EI-at-EOF and whitespace-prefixed glyph
   masks): that resource context keeps its `/XObject`s instead, while
   parser panics and byte-budget exhaustion still return typed
-  errors. Tiling patterns and ExtGState soft-mask groups are now
-  visited as resource contexts during pruning, so a removed page's
-  `/XObject`s do not leak through them and a resource-less pattern
-  keeps the page `/XObject`s it draws. The walk inflates
+  errors. Tiling patterns and ExtGState soft-mask groups are
+  visited as resource contexts during pruning when an `scn`/`SCN`
+  or `gs` operator paints or selects them (completed in 0.4.8), so
+  a removed page's `/XObject`s do not leak through a drawn pattern
+  or selected soft mask and a resource-less pattern keeps the page
+  `/XObject`s it draws. The walk inflates
   FlateDecode/ASCII85Decode streams only up to a 64 MiB byte budget
-  shared across page content, forms, appearances and glyphs;
-  `LZWDecode` chains still decode whole via lopdf and are
+  shared across page content, forms, appearances and glyphs, with
+  page content charged once rather than twice (completed in
+  0.4.8); `LZWDecode` chains still decode whole via lopdf and are
   size-checked afterwards.
 - Edit-operation saves are buffered (`BufWriter`) with the flush
   checked, so a failed flush surfaces as an error instead of a
@@ -26,26 +29,40 @@ All notable changes to razorpdf are documented here. The format follows
 - `merge` compares form field names against earlier inputs only, so
   duplicate field roots within a single input keep their shared
   name (one rename per input+root when it collides with an earlier
-  input), and conflicting later `/DR` entries are kept under fresh
-  keys instead of dropped.
+  input), and conflicting later `/DR` entries are kept in the merged
+  dictionary under fresh keys instead of dropped (identical entries
+  are kept once from 0.4.8; appearance `/DA` references are not
+  rewritten to the fresh keys).
 - `flatten` completes the remaining shapes of the 0.4.6 contract: an
   appearance stream with no painting operator is treated as empty
-  and regenerated where safe, and `/NeedAppearances` forces
-  regeneration even of a drawable stale appearance. A scalar `/V`
+  and regenerated where safe (for a valued text/dropdown field, an
+  appearance that only paints decoration is likewise regenerated,
+  from 0.4.8), and `/NeedAppearances` forces regeneration even of
+  a drawable stale appearance — except a multiline/comb field
+  whose value-showing appearance is kept, and an empty value,
+  which regenerates as draw-nothing (from 0.4.8). A scalar `/V`
   with a character that has no WinAnsiEncoding byte is never baked
-  as `?`, any non-empty array/stream `/V` counts as valued, and
-  password fields are kept live and reported in `unflattenable`
-  rather than baked as clear text (no asterisks are synthesised);
+  as `?` when this run generates the appearance (an existing
+  drawable appearance is baked as-is whatever the value's
+  encoding, from 0.4.8), any non-empty array/stream `/V` counts
+  as valued, and password fields are kept live and reported in
+  `unflattenable` rather than baked as clear text (no asterisks
+  are synthesised);
   when `/Fields` is rewritten for the survivors, `/XFA` and
   `/SigFlags` are dropped and `/CO` is filtered to survivors.
+  An appearance stream that cannot be decoded counts as drawable
+  and is baked as-is (from 0.4.8).
   Indirect `/Kids` are resolved, radio export matching is
   exact-case first, and appearance generation no longer invents
   `/AS /Off` for widgets that had no `/AS`.
-- `replace_text` measures base-14 fonts from full 256-entry
-  WinAnsi-keyed AFM width tables, taken by glyph name through the
+- `replace_text` measures base-14 fonts from full 256-entry AFM
+  width tables — WinAnsi-keyed for the text faces, and from
+  Symbol/ZapfDingbats' own built-in-encoding tables for those
+  faces (completed in 0.4.8) — taken by glyph name through the
   font's actual `/Encoding` (explicit StandardEncoding,
   `/Differences`, WinAnsi/PDFDocEncoding; a missing `/Encoding`
-  defaults to WinAnsi), so codes above 126 use their named glyph
+  uses the face's built-in encoding, StandardEncoding for the
+  text faces, from 0.4.8), so codes above 126 use their named glyph
   widths instead of a flat fallback. Page and Form XObject streams
   are decoded through a guarded decode there and in core extraction
   (page content and Form XObjects): ordinary failures keep the
@@ -80,20 +97,20 @@ All notable changes to razorpdf are documented here. The format follows
 ### Fixed
 
 - `flatten` no longer silently drops a valued field whose appearance
-  stream is empty or draws nothing: an empty or drawless `/AP` (or
-  any appearance when `/NeedAppearances` is true) is treated as
-  missing and regenerated where safe (text/dropdown from `/V`,
-  checked buttons from `/AS`/`/V`), while an empty `/Off` stream
-  stays untouched. A valued visible widget that still cannot be
-  drawn or baked (degenerate rect, no page, unregenerable state, a
-  value with no WinAnsiEncoding byte, an array/stream `/V` with no
-  regenerable appearance, or a password field, which is never baked
-  as readable text) is kept as a live field with the AcroForm
-  retained for survivors only (`/XFA` and `/SigFlags` dropped, `/CO`
-  filtered to survivors), and reported in the new
-  `FillFormReport::unflattenable`. Widget-less value-only fields
+  stream is empty: an empty `/AP` is treated as missing and
+  regenerated where safe (text/dropdown from `/V`, checked buttons
+  from `/AS`/`/V`), while an empty `/Off` stream stays untouched. A
+  valued visible widget that still cannot be drawn (degenerate rect,
+  no page/widget, or unregenerable state) is kept as a live field
+  with the AcroForm retained for survivors only, and reported in the
+  new `FillFormReport::unflattenable`. Widget-less value-only fields
   keep the existing contract of being removed with the AcroForm on
-  flatten.
+  flatten. (Drawless appearance streams, `/NeedAppearances`
+  regeneration, values with no WinAnsiEncoding byte, array/stream
+  `/V` values, password fields and scrubbing `/XFA`/`/SigFlags`/`/CO`
+  when the AcroForm is retained were only completed in 0.4.7;
+  decoration-only appearances, the generated-appearance scope of
+  the WinAnsi gate and undecodable-appearance handling in 0.4.8.)
 - `unflattenable` is now exposed beside `hidden_skipped` in the CLI,
   MCP and Python fill reports (additive).
 
@@ -108,13 +125,11 @@ All notable changes to razorpdf are documented here. The format follows
   resource context that draws them. (Other shared resource
   categories, such as `/Pattern`, are still not pruned.)
 - `split` joins a page's multiple `/Contents` streams before parsing
-  them and resolves an indirect `/Filter`, so multi-stream pages no
-  longer fail to parse at the stream boundary; ordinary decode
-  failures or dangling references elsewhere in the pruning walk keep
-  that context's `/XObject`s instead of aborting the split (parser
-  panics and byte-budget exhaustion still return typed errors).
-  Type-3 font `/CharProcs` used by kept pages are kept as
-  page-context resources.
+  them and resolves an indirect `/Filter`, so multi-stream pages
+  split into valid PDFs instead of failing to parse; Type-3 font
+  `/CharProcs` used by kept pages are kept as page-context resources.
+  (Ordinary decode failures or dangling references elsewhere in the
+  pruning walk aborting the split were only fixed in 0.4.7.)
 - `replace_text` measures base-14 fonts without `/Widths` from
   per-face AFM width tables, honours horizontal scaling (`Tz`), and
   restores `Tc`/`Tw` text state at `Q` so character/word spacing set
@@ -132,12 +147,12 @@ All notable changes to razorpdf are documented here. The format follows
 - Content-expansion budgets now charge collected bytes as well as
   visits: repeated `/Contents` references in `split` and cyclic or
   over-budget target `/Contents` when stamping return the typed
-  `ContentExpansionTooLarge` error instead of expanding repeated
-  references without bound or silently succeeding. (A single stream
-  is still decompressed before it is charged when stamping, and
-  `LZWDecode` chains in the split walk are decoded whole and
-  size-checked afterwards, so the charge bounds repeated expansion
-  rather than one stream's inflation.)
+  `ContentExpansionTooLarge` error instead of expanding without
+  bound or silently succeeding. (The split walk's bounded
+  FlateDecode/ASCII85Decode inflation under one shared 64 MiB
+  budget was completed in 0.4.7, with page content single-charged
+  in 0.4.8; `LZWDecode` chains in that walk still decode whole via
+  lopdf and are size-checked afterwards.)
 - Crafted inline-image bytes that make the underlying parser panic
   during content decoding in `stamp`, `watermark`, `flatten` or
   `split` now surface as a typed parse error instead of crashing.
@@ -164,7 +179,10 @@ All notable changes to razorpdf are documented here. The format follows
 - `redraw_page` drops the replaced page's `/Thumb` and `/PieceInfo`
   entries, detaches structure-tree entries (including `/ActualText`)
   for the redrawn page, and transforms annotation `/QuadPoints` on
-  rotated pages along with their rectangles.
+  rotated pages along with their rectangles. (Stripping ancestor
+  structure elements' text keys — `/ActualText`, `/Alt`, `/E`, `/T` —
+  for a subtree belonging to the redrawn page was only completed in
+  0.4.8.)
 - CI requires poppler (`pdftoppm`) in both the CI and release
   workflows, so the redraw wire test fails rather than skips when it
   is missing; the Python binding tests cover the editing
