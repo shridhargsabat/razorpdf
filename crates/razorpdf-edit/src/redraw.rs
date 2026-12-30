@@ -792,6 +792,19 @@ fn dict_pg_is(dict: &Dictionary, page_id: lopdf::ObjectId) -> bool {
     dict.get(b"Pg").and_then(Object::as_reference).ok() == Some(page_id)
 }
 
+/// Effective tie to the redrawn page: an entry with its own `/Pg`
+/// is tied only when that `/Pg` is the redrawn page; an entry with
+/// no `/Pg` inherits the tie from its enclosing element
+/// (`on_page`). An element naming another page stays untied even
+/// under a tied parent.
+fn dict_pg_tied(dict: &Dictionary, page_id: lopdf::ObjectId, on_page: bool) -> bool {
+    if dict.get(b"Pg").is_ok() {
+        dict_pg_is(dict, page_id)
+    } else {
+        on_page
+    }
+}
+
 /// Whether `dict` is a marked-content reference (MCR): `/Type /MCR`,
 /// or an `/McID`-bearing dictionary with no kids of its own.
 fn dict_is_mcr(dict: &Dictionary) -> bool {
@@ -818,21 +831,25 @@ fn set_object_dict(doc: &mut lopdf::Document, id: lopdf::ObjectId, dict: Diction
 }
 
 /// Detach one structure element dictionary tied to the redrawn page:
-/// drop its `/Pg` and `/ActualText`, and rewrite its `/K` through
-/// [`detach_k_entry`] (marked content for the old page drops out).
+/// drop its `/Pg`, `/ActualText`, `/Alt` and `/E`, and rewrite its
+/// `/K` through [`detach_k_entry`] (marked content for the old page
+/// drops out). The tie is effective: own `/Pg` naming the page, or
+/// no `/Pg` under a tied enclosing element (`on_page`).
 /// Returns the rewritten dictionary. Elements not tied to the page
 /// keep `/Pg`/`/ActualText`; their `/K` is still walked so a nested
 /// MCR naming the redrawn page drops out.
+#[allow(clippy::too_many_arguments)]
 fn detach_struct_elem_dict(
     doc: &mut lopdf::Document,
     dict: &Dictionary,
     page_id: lopdf::ObjectId,
+    on_page: bool,
     visited: &mut HashSet<lopdf::ObjectId>,
     detached: &mut HashSet<lopdf::ObjectId>,
     budget: &mut usize,
     depth: usize,
 ) -> Dictionary {
-    let tied = dict_pg_is(dict, page_id);
+    let tied = dict_pg_tied(dict, page_id, on_page);
     let mut dict = dict.clone();
     let new_k = dict
         .get(b"K")
@@ -841,6 +858,8 @@ fn detach_struct_elem_dict(
     if tied {
         let _ = dict.remove(b"Pg");
         let _ = dict.remove(b"ActualText");
+        let _ = dict.remove(b"Alt");
+        let _ = dict.remove(b"E");
     }
     match new_k {
         Some(k) => dict.set("K", k),
@@ -906,7 +925,7 @@ fn detach_k_entry(
             }
         }
         Object::Dictionary(dict) => {
-            let tied = on_page || dict_pg_is(dict, page_id);
+            let tied = dict_pg_tied(dict, page_id, on_page);
             if dict_is_mcr(dict) {
                 if tied {
                     return None;
@@ -918,6 +937,7 @@ fn detach_k_entry(
                     doc,
                     dict,
                     page_id,
+                    on_page,
                     visited,
                     detached,
                     budget,
@@ -945,11 +965,12 @@ fn detach_k_entry(
                 return Some(entry.clone());
             };
             if dict_is_struct_elem(&dict) {
-                let tied = dict_pg_is(&dict, page_id);
+                let tied = dict_pg_tied(&dict, page_id, on_page);
                 let dict = detach_struct_elem_dict(
                     doc,
                     &dict,
                     page_id,
+                    on_page,
                     visited,
                     detached,
                     budget,
@@ -961,7 +982,7 @@ fn detach_k_entry(
                 set_object_dict(doc, *id, dict);
                 return Some(entry.clone());
             }
-            let tied = on_page || dict_pg_is(&dict, page_id);
+            let tied = dict_pg_tied(&dict, page_id, on_page);
             if dict_is_mcr(&dict) {
                 if tied {
                     return None;
@@ -1056,13 +1077,15 @@ fn value_refs_detached(value: &Object, detached: &HashSet<lopdf::ObjectId>) -> b
 
 /// N17: detach structure-tree entries pointing at the redrawn page's
 /// replaced content. Walking the tree from `/StructTreeRoot`, every
-/// element whose `/Pg` is the redrawn page loses `/Pg` and
-/// `/ActualText` and drops its marked-content `/K` entries (bare
-/// MCIDs and MCRs for that page); MCRs naming the page anywhere in
-/// the tree drop out of their parent `/K`; and the `/ParentTree`
-/// pairs referencing detached elements are removed. Untied elements
-/// (and the tree shape itself) are preserved. Everything dropped
-/// here becomes unreachable and is removed by the caller's prune.
+/// element tied to the redrawn page (its own `/Pg` is the page, or
+/// it has no `/Pg` under a tied enclosing element) loses `/Pg`,
+/// `/ActualText`, `/Alt` and `/E` and drops its marked-content `/K`
+/// entries (bare MCIDs and MCRs for that page); MCRs naming the page
+/// anywhere in the tree drop out of their parent `/K`; and the
+/// `/ParentTree` pairs referencing detached elements are removed.
+/// Untied elements (and the tree shape itself) are preserved.
+/// Everything dropped here becomes unreachable and is removed by
+/// the caller's prune.
 fn detach_structure_for_page(doc: &mut lopdf::Document, page_id: lopdf::ObjectId) {
     let catalog_id = doc.trailer.get(b"Root").and_then(Object::as_reference).ok();
     let Some(catalog_id) = catalog_id else {
@@ -2711,6 +2734,34 @@ mod tests {
         child.set("K", Object::Integer(2));
         let child_id = doc.add_object(Object::Dictionary(child));
 
+        // No-/Pg child under the tied parent: inherits the tie from
+        // its enclosing element, so its /ActualText, bare MCID and
+        // nested no-/Pg MCR must all detach on redraw.
+        let mut nopg_mcr = Dictionary::new();
+        nopg_mcr.set("Type", Object::Name(b"MCR".to_vec()));
+        nopg_mcr.set("McID", Object::Integer(6));
+        nopg_mcr.set("ActualText", actual(b"OLDNOPGMCR"));
+        let mut nopg_child = Dictionary::new();
+        nopg_child.set("Type", Object::Name(b"StructElem".to_vec()));
+        nopg_child.set("ActualText", actual(b"OLDNOPGACTUAL"));
+        nopg_child.set(
+            "K",
+            Object::Array(vec![Object::Integer(5), Object::Dictionary(nopg_mcr)]),
+        );
+        let nopg_child_id = doc.add_object(Object::Dictionary(nopg_child));
+
+        // Sibling whose /Pg names another page: stays untied even
+        // under the tied parent (control).
+        let mut other_page = Dictionary::new();
+        other_page.set("Type", Object::Name(b"Page".to_vec()));
+        let other_page_id = doc.add_object(Object::Dictionary(other_page));
+        let mut other_pg_child = Dictionary::new();
+        other_pg_child.set("Type", Object::Name(b"StructElem".to_vec()));
+        other_pg_child.set("Pg", Object::Reference(other_page_id));
+        other_pg_child.set("ActualText", actual(b"KEPTOTHERPG"));
+        other_pg_child.set("K", Object::Integer(9));
+        let other_pg_child_id = doc.add_object(Object::Dictionary(other_pg_child));
+
         let mut mcr = Dictionary::new();
         mcr.set("Type", Object::Name(b"MCR".to_vec()));
         mcr.set("Pg", Object::Reference(page_id));
@@ -2722,6 +2773,8 @@ mod tests {
         tied.set("Type", Object::Name(b"StructElem".to_vec()));
         tied.set("Pg", Object::Reference(page_id));
         tied.set("ActualText", actual(b"OLDSTRUCTACTUAL"));
+        tied.set("Alt", actual(b"OLDSTRUCTALT"));
+        tied.set("E", actual(b"OLDEXPANSIONTEXT"));
         let mut direct_mcr = Dictionary::new();
         direct_mcr.set("Type", Object::Name(b"MCR".to_vec()));
         direct_mcr.set("Pg", Object::Reference(page_id));
@@ -2734,6 +2787,8 @@ mod tests {
                 Object::Dictionary(direct_mcr),
                 Object::Reference(mcr_id),
                 Object::Reference(child_id),
+                Object::Reference(nopg_child_id),
+                Object::Reference(other_pg_child_id),
             ]),
         );
         let tied_id = doc.add_object(Object::Dictionary(tied));
@@ -2741,6 +2796,7 @@ mod tests {
         let mut kept = Dictionary::new();
         kept.set("Type", Object::Name(b"StructElem".to_vec()));
         kept.set("ActualText", actual(b"KEPTSTRUCTACTUAL"));
+        kept.set("Alt", actual(b"KEPTSTRUCTALT"));
         kept.set("K", Object::Integer(7));
         let kept_id = doc.add_object(Object::Dictionary(kept));
 
@@ -2800,22 +2856,41 @@ mod tests {
         server.join().expect("server thread");
 
         let out_bytes = std::fs::read(&out).expect("read output");
-        for marker in [
+        let surviving: Vec<&str> = [
             &b"OLDSTRUCTACTUAL"[..],
             b"OLDMCRACTUAL",
             b"OLDINDIRECTACTUAL",
             b"OLDCHILDACTUAL",
-        ] {
-            assert!(
-                !out_bytes.windows(marker.len()).any(|w| w == marker),
-                "old structure text {marker:?} must not survive redraw"
-            );
-        }
+            b"OLDSTRUCTALT",
+            b"OLDEXPANSIONTEXT",
+            b"OLDNOPGACTUAL",
+            b"OLDNOPGMCR",
+        ]
+        .iter()
+        .filter(|marker| out_bytes.windows(marker.len()).any(|w| w == **marker))
+        .map(|marker| std::str::from_utf8(marker).expect("marker is ascii"))
+        .collect();
+        assert!(
+            surviving.is_empty(),
+            "old structure texts must not survive redraw, survived: {surviving:?}"
+        );
         assert!(
             out_bytes
                 .windows(b"KEPTSTRUCTACTUAL".len())
                 .any(|w| w == b"KEPTSTRUCTACTUAL"),
             "untied structure element must survive redraw"
+        );
+        assert!(
+            out_bytes
+                .windows(b"KEPTSTRUCTALT".len())
+                .any(|w| w == b"KEPTSTRUCTALT"),
+            "untied element /Alt must survive redraw (control)"
+        );
+        assert!(
+            out_bytes
+                .windows(b"KEPTOTHERPG".len())
+                .any(|w| w == b"KEPTOTHERPG"),
+            "sibling tied to another page must survive redraw (control)"
         );
 
         let doc = lopdf::Document::load(&out).expect("load output");
@@ -2836,6 +2911,14 @@ mod tests {
         assert!(
             tied.get(b"ActualText").is_err(),
             "tied element must lose /ActualText: {tied:?}"
+        );
+        assert!(
+            tied.get(b"Alt").is_err(),
+            "tied element must lose /Alt: {tied:?}"
+        );
+        assert!(
+            tied.get(b"E").is_err(),
+            "tied element must lose /E: {tied:?}"
         );
         let tied_k = match tied.get(b"K") {
             Ok(Object::Array(items)) => items.clone(),
@@ -2860,6 +2943,42 @@ mod tests {
                     )
             }),
             "tied child element must survive detached (structure kept, content gone): {tied_k:?}"
+        );
+        // The no-/Pg child inherits the tie: two detached StructElem
+        // children (own-/Pg child + no-/Pg child), /K fully dropped
+        // on the latter (bare MCID and nested no-/Pg MCR gone).
+        let detached_children: Vec<_> = tied_k
+            .iter()
+            .filter_map(|item| crate::resolve_dict(&doc, item))
+            .filter(|d| {
+                d.get(b"ActualText").is_err()
+                    && matches!(
+                        d.get(b"Type").cloned().ok(),
+                        Some(Object::Name(ref n)) if n == b"StructElem"
+                    )
+            })
+            .collect();
+        assert_eq!(
+            detached_children.len(),
+            2,
+            "own-/Pg child and inherited no-/Pg child must both detach: {tied_k:?}"
+        );
+        // The /Pg=other-page sibling stays untied under the tied parent.
+        let other_pg = tied_k
+            .iter()
+            .filter_map(|item| crate::resolve_dict(&doc, item))
+            .find(|d| d.get(b"ActualText").is_ok())
+            .expect("other-page sibling must survive with its ActualText");
+        let other_k = match other_pg.get(b"K") {
+            Ok(Object::Array(items)) => items.clone(),
+            Ok(other) => vec![other.clone()],
+            Err(_) => Vec::new(),
+        };
+        assert!(
+            other_k
+                .iter()
+                .any(|item| matches!(item, Object::Integer(9))),
+            "other-page sibling keeps its bare MCID: {other_k:?}"
         );
         let kept = crate::resolve_dict(&doc, &root_k[1]).expect("kept elem dict");
         assert!(
