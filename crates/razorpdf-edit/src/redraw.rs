@@ -1048,6 +1048,7 @@ fn set_object_dict(doc: &mut lopdf::Document, id: lopdf::ObjectId, dict: Diction
 /// - the MCR-based tie (a direct MCR child naming the page, N6)
 ///   never drops children by itself; it only joins `pg_tied` in
 ///   stripping this element's text keys.
+///
 /// Text keys (`/ActualText`, `/Alt`, `/E`, `/T`) strip when the
 /// element is tied by either route OR when its whole subtree is
 /// redrawn-page content (0.4.8 N10); `/Pg` strips only on the
