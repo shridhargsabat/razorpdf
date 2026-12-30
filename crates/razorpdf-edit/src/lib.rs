@@ -31,14 +31,19 @@
 //!   would produce a file anyone can open).
 //! - `merge` combines the AcroForm `/Fields` of every input into the
 //!   output catalog's `/AcroForm` (other AcroForm keys: first input wins,
-//!   `/DR` font entries are merged without overriding earlier ones), so
-//!   fields from later inputs stay listed and fillable. If two inputs
-//!   carry a field with the same root name, the first occurrence is kept
-//!   and the later one is dropped with a warning in
-//!   [`MergeReport::warnings`] instead of silently.
+//!   `/DR` sub-dictionaries such as `/Font` are unioned, and
+//!   `/XFA`/`/SigFlags` are dropped), so fields from later inputs stay
+//!   listed and fillable. If two inputs carry a field with the same root
+//!   name, the later root is renamed (`name_2`, ...) with a warning in
+//!   [`MergeReport::warnings`] instead of silently dropping its fields.
 //! - Every save goes through a temp file in the output's directory,
 //!   renamed over the target only on success, so a failed write never
-//!   truncates the input even when output aliases input.
+//!   truncates the input even when output aliases input. The rename
+//!   lands on the symlink-resolved target (a symlink at the output path
+//!   survives and its target is replaced), the existing file's mode is
+//!   carried onto the replacement, the temp file is created exclusively
+//!   (`create_new`, never following a planted link), and non-regular
+//!   targets (devices, pipes) are written directly with no rename.
 //! - Passwords are never included in errors returned by this crate.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -211,9 +216,10 @@ pub struct MergeReport {
     pub input_page_counts: Vec<usize>,
     /// Whether one outline entry per input was added.
     pub bookmarks: bool,
-    /// Non-fatal merge deviations, e.g. a duplicate form-field name from
-    /// a later input that was dropped (first occurrence kept) instead of
-    /// silently. Empty for a clean merge.
+    /// Non-fatal merge deviations, e.g. a duplicate form-field root name
+    /// from a later input that was renamed so both fields stay fillable
+    /// instead of silently dropping the later one. Empty for a clean
+    /// merge.
     pub warnings: Vec<String>,
 }
 
@@ -337,6 +343,69 @@ fn validate_degrees(degrees: i32) -> Result<i32, EditError> {
     }
 }
 
+/// Whether `password` becomes empty under lopdf's SASLprep
+/// normalisation (`stringprep::saslprep`, encryption Algorithm 2.A):
+/// every character is one stringprep maps to nothing (RFC 3454 table
+/// B.1 — U+00AD, U+200B, U+FEFF, variation selectors, ...). Such a
+/// password (e.g. only U+200B or only U+00AD) passes a raw `is_empty`
+/// check yet normalises to an empty string, producing a PDF anyone can
+/// open. This crate cannot depend on `stringprep` directly, so the B.1
+/// set is matched here; characters outside it survive mapping (possibly
+/// transliterated, e.g. non-ASCII spaces to `' '`), so an all-B.1
+/// password is exactly the normalised-empty shape.
+fn password_empty_after_normalisation(password: &str) -> bool {
+    !password.is_empty()
+        && password.chars().all(|c| {
+            matches!(
+                c,
+                '\u{00AD}'
+                    | '\u{034F}'
+                    | '\u{1806}'
+                    | '\u{180B}'
+                    | '\u{180C}'
+                    | '\u{180D}'
+                    | '\u{200B}'
+                    | '\u{200C}'
+                    | '\u{200D}'
+                    | '\u{2060}'
+                    | '\u{FE00}'
+                    | '\u{FE01}'
+                    | '\u{FE02}'
+                    | '\u{FE03}'
+                    | '\u{FE04}'
+                    | '\u{FE05}'
+                    | '\u{FE06}'
+                    | '\u{FE07}'
+                    | '\u{FE08}'
+                    | '\u{FE09}'
+                    | '\u{FE0A}'
+                    | '\u{FE0B}'
+                    | '\u{FE0C}'
+                    | '\u{FE0D}'
+                    | '\u{FE0E}'
+                    | '\u{FE0F}'
+                    | '\u{FEFF}'
+            )
+        })
+}
+
+/// Reject an empty (raw or after-normalisation) password of the given
+/// kind (`"user"`/`"owner"`); the password itself is never named.
+fn validate_password_nonempty(kind: &str, password: &str, path: &Path) -> Result<(), EditError> {
+    if password.is_empty() || password_empty_after_normalisation(password) {
+        return Err(EditError::Encrypt {
+            path: path.to_path_buf(),
+            reason: format!(
+                "{kind} password must not be empty (an empty {kind} password \
+                 produces a PDF anyone can open, including one that is empty \
+                 only after SASLprep normalisation); provide a non-empty \
+                 {kind} password"
+            ),
+        });
+    }
+    Ok(())
+}
+
 /// Reject a password longer than [`MAX_PASSWORD_BYTES`] bytes. The limit is
 /// in UTF-8 bytes (`str::len`), not chars; the password itself is never
 /// named in the error.
@@ -406,41 +475,212 @@ fn atomic_temp_path(out: &Path) -> PathBuf {
     dir.join(format!(".{stem}.tmp-{}-{n}", std::process::id()))
 }
 
-/// Save `doc` to `out` atomically: serialize to a temp file in the same
-/// directory and rename it over `out` only after the write succeeds, so a
-/// failed write (or a failed rename, e.g. `out` is a directory) never
-/// truncates the previous file at `out` — which matters when `out`
-/// aliases the input. The temp file is removed on any failure.
-pub(crate) fn save(doc: &mut Document, out: &Path) -> Result<(), EditError> {
-    save_with(doc, out, |doc, tmp| match doc.save(tmp) {
-        Ok(_file) => Ok(()),
-        Err(e) => Err(EditError::Write {
-            path: tmp.to_path_buf(),
-            source: e,
+/// How a save to `out` must proceed (N7): the *resolved* target path
+/// (symlinks followed, so the rename lands on the link's target and the
+/// link itself survives), the existing target's permissions (copied onto
+/// the temp file so a save never widens them), and whether the target is
+/// non-regular (char device, pipe, `/dev/stdout`, a directory, ...) and
+/// must be written directly instead of via temp+rename — renaming over a
+/// device link would replace the link with a regular file.
+struct SaveTarget {
+    resolved: PathBuf,
+    permissions: Option<std::fs::Permissions>,
+    direct: bool,
+}
+
+fn resolve_save_target(out: &Path) -> SaveTarget {
+    match std::fs::metadata(out) {
+        Ok(meta) => SaveTarget {
+            resolved: std::fs::canonicalize(out).unwrap_or_else(|_| out.to_path_buf()),
+            direct: !meta.file_type().is_file(),
+            permissions: if meta.file_type().is_file() {
+                Some(meta.permissions())
+            } else {
+                None
+            },
+        },
+        Err(_) => {
+            // Missing target, or a dangling symlink: follow the link
+            // chain by hand so a dangling link's (not yet existing)
+            // target is the file created/replaced, not the link.
+            let is_link = std::fs::symlink_metadata(out)
+                .map(|m| m.file_type().is_symlink())
+                .unwrap_or(false);
+            if is_link {
+                let resolved = resolve_symlink_chain(out);
+                return match std::fs::metadata(&resolved) {
+                    Ok(meta) => SaveTarget {
+                        resolved: std::fs::canonicalize(&resolved).unwrap_or(resolved),
+                        direct: !meta.file_type().is_file(),
+                        permissions: if meta.file_type().is_file() {
+                            Some(meta.permissions())
+                        } else {
+                            None
+                        },
+                    },
+                    Err(_) => SaveTarget {
+                        resolved,
+                        permissions: None,
+                        direct: false,
+                    },
+                };
+            }
+            SaveTarget {
+                resolved: out.to_path_buf(),
+                permissions: None,
+                direct: false,
+            }
+        }
+    }
+}
+
+/// Follow a symlink chain (including a dangling final target) by hand,
+/// bounded so a symlink loop terminates. Returns the last path reached.
+fn resolve_symlink_chain(out: &Path) -> PathBuf {
+    let mut current = out.to_path_buf();
+    for _ in 0..40 {
+        if let Ok(canon) = std::fs::canonicalize(&current) {
+            return canon;
+        }
+        let Ok(link) = std::fs::read_link(&current) else {
+            return current;
+        };
+        current = if link.is_absolute() {
+            link
+        } else {
+            match current.parent() {
+                Some(parent) => parent.join(link),
+                None => link,
+            }
+        };
+    }
+    current
+}
+
+/// Create the atomic-save temp file for `target` with `create_new`
+/// (no-follow), trying a bounded number of fresh pid+counter names so a
+/// planted file/symlink at a predicted name fails closed instead of
+/// being followed (N7, the D21 pattern from redraw). The existing
+/// target's permissions are copied onto the temp before the rename.
+fn create_atomic_temp(target: &SaveTarget) -> Result<(PathBuf, std::fs::File), EditError> {
+    let mut last_error: Option<std::io::Error> = None;
+    for _ in 0..16 {
+        let tmp = atomic_temp_path(&target.resolved);
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+        {
+            Ok(file) => {
+                if let Some(perms) = &target.permissions {
+                    if let Err(e) = std::fs::set_permissions(&tmp, perms.clone()) {
+                        let _ = std::fs::remove_file(&tmp);
+                        return Err(EditError::Write {
+                            path: target.resolved.clone(),
+                            source: e,
+                        });
+                    }
+                }
+                return Ok((tmp, file));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                last_error = Some(e);
+            }
+            Err(e) => {
+                return Err(EditError::Write {
+                    path: target.resolved.clone(),
+                    source: e,
+                });
+            }
+        }
+    }
+    Err(EditError::Write {
+        path: target.resolved.clone(),
+        source: last_error.unwrap_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                "unique temp name exhausted (16 create_new attempts)",
+            )
         }),
     })
+}
+
+/// Save `doc` to `out` atomically: serialize to a temp file in the same
+/// directory and rename it over the target only after the write succeeds,
+/// so a failed write (or a failed rename, e.g. `out` is a directory)
+/// never truncates the previous file at `out` — which matters when `out`
+/// aliases the input. The temp file is removed on any failure.
+///
+/// The output path keeps its pre-atomic-save meaning (N7): a symlink at
+/// `out` is followed and its target replaced (the link survives), an
+/// existing file's permissions are carried onto the replacement, and a
+/// non-regular target (`/dev/stdout`, a pipe, a char device) is written
+/// directly with no temp file and no rename.
+pub(crate) fn save(doc: &mut Document, out: &Path) -> Result<(), EditError> {
+    let target = resolve_save_target(out);
+    if target.direct {
+        let mut file = std::fs::File::create(&target.resolved).map_err(|e| EditError::Write {
+            path: out.to_path_buf(),
+            source: e,
+        })?;
+        return doc.save_to(&mut file).map_err(|e| EditError::Write {
+            path: out.to_path_buf(),
+            source: e,
+        });
+    }
+    let (tmp, mut file) = create_atomic_temp(&target).map_err(|e| match e {
+        EditError::Write { source, .. } => EditError::Write {
+            path: out.to_path_buf(),
+            source,
+        },
+        other => other,
+    })?;
+    if let Err(e) = doc.save_to(&mut file) {
+        drop(file);
+        let _ = std::fs::remove_file(&tmp);
+        return Err(EditError::Write {
+            path: out.to_path_buf(),
+            source: e,
+        });
+    }
+    drop(file);
+    if let Err(e) = std::fs::rename(&tmp, &target.resolved) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(EditError::Write {
+            path: out.to_path_buf(),
+            source: e,
+        });
+    }
+    Ok(())
 }
 
 /// [`save`] with an injectable serializer; the seam lets tests prove the
 /// failure path leaves the original bytes intact and cleans up the temp
 /// file (root bypasses directory permissions, so an unwritable-target
 /// fixture cannot be relied on here).
+#[cfg(test)]
 fn save_with<F>(doc: &mut Document, out: &Path, write: F) -> Result<(), EditError>
 where
     F: FnOnce(&mut Document, &Path) -> Result<(), EditError>,
 {
-    let tmp = atomic_temp_path(out);
+    let target = resolve_save_target(out);
+    let remap = |e: EditError| match e {
+        EditError::Write { source, .. } => EditError::Write {
+            path: out.to_path_buf(),
+            source,
+        },
+        other => other,
+    };
+    if target.direct {
+        return write(doc, &target.resolved).map_err(remap);
+    }
+    let (tmp, file) = create_atomic_temp(&target).map_err(remap)?;
+    drop(file);
     if let Err(e) = write(doc, &tmp) {
         let _ = std::fs::remove_file(&tmp);
-        return Err(match e {
-            EditError::Write { source, .. } => EditError::Write {
-                path: out.to_path_buf(),
-                source,
-            },
-            other => other,
-        });
+        return Err(remap(e));
     }
-    if let Err(e) = std::fs::rename(&tmp, out) {
+    if let Err(e) = std::fs::rename(&tmp, &target.resolved) {
         let _ = std::fs::remove_file(&tmp);
         return Err(EditError::Write {
             path: out.to_path_buf(),
@@ -721,13 +961,69 @@ fn acroform_fields(target: &Document, acro: &Dictionary) -> Vec<Object> {
     }
 }
 
-/// Merge every input's AcroForm into the output catalog (D28): `/Fields`
-/// entries are concatenated in input order, other keys keep the first
-/// input's value, and `/DR` default-resource entries are merged without
-/// overriding earlier ones. A later field whose root name duplicates an
-/// earlier field's is dropped with an entry in `warnings` (filling by
-/// name would otherwise be ambiguous) rather than silently. When no
-/// input carried an AcroForm the catalog is left untouched.
+/// Set the root `/T` of a copied `/Fields` entry to `new_name` (N9):
+/// indirect entries are mutated in the target document, direct
+/// dictionary entries in the clone being merged. Returns the entry to
+/// store in the merged `/Fields`.
+fn rename_field_root(target: &mut Document, field: Object, new_name: &str) -> Object {
+    match field {
+        Object::Reference(id) => {
+            if let Ok(Object::Dictionary(dict)) = target.get_object_mut(id) {
+                dict.set("T", encode_pdf_text(new_name));
+            }
+            Object::Reference(id)
+        }
+        Object::Dictionary(mut dict) => {
+            dict.set("T", encode_pdf_text(new_name));
+            Object::Dictionary(dict)
+        }
+        other => other,
+    }
+}
+
+/// Union one input's `/DR` dictionary into the accumulated merge (N9):
+/// entries absent so far are taken whole; when both sides hold a
+/// dictionary for a category (`/Font`, `/Encoding`, ...), the
+/// sub-dictionaries are unioned with the first entry per key winning —
+/// merging by category alone discarded a later input's whole `/Font`.
+fn merge_dr_dict(target: &Document, entry: &mut Dictionary, dr_dict: &Dictionary) {
+    for (dr_key, dr_value) in dr_dict.iter() {
+        match entry.get(dr_key.as_slice()).cloned() {
+            Err(_) => {
+                entry.set(dr_key.clone(), dr_value.clone());
+            }
+            Ok(existing) => {
+                let (Some(existing_dict), Some(new_dict)) = (
+                    resolve_dict(target, &existing),
+                    resolve_dict(target, dr_value),
+                ) else {
+                    continue;
+                };
+                let mut union = existing_dict;
+                for (sub_key, sub_value) in new_dict.iter() {
+                    if union.get(sub_key.as_slice()).is_err() {
+                        union.set(sub_key.clone(), sub_value.clone());
+                    }
+                }
+                entry.set(dr_key.clone(), Object::Dictionary(union));
+            }
+        }
+    }
+}
+
+/// Merge every input's AcroForm into the output catalog (D28, N9):
+/// `/Fields` entries are concatenated in input order, other keys keep the
+/// first input's value, and `/DR` default resources are merged one level
+/// deeper (the `/Font`, `/Encoding`, ... sub-dictionaries are unioned,
+/// first entry per key wins). `/XFA` and `/SigFlags` are dropped: they
+/// describe the original documents' hybrid/signature setup, not the
+/// merged one, so adopting a later input's would misdescribe every
+/// other input's fields. A later field whose root name duplicates an
+/// earlier field's is *renamed* (`name`, `name_2`, ...) with an entry in
+/// `warnings` rather than dropped — merging two filled copies of one
+/// form, or two forms sharing `topmostSubform[0]`, keeps both field sets
+/// fillable under distinct qualified names. When no input carried an
+/// AcroForm the catalog is left untouched.
 fn merge_acroforms(
     target: &mut Document,
     catalog_id: ObjectId,
@@ -741,17 +1037,34 @@ fn merge_acroforms(
     let mut seen_names: HashSet<String> = HashSet::new();
     for (src_path, acro) in acroforms {
         for field in acroform_fields(target, acro) {
-            if let Some(name) = field_root_name(target, &field) {
-                if !seen_names.insert(name.clone()) {
+            match field_root_name(target, &field) {
+                Some(name) if seen_names.contains(&name) => {
+                    // Rename the colliding root in the copied target
+                    // object (or the direct dict clone) and keep the
+                    // field: its children qualify under the new root.
+                    let mut suffix = 2usize;
+                    let new_name = loop {
+                        let candidate = format!("{name}_{suffix}");
+                        if !seen_names.contains(&candidate) {
+                            break candidate;
+                        }
+                        suffix += 1;
+                    };
                     warnings.push(format!(
-                        "duplicate form field '{name}' from {} dropped; \
-                         the first occurrence is kept",
+                        "duplicate form field '{name}' from {} renamed to \
+                         '{new_name}' so both fields stay fillable",
                         src_path.display()
                     ));
-                    continue;
+                    seen_names.insert(new_name.clone());
+                    let renamed = rename_field_root(target, field, &new_name);
+                    merged_fields.push(renamed);
                 }
+                Some(name) => {
+                    seen_names.insert(name);
+                    merged_fields.push(field);
+                }
+                None => merged_fields.push(field),
             }
-            merged_fields.push(field);
         }
     }
 
@@ -759,25 +1072,16 @@ fn merge_acroforms(
     let mut merged_dr: Option<Dictionary> = None;
     for (_, acro) in acroforms {
         for (key, value) in acro.iter() {
-            if key.as_slice() == b"Fields" {
+            if key.as_slice() == b"Fields"
+                || key.as_slice() == b"XFA"
+                || key.as_slice() == b"SigFlags"
+            {
                 continue;
             }
             if key.as_slice() == b"DR" {
-                let dr_dict = match value {
-                    Object::Dictionary(dict) => Some(dict.clone()),
-                    Object::Reference(id) => match target.get_object(*id) {
-                        Ok(Object::Dictionary(dict)) => Some(dict.clone()),
-                        _ => None,
-                    },
-                    _ => None,
-                };
-                if let Some(dr_dict) = dr_dict {
+                if let Some(dr_dict) = resolve_dict(target, value) {
                     let entry = merged_dr.get_or_insert_with(Dictionary::new);
-                    for (dr_key, dr_value) in dr_dict.iter() {
-                        if entry.get(dr_key.as_slice()).is_err() {
-                            entry.set(dr_key.clone(), dr_value.clone());
-                        }
-                    }
+                    merge_dr_dict(target, entry, &dr_dict);
                 }
                 continue;
             }
@@ -3110,50 +3414,45 @@ pub(crate) fn page_box(doc: &Document, page_id: ObjectId) -> [f64; 4] {
     [0.0, 0.0, 612.0, 792.0]
 }
 
-fn resolve_box_value(doc: &Document, value: &Object) -> Result<[f64; 4], ()> {
-    let resolved;
-    let array = match value {
-        Object::Reference(id) => {
-            resolved = doc.get_object(*id).map_err(|_| ())?;
-            match resolved {
-                Object::Array(items) => items,
-                _ => return Err(()),
-            }
+/// Follow a chain of indirect references (bounded, so a
+/// self-referential chain terminates) to the underlying object —
+/// mirroring core's `resolve_chain` in `lopdf_fallback.rs`.
+fn resolve_object_chain<'a>(doc: &'a Document, mut obj: &'a Object) -> Option<&'a Object> {
+    for _ in 0..=8 {
+        match obj {
+            Object::Reference(id) => obj = doc.get_object(*id).ok()?,
+            other => return Some(other),
         }
-        Object::Array(items) => items,
-        _ => return Err(()),
+    }
+    None
+}
+
+/// The 4-number array behind a box/`/Rect` value, resolving indirect
+/// references for both the array itself and each element (N11: core
+/// resolves `[0 0 6 0 R 7 0 R]`, so the edit crate must too, or it falls
+/// back to Letter and every baseline shifts).
+fn box_numbers(doc: &Document, value: &Object) -> Option<[f64; 4]> {
+    let Object::Array(items) = resolve_object_chain(doc, value)? else {
+        return None;
     };
-    if array.len() != 4 {
-        return Err(());
+    if items.len() != 4 {
+        return None;
     }
     let mut out = [0.0f64; 4];
-    for (i, item) in array.iter().enumerate() {
-        out[i] = f64::from(item.as_float().map_err(|_| ())?);
+    for (slot, item) in out.iter_mut().zip(items.iter()) {
+        let resolved = resolve_object_chain(doc, item)?;
+        *slot = f64::from(resolved.as_float().ok()?);
     }
-    Ok(out)
+    Some(out)
+}
+
+fn resolve_box_value(doc: &Document, value: &Object) -> Result<[f64; 4], ()> {
+    box_numbers(doc, value).ok_or(())
 }
 
 /// Read a `/Rect`-style 4-number array object (resolved) as floats.
 pub(crate) fn rect_from_object(doc: &Document, obj: &Object) -> Option<[f64; 4]> {
-    let resolved;
-    let array = match obj {
-        Object::Reference(id) => {
-            resolved = doc.get_object(*id).ok()?;
-            match resolved {
-                Object::Array(items) => items,
-                _ => return None,
-            }
-        }
-        Object::Array(items) => items,
-        _ => return None,
-    };
-    if array.len() != 4 {
-        return None;
-    }
-    let mut out = [0.0f64; 4];
-    for (i, item) in array.iter().enumerate() {
-        out[i] = f64::from(item.as_float().ok()?);
-    }
+    let out = box_numbers(doc, obj)?;
     // A Rect is two opposite corners in any order (N8): normalise so
     // reversed corners (`[300 640 72 620]`) yield positive width/height
     // instead of being dropped by callers' `w <= 0` guards.
@@ -3217,30 +3516,17 @@ fn random_key_with(
 /// output is written, naming the limit but never the password. An empty
 /// *user* or *owner* password is likewise rejected before any output is
 /// written: it would produce a PDF anyone can open without a password.
+/// That includes a password that is non-empty raw but empty after
+/// lopdf's SASLprep normalisation (e.g. only invisible characters such
+/// as U+200B or U+00AD).
 pub fn encrypt(
     input: &Path,
     out: &Path,
     user_password: &str,
     owner_password: &str,
 ) -> Result<(), EditError> {
-    if user_password.is_empty() {
-        return Err(EditError::Encrypt {
-            path: input.to_path_buf(),
-            reason: "user password must not be empty (an empty user password \
-                     produces a PDF anyone can open); provide a non-empty \
-                     user password"
-                .to_string(),
-        });
-    }
-    if owner_password.is_empty() {
-        return Err(EditError::Encrypt {
-            path: input.to_path_buf(),
-            reason: "owner password must not be empty (an empty owner password \
-                     produces a PDF anyone can open); provide a non-empty \
-                     owner password"
-                .to_string(),
-        });
-    }
+    validate_password_nonempty("user", user_password, input)?;
+    validate_password_nonempty("owner", owner_password, input)?;
     validate_password_length("user", user_password, input)?;
     validate_password_length("owner", owner_password, input)?;
     let mut doc = load_document(input)?;
@@ -7162,6 +7448,463 @@ mod tests {
         );
         let _ = std::fs::remove_file(&src_ok);
         let _ = std::fs::remove_file(&out_ok);
+        let _ = std::fs::remove_file(&src);
+    }
+
+    // ---- 0.4.5 fix G (N7 atomic save, N9 merge forms, N11 indirect
+    // MediaBox elements, N13 normalised-empty passwords) ----
+
+    #[cfg(unix)]
+    fn n7_load_doc() -> (PathBuf, Document) {
+        let src = write_pdf(
+            "n7-src",
+            &razorpdf_core::test_fixtures::single_col_clean_pdf(),
+        );
+        let doc = Document::load(&src).expect("load n7 src");
+        (src, doc)
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn n7_symlink_target_preserved_and_updated() {
+        let (src, mut doc) = n7_load_doc();
+        let target = temp_path("n7-target");
+        std::fs::write(&target, b"ORIGINALTARGET").expect("write target");
+        let link = temp_path("n7-link");
+        let _ = std::fs::remove_file(&link);
+        std::os::unix::fs::symlink(&target, &link).expect("symlink");
+        save(&mut doc, &link).expect("N7: save through symlink");
+        assert!(
+            std::fs::symlink_metadata(&link)
+                .expect("link meta")
+                .file_type()
+                .is_symlink(),
+            "N7: rename must not replace the symlink itself"
+        );
+        let bytes = std::fs::read(&target).expect("read target");
+        assert!(
+            bytes.starts_with(b"%PDF-"),
+            "N7: symlink target must hold the new PDF, got {} bytes",
+            bytes.len()
+        );
+        let reloaded = Document::load(&target).expect("reload target");
+        assert_eq!(reloaded.get_pages().len(), 1);
+        let _ = std::fs::remove_file(&link);
+        let _ = std::fs::remove_file(&target);
+        let _ = std::fs::remove_file(&src);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn n7_nonregular_target_written_directly_not_replaced() {
+        use std::os::unix::fs::FileTypeExt;
+        let (src, mut doc) = n7_load_doc();
+        let link = temp_path("n7-devlink");
+        let _ = std::fs::remove_file(&link);
+        std::os::unix::fs::symlink("/dev/null", &link).expect("symlink to /dev/null");
+        save(&mut doc, &link).expect("N7: direct write to char device must succeed");
+        assert!(
+            std::fs::symlink_metadata(&link)
+                .expect("link meta")
+                .file_type()
+                .is_symlink(),
+            "N7: device symlink must not be replaced by a regular file"
+        );
+        assert_eq!(
+            std::fs::read_link(&link).expect("read link"),
+            PathBuf::from("/dev/null")
+        );
+        assert!(
+            std::fs::metadata("/dev/null")
+                .expect("devnull meta")
+                .file_type()
+                .is_char_device(),
+            "N7: /dev/null must remain a char device"
+        );
+        let _ = std::fs::remove_file(&link);
+        let _ = std::fs::remove_file(&src);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn n7_existing_mode_preserved() {
+        use std::os::unix::fs::PermissionsExt;
+        let (src, mut doc) = n7_load_doc();
+        let out = temp_path("n7-mode");
+        std::fs::write(&out, b"OLDDATA").expect("write out");
+        std::fs::set_permissions(&out, std::fs::Permissions::from_mode(0o600)).expect("chmod 0600");
+        save(&mut doc, &out).expect("N7: save over 0600 file");
+        let mode = std::fs::metadata(&out)
+            .expect("out meta")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600, "N7: existing 0600 mode must be preserved");
+        let _ = std::fs::remove_file(&out);
+        let _ = std::fs::remove_file(&src);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn n7_temp_create_new_does_not_follow_planted_symlink() {
+        let (src, mut doc) = n7_load_doc();
+        let tag = format!(
+            "razorpdf-edit-n7tmp-{}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        );
+        let dir = std::env::temp_dir().join(tag);
+        std::fs::create_dir(&dir).expect("create n7 dir");
+        let out = dir.join("out.pdf");
+        let victim = dir.join("victim.txt");
+        std::fs::write(&victim, b"VICTIMUNCHANGED").expect("write victim");
+        // Plant symlinks at the next few predicted temp names.
+        let start = SAVE_TMP_COUNTER.load(Ordering::Relaxed);
+        for n in start..start + 4 {
+            let planted = dir.join(format!(".out.pdf.tmp-{}-{n}", std::process::id()));
+            let _ = std::fs::remove_file(&planted);
+            std::os::unix::fs::symlink(&victim, &planted).expect("plant symlink");
+        }
+        save(&mut doc, &out).expect("N7: save must skip planted temp names");
+        assert_eq!(
+            std::fs::read(&victim).expect("read victim"),
+            b"VICTIMUNCHANGED",
+            "N7: planted temp symlink must never be followed"
+        );
+        assert!(
+            out.is_file()
+                && !std::fs::symlink_metadata(&out)
+                    .expect("out meta")
+                    .file_type()
+                    .is_symlink(),
+            "N7: output must be a regular file"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_file(&src);
+    }
+
+    fn n9_form_pdf(
+        tag: &str,
+        root_name: &str,
+        child: &str,
+        value: &str,
+        dr_font_names: &[&str],
+        extra_acro: &[(String, Object)],
+        xfa: bool,
+    ) -> PathBuf {
+        let mut doc = Document::with_version("1.7");
+        let font_id = minimal_font(&mut doc);
+        let root_id = pages_root(&mut doc);
+        let page_id = text_page(&mut doc, font_id, root_id, "PageN9");
+        // Parent field (root) with one child widget field.
+        let mut root_fld = Dictionary::new();
+        root_fld.set("T", Object::string_literal(root_name));
+        let root_field_id = doc.add_object(Object::Dictionary(root_fld));
+        // Child field carries /T + /V; its own kid is the widget.
+        let mut child_fld = Dictionary::new();
+        child_fld.set("FT", Object::Name(b"Tx".to_vec()));
+        child_fld.set("T", Object::string_literal(child));
+        child_fld.set("V", Object::string_literal(value));
+        child_fld.set("Parent", Object::Reference(root_field_id));
+        let child_id = doc.add_object(Object::Dictionary(child_fld));
+        let mut kid = Dictionary::new();
+        kid.set("Type", Object::Name(b"Annot".to_vec()));
+        kid.set("Subtype", Object::Name(b"Widget".to_vec()));
+        kid.set("P", Object::Reference(page_id));
+        kid.set("Parent", Object::Reference(child_id));
+        kid.set(
+            "Rect",
+            Object::Array(vec![
+                Object::Integer(72),
+                Object::Integer(600),
+                Object::Integer(300),
+                Object::Integer(620),
+            ]),
+        );
+        let kid_id = doc.add_object(Object::Dictionary(kid));
+        if let Ok(Object::Dictionary(childd)) = doc.get_object_mut(child_id) {
+            childd.set("Kids", Object::Array(vec![Object::Reference(kid_id)]));
+        }
+        if let Ok(Object::Dictionary(root)) = doc.get_object_mut(root_field_id) {
+            root.set("Kids", Object::Array(vec![Object::Reference(child_id)]));
+        }
+        if let Ok(page_dict) = doc.get_dictionary_mut(page_id) {
+            page_dict.set("Annots", Object::Array(vec![Object::Reference(kid_id)]));
+        }
+        let mut acro = Dictionary::new();
+        acro.set(
+            "Fields",
+            Object::Array(vec![Object::Reference(root_field_id)]),
+        );
+        if !dr_font_names.is_empty() {
+            let mut fonts = Dictionary::new();
+            for name in dr_font_names {
+                let fid = minimal_font(&mut doc);
+                fonts.set(*name, Object::Reference(fid));
+            }
+            let mut dr = Dictionary::new();
+            dr.set("Font", Object::Dictionary(fonts));
+            acro.set("DR", Object::Dictionary(dr));
+        }
+        for (key, value) in extra_acro {
+            acro.set(key.as_str(), value.clone());
+        }
+        if xfa {
+            let xfa_id = add_stream_object(
+                &mut doc,
+                Dictionary::new(),
+                b"<datasets>XFAXFA</datasets>".to_vec(),
+            );
+            acro.set(
+                "XFA",
+                Object::Array(vec![
+                    Object::string_literal("datasets"),
+                    Object::Reference(xfa_id),
+                ]),
+            );
+        }
+        let acro_id = doc.add_object(Object::Dictionary(acro));
+        finish_doc(
+            &mut doc,
+            root_id,
+            &[page_id],
+            &[("AcroForm", Object::Reference(acro_id))],
+            tag,
+        )
+    }
+
+    #[test]
+    fn n9_same_root_different_children_both_kept() {
+        let a = n9_form_pdf("n9a", "form1", "Alpha", "VALA", &[], &[], false);
+        let b = n9_form_pdf("n9b", "form1", "Beta", "VALB", &[], &[], false);
+        let out = temp_path("n9-out");
+        let report = merge(&[a.clone(), b.clone()], &out, false).expect("merge");
+        assert_eq!(report.page_count, 2);
+        assert_eq!(
+            report.warnings.len(),
+            1,
+            "N9: colliding root must warn once: {:?}",
+            report.warnings
+        );
+        assert!(
+            report.warnings[0].contains("form1"),
+            "N9: warning must name the root: {:?}",
+            report.warnings
+        );
+        let fields = list_fields(&out).expect("list merged");
+        let names: Vec<String> = fields.iter().map(|f| f.name.clone()).collect();
+        assert!(
+            names.iter().any(|n| n == "form1.Alpha"),
+            "N9: first root's child kept: {names:?}"
+        );
+        let second = names
+            .iter()
+            .find(|n| n.contains("Beta"))
+            .expect("N9: second input's child must not be dropped");
+        assert_ne!(
+            second, "form1.Beta",
+            "N9: colliding root renamed: {names:?}"
+        );
+        assert!(
+            report.warnings[0].contains(second.split('.').next().unwrap()),
+            "N9: warning must name the renamed root {second:?}: {:?}",
+            report.warnings
+        );
+        let values: std::collections::BTreeMap<&str, Option<&str>> = fields
+            .iter()
+            .map(|f| (f.name.as_str(), f.value.as_deref()))
+            .collect();
+        assert_eq!(values.get("form1.Alpha").copied().flatten(), Some("VALA"));
+        assert_eq!(values.get(second.as_str()).copied().flatten(), Some("VALB"));
+        for p in [&a, &b, &out] {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+
+    #[test]
+    fn n9_two_filled_copies_of_one_form_both_fillable() {
+        let a = n9_form_pdf("n9fa", "form1", "Name", "FIRSTV", &[], &[], false);
+        let b = n9_form_pdf("n9fb", "form1", "Name", "SECONDV", &[], &[], false);
+        let out = temp_path("n9f-out");
+        merge(&[a.clone(), b.clone()], &out, false).expect("merge filled copies");
+        let fields = list_fields(&out).expect("list");
+        let names: Vec<String> = fields.iter().map(|f| f.name.clone()).collect();
+        assert_eq!(names.len(), 2, "N9: both copies' fields listed: {names:?}");
+        let mut values = std::collections::BTreeMap::new();
+        for (i, name) in names.iter().enumerate() {
+            values.insert(name.clone(), FieldValue::Text(format!("FILL{i}")));
+        }
+        let filled = temp_path("n9f-filled");
+        fill_form(&out, &filled, &values, false).expect("N9: both fields fillable");
+        let after = list_fields(&filled).expect("list filled");
+        for (i, name) in names.iter().enumerate() {
+            let f = after
+                .iter()
+                .find(|f| &f.name == name)
+                .expect("field survives fill");
+            assert_eq!(f.value.as_deref(), Some(format!("FILL{i}").as_str()));
+        }
+        for p in [&a, &b, &out, &filled] {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+
+    #[test]
+    fn n9_dr_fonts_unioned_and_xfa_sigflags_dropped() {
+        let b_extra = vec![("SigFlags".to_string(), Object::Integer(3))];
+        let a = n9_form_pdf("n9dra", "formA", "Alpha", "VA", &["Helv"], &[], false);
+        let b = n9_form_pdf(
+            "n9drb",
+            "formB",
+            "Beta",
+            "VB",
+            &["Cour", "Helv"],
+            &b_extra,
+            true,
+        );
+        let out = temp_path("n9dr-out");
+        merge(&[a.clone(), b.clone()], &out, false).expect("merge");
+        let doc = Document::load(&out).expect("reload merged");
+        let catalog = doc.catalog().expect("catalog");
+        let acro_id = catalog
+            .get(b"AcroForm")
+            .expect("AcroForm")
+            .clone()
+            .as_reference()
+            .expect("indirect AcroForm");
+        let acro = doc.get_dictionary(acro_id).expect("acro dict").clone();
+        assert!(
+            acro.get(b"XFA").is_err(),
+            "N9: merged AcroForm must carry no /XFA"
+        );
+        assert!(
+            acro.get(b"SigFlags").is_err(),
+            "N9: merged AcroForm must carry no /SigFlags"
+        );
+        let dr = match acro.get(b"DR").expect("DR") {
+            Object::Dictionary(d) => d.clone(),
+            Object::Reference(id) => doc.get_dictionary(*id).expect("DR dict").clone(),
+            other => panic!("N9: DR must be a dict, got {other:?}"),
+        };
+        let fonts = match dr.get(b"Font").expect("DR /Font") {
+            Object::Dictionary(d) => d.clone(),
+            Object::Reference(id) => doc.get_dictionary(*id).expect("Font dict").clone(),
+            other => panic!("N9: DR /Font must be a dict, got {other:?}"),
+        };
+        assert!(
+            fonts.get(b"Helv").is_ok(),
+            "N9: first input's Helv font must stay in /DR"
+        );
+        assert!(
+            fonts.get(b"Cour").is_ok(),
+            "N9: second input's Cour font must be unioned into /DR"
+        );
+        for p in [&a, &b, &out] {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+
+    #[test]
+    fn n11_indirect_mediabox_elements_resolve() {
+        let mut doc = Document::with_version("1.7");
+        let font_id = minimal_font(&mut doc);
+        let root_id = pages_root(&mut doc);
+        let w_id = doc.add_object(Object::Real(595.28));
+        let h_id = doc.add_object(Object::Real(841.89));
+        let content_id = add_stream_object(
+            &mut doc,
+            Dictionary::new(),
+            b"BT /F1 11 Tf 72 700 Td (Alpha DRAFT beta) Tj ET\n".to_vec(),
+        );
+        let mut page = Dictionary::new();
+        page.set("Type", Object::Name(b"Page".to_vec()));
+        page.set("Parent", Object::Reference(root_id));
+        page.set(
+            "MediaBox",
+            Object::Array(vec![
+                Object::Integer(0),
+                Object::Integer(0),
+                Object::Reference(w_id),
+                Object::Reference(h_id),
+            ]),
+        );
+        page.set("Contents", Object::Reference(content_id));
+        page.set("Resources", font_resources(font_id));
+        let page_id = doc.add_object(Object::Dictionary(page));
+        let pb = page_box(&doc, page_id);
+        assert!(
+            (pb[2] - 595.28).abs() < 0.01
+                && (pb[3] - 841.89).abs() < 0.01
+                && pb[0] == 0.0
+                && pb[1] == 0.0,
+            "N11: indirect MediaBox elements must resolve, not fall back to Letter: {pb:?}"
+        );
+        let rect = rect_from_object(
+            &doc,
+            &Object::Array(vec![
+                Object::Reference(w_id),
+                Object::Integer(10),
+                Object::Reference(h_id),
+                Object::Integer(20),
+            ]),
+        )
+        .expect("N11: rect with indirect elements");
+        assert!(
+            (rect[0] - 595.28).abs() < 0.01
+                && rect[1] == 10.0
+                && (rect[2] - 841.89).abs() < 0.01
+                && rect[3] == 20.0,
+            "N11: rect elements must resolve: {rect:?}"
+        );
+
+        // End-to-end: the replacement lands (not skipped) on the A4 page
+        // whose box core resolves through the indirect elements.
+        let src = finish_doc(&mut doc, root_id, &[page_id], &[], "n11-src");
+        let out = temp_path("n11-out");
+        let rules = vec![TextRule {
+            find: "DRAFT".to_string(),
+            replace: "FINAL".to_string(),
+        }];
+        let report = replace_text(&src, &out, &rules, None).expect("replace_text");
+        assert_eq!(
+            report.replaced.len(),
+            1,
+            "N11: replacement must be applied, skipped={:?}",
+            report.skipped
+        );
+        assert!(
+            report.skipped.is_empty(),
+            "N11: nothing skipped: {:?}",
+            report.skipped
+        );
+        let _ = std::fs::remove_file(&src);
+        let _ = std::fs::remove_file(&out);
+    }
+
+    #[test]
+    fn n13_encrypt_rejects_empty_after_normalisation() {
+        let src = write_pdf(
+            "n13-src",
+            &razorpdf_core::test_fixtures::single_col_clean_pdf(),
+        );
+        let out = temp_path("n13-out");
+        let _ = std::fs::remove_file(&out);
+        let err = encrypt(&src, &out, "\u{200B}", "ownerpassword")
+            .expect_err("N13: ZWSP-only user password normalises to empty");
+        assert!(matches!(err, EditError::Encrypt { .. }), "got {err:?}");
+        assert!(
+            err.to_string().contains("empty") && err.to_string().contains("user"),
+            "N13: error must name user + empty: {err}"
+        );
+        assert!(!out.exists(), "N13: no output written");
+        let err = encrypt(&src, &out, "userpw", "\u{00AD}")
+            .expect_err("N13: soft-hyphen-only owner password normalises to empty");
+        assert!(matches!(err, EditError::Encrypt { .. }), "got {err:?}");
+        assert!(
+            err.to_string().contains("empty") && err.to_string().contains("owner"),
+            "N13: error must name owner + empty: {err}"
+        );
+        assert!(!out.exists(), "N13: no output written");
         let _ = std::fs::remove_file(&src);
     }
 }
