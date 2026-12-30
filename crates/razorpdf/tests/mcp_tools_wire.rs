@@ -618,8 +618,11 @@ fn wire_replace_pdf_text_reparses_without_draft() {
 }
 
 /// One-shot loopback mock image-edit endpoint returning a WebP page
-/// rendered from the draft fixture itself.
-fn spawn_mock_redraw_endpoint() -> u16 {
+/// rendered from the draft fixture itself. Also returns the bodies of
+/// every request it receives, so callers can pin the receive path
+/// (the capability gate must dial nothing; a successful redraw must
+/// dial exactly once) instead of inferring it from the tool result.
+fn spawn_mock_redraw_endpoint() -> (u16, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
     use base64::Engine as _;
     use std::io::{BufRead, BufReader, Read, Write};
     use std::net::TcpListener;
@@ -634,6 +637,8 @@ fn spawn_mock_redraw_endpoint() -> u16 {
     );
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock");
     let port = listener.local_addr().expect("addr").port();
+    let received = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let received_in_thread = std::sync::Arc::clone(&received);
     std::thread::spawn(move || {
         let (mut stream, _) = listener.accept().expect("accept");
         stream
@@ -652,6 +657,11 @@ fn spawn_mock_redraw_endpoint() -> u16 {
         }
         let mut body = vec![0u8; content_len];
         reader.read_exact(&mut body).expect("body");
+        // Record BEFORE responding, so a client that has received the
+        // response can rely on the request being visible here.
+        if let Ok(mut seen) = received_in_thread.lock() {
+            seen.push(String::from_utf8_lossy(&body).into_owned());
+        }
         let response = format!(
             "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{payload}",
             payload.len()
@@ -659,7 +669,7 @@ fn spawn_mock_redraw_endpoint() -> u16 {
         let _ = stream.write_all(response.as_bytes());
         let _ = stream.flush();
     });
-    port
+    (port, received)
 }
 
 #[test]
@@ -668,7 +678,7 @@ fn wire_redraw_pdf_page_against_mock_endpoint() {
         "wire-p3-redraw-src",
         razorpdf_core::test_fixtures::draft_status_pdf(),
     );
-    let port = spawn_mock_redraw_endpoint();
+    let (port, received) = spawn_mock_redraw_endpoint();
     let out_path = fixture_pdf("wire-p3-redrawn", Vec::new());
     let mut mcp = McpClient::spawn();
     // Capability gate first: no image_response -> tool error, no call.
@@ -684,6 +694,13 @@ fn wire_redraw_pdf_page_against_mock_endpoint() {
         tool_text(&gated).contains("image_response"),
         "{}",
         tool_text(&gated)
+    );
+    // The gate is synchronous: by the time its error returns, a dial
+    // would already have been recorded. Pin that it dialled nothing —
+    // the one-shot mock must still be waiting for the real call below.
+    assert!(
+        received.lock().expect("received lock").is_empty(),
+        "capability gate must not dial the endpoint"
     );
 
     let out = mcp.call_tool(
@@ -714,7 +731,27 @@ fn wire_redraw_pdf_page_against_mock_endpoint() {
         assert_eq!(parsed["page"], 1);
         assert_eq!(parsed["ocr"], "disabled");
         assert!(parsed["width_px"].as_u64().expect("width") > 0, "{parsed}");
-        assert!(std::path::Path::new(&out_path).exists());
+        assert!(
+            std::fs::metadata(&out_path).expect("output").len() > 0,
+            "redrawn output must be non-empty"
+        );
+        // Success path, pinned non-vacuously: the mock endpoint must
+        // have received exactly one image-edit request carrying the
+        // configured model and a raster. A redraw that never dialled
+        // (or dialled the wrong thing) cannot pass on the tool result
+        // alone. CI installs poppler-utils (see ci.yml) so this branch
+        // — not the error branch — is what CI exercises.
+        let seen = received.lock().expect("received lock");
+        assert_eq!(seen.len(), 1, "mock endpoint requests: {seen:?}");
+        assert!(
+            seen[0].contains("mock-image-model"),
+            "request must carry the configured model: {}",
+            &seen[0][..seen[0].len().min(200)]
+        );
+        assert!(
+            seen[0].contains("image_url"),
+            "request must carry a page raster as image_url"
+        );
     } else {
         assert!(is_tool_error(&out), "{out}");
         assert!(tool_text(&out).contains("pdftoppm"), "{}", tool_text(&out));

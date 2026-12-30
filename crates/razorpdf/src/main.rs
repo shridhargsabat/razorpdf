@@ -198,12 +198,25 @@ struct EncryptArgs {
     /// Encrypted output PDF path.
     #[arg(short, long)]
     output: std::path::PathBuf,
-    /// User password for the encrypted PDF (never echoed).
-    #[arg(long, required = true)]
-    user_password: String,
-    /// Owner password (never echoed; defaults to the user password).
+    /// User password for the encrypted PDF (never echoed). Prefer
+    /// --user-password-stdin or the RAZORPDF_USER_PASSWORD env var: a
+    /// password on the command line is visible in the process list.
+    /// An empty user password is rejected.
+    #[arg(long, conflicts_with = "user_password_stdin")]
+    user_password: Option<String>,
+    /// Read the user password from the first line of stdin (recommended;
+    /// conflicts with --user-password).
     #[arg(long)]
+    user_password_stdin: bool,
+    /// Owner password (never echoed; defaults to the user password).
+    /// Prefer --owner-password-stdin or RAZORPDF_OWNER_PASSWORD.
+    #[arg(long, conflicts_with = "owner_password_stdin")]
     owner_password: Option<String>,
+    /// Read the owner password from stdin (the next line after the user
+    /// password when both stdin flags are given; conflicts with
+    /// --owner-password).
+    #[arg(long)]
+    owner_password_stdin: bool,
 }
 
 #[derive(clap::Args)]
@@ -213,9 +226,15 @@ struct DecryptArgs {
     /// Decrypted output PDF path.
     #[arg(short, long)]
     output: std::path::PathBuf,
-    /// User or owner password (never echoed).
-    #[arg(long, required = true)]
-    password: String,
+    /// User or owner password (never echoed). Prefer --password-stdin
+    /// or the RAZORPDF_PASSWORD env var: a password on the command line
+    /// is visible in the process list.
+    #[arg(long, conflicts_with = "password_stdin")]
+    password: Option<String>,
+    /// Read the password from the first line of stdin (recommended;
+    /// conflicts with --password).
+    #[arg(long)]
+    password_stdin: bool,
 }
 
 #[derive(clap::Args)]
@@ -359,6 +378,64 @@ struct RedrawArgs {
     dpi: u32,
 }
 
+/// Read one password line from `reader`: everything up to the newline,
+/// with only the trailing `\n`/`\r` stripped (spaces are significant).
+/// EOF before any byte is an error naming what was expected.
+fn read_secret_line<R: std::io::BufRead>(reader: &mut R, what: &str) -> Result<String> {
+    let mut line = String::new();
+    let n = reader
+        .read_line(&mut line)
+        .map_err(|e| anyhow::anyhow!("cannot read {what} password from stdin: {e}"))?;
+    if n == 0 {
+        anyhow::bail!("no {what} password on stdin (unexpected end of input)");
+    }
+    while line.ends_with('\n') || line.ends_with('\r') {
+        line.pop();
+    }
+    Ok(line)
+}
+
+/// Resolve a password secret with precedence: stdin flag, then the env
+/// var, then the command-line flag (with a stderr warning — argv is
+/// visible in the process list). `env_value` is the caller-read env var
+/// (`None` when unset), kept as a parameter so the precedence is
+/// unit-testable without mutating process env.
+/// Errors name the missing source, never the secret.
+#[allow(clippy::too_many_arguments)]
+fn resolve_secret<R: std::io::BufRead>(
+    flag: Option<String>,
+    from_stdin: bool,
+    env_value: Option<String>,
+    stdin: &mut R,
+    what: &str,
+    stdin_flag: &str,
+    flag_name: &str,
+    env_name: &str,
+) -> Result<String> {
+    if from_stdin {
+        return read_secret_line(stdin, what);
+    }
+    if let Some(value) = env_value {
+        return Ok(value);
+    }
+    if let Some(value) = flag {
+        eprintln!(
+            "warning: {what} password passed via {flag_name} is visible in \
+             the process list; prefer {stdin_flag} or the {env_name} env var"
+        );
+        return Ok(value);
+    }
+    anyhow::bail!(
+        "no {what} password supplied: use {stdin_flag}, set {env_name}, \
+         or pass {flag_name} (visible in the process list)"
+    )
+}
+
+/// Env var value for `name` (`None` when unset or non-Unicode).
+fn env_secret(name: &str) -> Option<String> {
+    std::env::var(name).ok()
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
@@ -396,13 +473,52 @@ async fn main() -> Result<()> {
         Some(Commands::Rotate(a)) => {
             commands::rotate(&a.input, a.pages.as_deref(), a.degrees, &a.output)
         }
-        Some(Commands::Encrypt(a)) => commands::encrypt(
-            &a.input,
-            &a.output,
-            &a.user_password,
-            a.owner_password.as_deref().unwrap_or(&a.user_password),
-        ),
-        Some(Commands::Decrypt(a)) => commands::decrypt(&a.input, &a.output, &a.password),
+        Some(Commands::Encrypt(a)) => {
+            let mut stdin = std::io::BufReader::new(std::io::stdin());
+            let user_password = resolve_secret(
+                a.user_password,
+                a.user_password_stdin,
+                env_secret("RAZORPDF_USER_PASSWORD"),
+                &mut stdin,
+                "user",
+                "--user-password-stdin",
+                "--user-password",
+                "RAZORPDF_USER_PASSWORD",
+            )?;
+            // Owner defaults to the user password unless a source is given.
+            let owner_password = if a.owner_password_stdin
+                || a.owner_password.is_some()
+                || env_secret("RAZORPDF_OWNER_PASSWORD").is_some()
+            {
+                resolve_secret(
+                    a.owner_password,
+                    a.owner_password_stdin,
+                    env_secret("RAZORPDF_OWNER_PASSWORD"),
+                    &mut stdin,
+                    "owner",
+                    "--owner-password-stdin",
+                    "--owner-password",
+                    "RAZORPDF_OWNER_PASSWORD",
+                )?
+            } else {
+                user_password.clone()
+            };
+            commands::encrypt(&a.input, &a.output, &user_password, &owner_password)
+        }
+        Some(Commands::Decrypt(a)) => {
+            let mut stdin = std::io::BufReader::new(std::io::stdin());
+            let password = resolve_secret(
+                a.password,
+                a.password_stdin,
+                env_secret("RAZORPDF_PASSWORD"),
+                &mut stdin,
+                "decryption",
+                "--password-stdin",
+                "--password",
+                "RAZORPDF_PASSWORD",
+            )?;
+            commands::decrypt(&a.input, &a.output, &password)
+        }
         Some(Commands::Stamp(a)) => commands::stamp(&a),
         Some(Commands::Watermark(a)) => commands::watermark(&a.input, &a.output, &a.stamp, a.under),
         Some(Commands::Fields(a)) => commands::fields(&a.input),
@@ -416,6 +532,125 @@ async fn main() -> Result<()> {
             Cli::command().print_help()?;
             println!();
             Ok(())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    fn resolve<R: std::io::BufRead>(
+        flag: Option<String>,
+        from_stdin: bool,
+        env_value: Option<String>,
+        stdin: &mut R,
+    ) -> Result<String> {
+        resolve_secret(
+            flag,
+            from_stdin,
+            env_value,
+            stdin,
+            "user",
+            "--user-password-stdin",
+            "--user-password",
+            "RAZORPDF_USER_PASSWORD",
+        )
+    }
+
+    #[test]
+    fn secret_precedence_is_stdin_then_env_then_flag_d26() {
+        // Stdin wins over env and flag; \r\n stripped, second line read
+        // next (the both-stdin-flags owner flow).
+        let mut input = Cursor::new("from-stdin\r\nsecond line\n");
+        assert_eq!(
+            resolve(
+                Some("flag-value".to_string()),
+                true,
+                Some("env-value".to_string()),
+                &mut input,
+            )
+            .expect("stdin wins"),
+            "from-stdin"
+        );
+        assert_eq!(
+            resolve(None, true, None, &mut input).expect("second stdin line"),
+            "second line"
+        );
+        // Env wins over the command-line flag.
+        let mut empty = Cursor::new("");
+        assert_eq!(
+            resolve(
+                Some("flag-value".to_string()),
+                false,
+                Some("env-value".to_string()),
+                &mut empty,
+            )
+            .expect("env wins over flag"),
+            "env-value"
+        );
+        // Flag is the fallback.
+        assert_eq!(
+            resolve(Some("flag-value".to_string()), false, None, &mut empty)
+                .expect("flag fallback"),
+            "flag-value"
+        );
+        // No source: error names every remedy, never a secret.
+        let err = resolve(None, false, None, &mut empty).expect_err("missing secret must fail");
+        let msg = err.to_string();
+        assert!(msg.contains("--user-password-stdin"), "{msg}");
+        assert!(msg.contains("RAZORPDF_USER_PASSWORD"), "{msg}");
+        assert!(msg.contains("--user-password"), "{msg}");
+        // EOF on stdin is an error, not an empty password.
+        let err = resolve(None, true, None, &mut empty).expect_err("stdin EOF must fail");
+        assert!(
+            err.to_string().contains("no user password on stdin"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn stdin_and_env_secrets_encrypt_and_round_trip_d26() {
+        let dir = std::env::temp_dir();
+        let stamp = format!("{}-{}", std::process::id(), "d26cli");
+        let src = dir.join(format!("razorpdf-{stamp}-src.pdf"));
+        let enc = dir.join(format!("razorpdf-{stamp}-enc.pdf"));
+        let dec = dir.join(format!("razorpdf-{stamp}-dec.pdf"));
+        std::fs::write(&src, razorpdf_core::test_fixtures::single_col_clean_pdf())
+            .expect("write src");
+
+        // User from stdin, owner from env: encrypt + decrypt round-trip.
+        let mut input = Cursor::new("stdin-user-pw\n");
+        let user = resolve(None, true, None, &mut input).expect("user from stdin");
+        let mut empty = Cursor::new("");
+        let owner = resolve(None, false, Some("env-owner-pw".to_string()), &mut empty)
+            .expect("owner from env");
+        razorpdf_edit::encrypt(&src, &enc, &user, &owner).expect("encrypt via resolved secrets");
+        razorpdf_edit::decrypt(&enc, &dec, &user).expect("decrypt round-trip");
+        let dec_bytes = std::fs::read(&dec).expect("read decrypted");
+        assert!(
+            dec_bytes.starts_with(b"%PDF"),
+            "D26: decrypted output must be a PDF"
+        );
+
+        // Empty line via stdin resolves to "" and the library rejects it
+        // with the typed empty-password error (no output written).
+        let mut blank = Cursor::new("\n");
+        let blank_pw = resolve(None, true, None, &mut blank).expect("blank line resolves");
+        assert_eq!(blank_pw, "");
+        let enc2 = dir.join(format!("razorpdf-{stamp}-enc2.pdf"));
+        let _ = std::fs::remove_file(&enc2);
+        let err = razorpdf_edit::encrypt(&src, &enc2, &blank_pw, &owner)
+            .expect_err("empty user password must be rejected");
+        assert!(
+            err.to_string().contains("empty"),
+            "D26: typed error must name the cause: {err}"
+        );
+        assert!(!enc2.exists(), "D26: no output on empty-password rejection");
+
+        for p in [&src, &enc, &dec] {
+            let _ = std::fs::remove_file(p);
         }
     }
 }
