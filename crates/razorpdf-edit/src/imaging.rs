@@ -81,6 +81,15 @@ const WATERMARK_NAME: &[u8] = b"RZPDELWatermark";
 /// re-checked afterwards as a backstop.
 const MAX_IMAGE_PIXELS: u64 = 67_108_864;
 
+/// Total collected (decompressed) stamp `/Contents` byte budget for
+/// [`page_content_bytes`]. The visit budget alone does not bound bytes:
+/// a doubling DAG sharing one large stream re-appends that stream's
+/// decompressed bytes at every leaf, multiplying memory and output
+/// while staying under the visit cap. 64 MiB is far above any real
+/// stamp page (whose content is typically a few KiB) yet keeps the
+/// expanded form-XObject stream — and its in-memory copy — bounded.
+const MAX_STAMP_CONTENT_BYTES: usize = 64 * 1024 * 1024;
+
 /// Reject zero or over-budget claimed dimensions with a typed error
 /// naming the dimensions and the budget.
 fn check_pixel_budget(image_path: &Path, pixel_w: u32, pixel_h: u32) -> Result<(), EditError> {
@@ -446,14 +455,16 @@ pub fn stamp_image(
 ///
 /// Bounded like `expand_content_refs` in `lib.rs`: a countable
 /// per-page visit budget (`MAX_EXPANDED_CONTENT_REFS`, decremented on
-/// every visit) plus an active-path set of indirect ids. A stamp
-/// `/Contents` array that references itself (directly or through a
-/// cycle) is therefore a typed
+/// every visit), a total collected-bytes budget
+/// (`MAX_STAMP_CONTENT_BYTES`), plus an active-path set of indirect
+/// ids. A stamp `/Contents` array that references itself (directly or
+/// through a cycle) is therefore a typed
 /// [`EditError::ContentExpansionTooLarge`], never unbounded recursion,
-/// and a doubling DAG of shared arrays stops after at most `limit`
-/// visits instead of multiplying. A stream referenced twice by
-/// siblings still expands twice — only ids on the current path count
-/// as a cycle.
+/// and a doubling DAG of shared arrays/streams stops as soon as
+/// either budget is exhausted instead of multiplying visits or bytes
+/// without bound. A stream referenced twice by siblings still expands
+/// twice (counting against both budgets) — only ids on the current
+/// path count as a cycle.
 fn page_content_bytes(doc: &Document, page_id: ObjectId) -> Result<Vec<u8>, EditError> {
     let dict = doc.get_dictionary(page_id).map_err(|e| EditError::Parse {
         path: Path::new("<stamp pdf>").to_path_buf(),
@@ -502,6 +513,18 @@ fn page_content_bytes(doc: &Document, page_id: ObjectId) -> Result<Vec<u8>, Edit
                         path: Path::new("<stamp pdf>").to_path_buf(),
                         source: e,
                     })?;
+                // Charge bytes (plus the '\n' appended below) before
+                // extending: DAG-shared streams re-append per leaf, so
+                // visits alone do not bound collected size.
+                let total = out
+                    .len()
+                    .checked_add(bytes.len())
+                    .and_then(|n| n.checked_add(1));
+                if total.is_none_or(|total| total > MAX_STAMP_CONTENT_BYTES) {
+                    return Err(EditError::ContentExpansionTooLarge {
+                        limit: MAX_STAMP_CONTENT_BYTES,
+                    });
+                }
                 out.extend_from_slice(&bytes);
                 out.push(b'\n');
                 Ok(())
@@ -1622,6 +1645,127 @@ mod tests {
         );
         assert!(!out.exists(), "no output on rejected watermark");
         for p in [&src, &stamp] {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+
+    // --- Stamp /Contents byte budget: DAG-shared streams multiply bytes ---
+
+    /// One-page stamp PDF whose `/Contents` is a doubling DAG: `depth`
+    /// array levels, each referencing the next level (or the single
+    /// shared content stream at the leaves) twice. Expanding it visits
+    /// ~2^(depth+1) nodes but appends the stream `2^depth` times.
+    fn stamp_fixture_doubling_dag_contents(
+        tag: &str,
+        stream_bytes: &[u8],
+        depth: usize,
+    ) -> PathBuf {
+        let mut doc = Document::with_version("1.7");
+        let mut font = Dictionary::new();
+        font.set("Type", Object::Name(b"Font".to_vec()));
+        font.set("Subtype", Object::Name(b"Type1".to_vec()));
+        font.set("BaseFont", Object::Name(b"Helvetica".to_vec()));
+        let font_id = doc.add_object(Object::Dictionary(font));
+        let content_id =
+            crate::add_stream_object(&mut doc, Dictionary::new(), stream_bytes.to_vec());
+        let mut current = content_id;
+        for _ in 0..depth {
+            current = doc.add_object(Object::Array(vec![
+                Object::Reference(current),
+                Object::Reference(current),
+            ]));
+        }
+        let mut pages = Dictionary::new();
+        pages.set("Type", Object::Name(b"Pages".to_vec()));
+        pages.set("Count", Object::Integer(1));
+        let pages_id = doc.add_object(Object::Dictionary(pages));
+        let mut fonts = Dictionary::new();
+        fonts.set("F1", Object::Reference(font_id));
+        let mut resources = Dictionary::new();
+        resources.set("Font", Object::Dictionary(fonts));
+        let mut page = Dictionary::new();
+        page.set("Type", Object::Name(b"Page".to_vec()));
+        page.set("Parent", Object::Reference(pages_id));
+        page.set(
+            "MediaBox",
+            Object::Array(vec![
+                Object::Integer(0),
+                Object::Integer(0),
+                Object::Integer(612),
+                Object::Integer(792),
+            ]),
+        );
+        page.set("Contents", Object::Reference(current));
+        page.set("Resources", Object::Dictionary(resources));
+        let page_id = doc.add_object(Object::Dictionary(page));
+        if let Ok(Object::Dictionary(pages_dict)) = doc.get_object_mut(pages_id) {
+            pages_dict.set("Kids", Object::Array(vec![Object::Reference(page_id)]));
+        }
+        let mut catalog = Dictionary::new();
+        catalog.set("Type", Object::Name(b"Catalog".to_vec()));
+        catalog.set("Pages", Object::Reference(pages_id));
+        let catalog_id = doc.add_object(Object::Dictionary(catalog));
+        doc.trailer.set("Root", Object::Reference(catalog_id));
+        let path = temp_path(tag, "pdf");
+        doc.save(&path).expect("write doubling-DAG stamp fixture");
+        path
+    }
+
+    #[test]
+    fn watermark_doubling_dag_stamp_contents_over_byte_budget_returns_error() {
+        let src = write_pdf(
+            "dagbytes-src",
+            &razorpdf_core::test_fixtures::single_col_clean_pdf(),
+        );
+        // Depth 12 over one 256 KiB stream: 4096 leaves, ~8k visits
+        // (well under the 100k visit budget) but 4096 * 256 KiB = 1 GiB
+        // of collected bytes. The byte cap must trip first, after
+        // ~cap/stream_len leaves, so the fixture stays light.
+        let depth = 12usize;
+        let stream_len = 256 * 1024usize;
+        let leaves = 1usize << depth;
+        assert!(
+            leaves * 2 < crate::MAX_EXPANDED_CONTENT_REFS,
+            "fixture visits must stay under the visit budget"
+        );
+        assert!(
+            leaves * stream_len > MAX_STAMP_CONTENT_BYTES,
+            "fixture bytes must exceed the byte budget"
+        );
+        let chunk = b"BT (WM) Tj ET\n";
+        let mut stream_bytes = Vec::with_capacity(stream_len);
+        while stream_bytes.len() < stream_len {
+            stream_bytes.extend_from_slice(chunk);
+        }
+        stream_bytes.truncate(stream_len);
+        let stamp = stamp_fixture_doubling_dag_contents("dagbytes-stamp", &stream_bytes, depth);
+
+        let out = temp_path("dagbytes-out", "pdf");
+        let err = watermark(&src, &out, &stamp, false)
+            .expect_err("over-byte-budget DAG stamp must return a typed error");
+        assert!(
+            matches!(err, EditError::ContentExpansionTooLarge { limit } if limit == MAX_STAMP_CONTENT_BYTES),
+            "expected the stamp byte-budget error, got {err:?}"
+        );
+        assert!(!out.exists(), "no output on rejected watermark");
+
+        // Sibling reuse under the cap still expands faithfully: depth 2
+        // over a tiny stream appends it 4 times and watermarks Ok.
+        let small_stream = b"BT (WM) Tj ET\n";
+        let small_stamp =
+            stamp_fixture_doubling_dag_contents("dagbytes-small-stamp", small_stream, 2);
+        let small_out = temp_path("dagbytes-small-out", "pdf");
+        watermark(&src, &small_out, &small_stamp, false).expect("small DAG stamp watermarks");
+        let doc = Document::load(&small_out).expect("reload small-DAG output");
+        let page_id = *doc.get_pages().get(&1).expect("page 1");
+        let forms = form_xobject_contents(&doc, page_id);
+        assert_eq!(forms.len(), 1, "one watermark form: {forms:?}");
+        assert_eq!(
+            forms[0].len(),
+            4 * (small_stream.len() + 1),
+            "shared stream expands once per leaf under the cap"
+        );
+        for p in [&src, &stamp, &small_stamp, &small_out] {
             let _ = std::fs::remove_file(p);
         }
     }
