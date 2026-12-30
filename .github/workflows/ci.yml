@@ -27,6 +27,12 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+      # redraw_pdf_page needs a REAL raster via pdftoppm. Without this
+      # the wire test can only exercise its error branch in CI; with it
+      # the mock-endpoint success path runs (asserted in
+      # wire_redraw_pdf_page_against_mock_endpoint).
+      - name: poppler (pdftoppm for redraw wire test)
+        run: sudo apt-get update && sudo apt-get install -y poppler-utils
       - name: fmt
         run: cargo fmt --all -- --check
       - name: clippy
@@ -56,6 +62,39 @@ jobs:
         run: |
           pip install dist/*.whl
           python -c "import razorpdf; print(sorted(razorpdf.__all__))"
+
+  # The Python binding tests (crates/razorpdf-py/tests/test_bindings.py)
+  # were previously run by no workflow at all. Single ubuntu job: build
+  # one wheel the same way as the `maturin wheel` job above, install it
+  # with pytest, dump the fixtures the tests assert on, run them.
+  python-bindings:
+    name: python bindings
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      # test_bindings.py exercises canvas_source="auto", which rasters
+      # pages through pdftoppm when a canvas is needed.
+      - name: poppler (pdftoppm for canvas_source=auto)
+        run: sudo apt-get update && sudo apt-get install -y poppler-utils
+      - name: patchelf (manylinux repair)
+        run: pip install patchelf
+      - name: build wheel
+        uses: PyO3/maturin-action@v1
+        with:
+          maturin-version: latest
+          command: build
+          args: --release -m crates/razorpdf-py/Cargo.toml -o dist
+      - name: install wheel + pytest
+        run: pip install dist/*.whl pytest
+      - name: dump fixtures
+        run: cargo run --release -q -p razorpdf-core --example dump_fixtures -- "$RUNNER_TEMP/razorpdf-fx"
+      - name: python binding tests
+        run: FIXTURES="$RUNNER_TEMP/razorpdf-fx" python -m pytest crates/razorpdf-py/tests/test_bindings.py -q
 
   deny:
     name: cargo deny
