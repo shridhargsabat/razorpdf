@@ -5,6 +5,16 @@
 //! `/V`, generates appearance streams for text/checkbox/radio/dropdown
 //! widgets, and optionally flattens widgets into page content.
 //!
+//! Distinct field objects may share one fully-qualified name; such a
+//! name group is filled as one logical field. For a radio group spread
+//! over several same-named fields, a text value validates against the
+//! exports of the WHOLE group: the field exporting the named value is
+//! switched on and every non-matching field in the group is switched
+//! off (`/V` and widget `/AS` set to `/Off`). Boolean `true` cannot
+//! pick a member of a multi-option radio group (more than one widget
+//! or export in the group), so it is a typed error naming the group's
+//! accepted exports; boolean `false` clears the whole group.
+//!
 //! # Limits
 //!
 //! - Rich-text (`/RV`) fields and widgets carrying custom appearance
@@ -619,7 +629,18 @@ fn widget_page(doc: &Document, widget_id: ObjectId) -> Option<ObjectId> {
 
 /// Apply one field value: set `/V` (+ widget `/AS`) and regenerate the
 /// appearance stream(s) for every widget of the field.
-fn apply_value(doc: &mut Document, info: &FieldInfo, value: &FieldValue) -> Result<(), EditError> {
+///
+/// `group_exports`/`group_widget_count` describe the whole same-named
+/// field group this field belongs to (N10): every widget on-state of
+/// every field sharing the name, and their total widget count. For a
+/// one-field group they reduce to this field's own widgets.
+fn apply_value(
+    doc: &mut Document,
+    info: &FieldInfo,
+    value: &FieldValue,
+    group_exports: &[String],
+    group_widget_count: usize,
+) -> Result<(), EditError> {
     let invalid = |reason: String| EditError::InvalidFieldValue {
         field: info.name.clone(),
         reason,
@@ -667,9 +688,21 @@ fn apply_value(doc: &mut Document, info: &FieldInfo, value: &FieldValue) -> Resu
                 .first()
                 .cloned()
                 .unwrap_or_else(|| "Yes".to_string());
-            // Accepted values: every widget's on-state, plus /Off.
+            // The group's first export: synonyms (and an unambiguous
+            // boolean true) select it; non-matching group fields are
+            // switched off instead of erroring (N10).
+            let group_first = group_exports
+                .first()
+                .cloned()
+                .unwrap_or_else(|| first_on.clone());
+            // Accepted values: every on-state in the whole name group
+            // (this field's widgets included), plus /Off.
             let mut accepted: Vec<String> = Vec::new();
-            for name in per_widget_on.iter().chain(std::iter::once(&first_on)) {
+            for name in group_exports
+                .iter()
+                .chain(per_widget_on.iter())
+                .chain(std::iter::once(&group_first))
+            {
                 if !accepted.contains(name) {
                     accepted.push(name.clone());
                 }
@@ -677,11 +710,11 @@ fn apply_value(doc: &mut Document, info: &FieldInfo, value: &FieldValue) -> Resu
             if !accepted.iter().any(|n| n == "Off") {
                 accepted.push("Off".to_string());
             }
-            // Distinct real options offered by this button field.
-            let mut distinct_on: Vec<String> = Vec::new();
-            for name in &per_widget_on {
-                if !distinct_on.contains(name) {
-                    distinct_on.push(name.clone());
+            // Distinct real options offered by the whole name group.
+            let mut distinct_group_on: Vec<String> = Vec::new();
+            for name in group_exports {
+                if !distinct_group_on.contains(name) {
+                    distinct_group_on.push(name.clone());
                 }
             }
             let accepted_list = accepted.join(", ");
@@ -698,54 +731,76 @@ fn apply_value(doc: &mut Document, info: &FieldInfo, value: &FieldValue) -> Resu
             let state = match value {
                 FieldValue::Bool(true) => {
                     // A boolean cannot choose among several real radio
-                    // options — the caller must name the export. Widgets
-                    // with no /AP all default to the "Yes" on-state, so
-                    // distinct_on collapses to one name even though a
-                    // multi-widget group has several options to choose
-                    // between; widget count catches that case too.
+                    // options in the group — the caller must name the
+                    // export. Widgets with no /AP all default to the
+                    // "Yes" on-state, so distinct_group_on collapses to
+                    // one name even though a multi-widget group has
+                    // several options to choose between; the group
+                    // widget count catches that case too (N10).
                     if matches!(info.field_type, FieldType::Radio)
-                        && (distinct_on.len() > 1 || info.widgets.len() > 1)
+                        && (distinct_group_on.len() > 1 || group_widget_count > 1)
                     {
                         return Err(invalid(format!(
                             "boolean true is ambiguous for a multi-option radio field: accepted values are {accepted_list}; specify the export name to select"
                         )));
                     }
-                    first_on.clone()
+                    if matches!(info.field_type, FieldType::Radio) {
+                        group_first.clone()
+                    } else {
+                        first_on.clone()
+                    }
                 }
                 FieldValue::Bool(false) => "Off".to_string(),
                 FieldValue::Text(text) => {
                     let trimmed = text.trim();
-                    // Real per-widget export names win first: with exports
-                    // `0`/`1`/`2`, "1" selects the option named 1 and "0"
-                    // the option named 0 — neither is a synonym here.
-                    if per_widget_on.iter().any(|on| on == trimmed) {
-                        trimmed.to_string()
-                    } else if let Some(on) = per_widget_on
-                        .iter()
-                        .find(|on| on.eq_ignore_ascii_case(trimmed))
-                    {
-                        // Case-insensitive exact export match (e.g. an
-                        // export named `True` for the value `true`) still
-                        // wins over the synonyms below.
-                        on.clone()
-                    } else if trimmed == "Off" {
-                        "Off".to_string()
-                    } else if trimmed.eq_ignore_ascii_case("true")
-                        || trimmed.eq_ignore_ascii_case("yes")
-                        || trimmed.eq_ignore_ascii_case("on")
-                        || trimmed == "1"
-                    {
-                        // Synonyms apply only when they are not actual
-                        // export names (checked above).
-                        first_on.clone()
-                    } else if trimmed.eq_ignore_ascii_case("false")
-                        || trimmed.eq_ignore_ascii_case("off")
-                        || trimmed == "0"
-                        || trimmed.is_empty()
-                    {
-                        "Off".to_string()
+                    // Resolve against the exports of the WHOLE name
+                    // group first (N10). Real export names win over
+                    // the synonyms: with exports `0`/`1`/`2`, "1"
+                    // selects the option named 1 and "0" the option
+                    // named 0 — neither is a synonym there.
+                    let desired: String =
+                        if let Some(on) = group_exports.iter().find(|on| *on == trimmed) {
+                            on.clone()
+                        } else if let Some(on) = group_exports
+                            .iter()
+                            .find(|on| on.eq_ignore_ascii_case(trimmed))
+                        {
+                            // Case-insensitive exact export match (e.g. an
+                            // export named `True` for the value `true`)
+                            // still wins over the synonyms below.
+                            on.clone()
+                        } else if trimmed == "Off" {
+                            "Off".to_string()
+                        } else if trimmed.eq_ignore_ascii_case("true")
+                            || trimmed.eq_ignore_ascii_case("yes")
+                            || trimmed.eq_ignore_ascii_case("on")
+                            || trimmed == "1"
+                        {
+                            // Synonyms apply only when they are not actual
+                            // group export names (checked above).
+                            group_first.clone()
+                        } else if trimmed.eq_ignore_ascii_case("false")
+                            || trimmed.eq_ignore_ascii_case("off")
+                            || trimmed == "0"
+                            || trimmed.is_empty()
+                        {
+                            "Off".to_string()
+                        } else {
+                            return Err(invalid_export(trimmed));
+                        };
+                    if desired == "Off" {
+                        desired
                     } else {
-                        return Err(invalid_export(trimmed));
+                        // Switch THIS field on only when one of its own
+                        // widgets exports the desired value (matched
+                        // case-insensitively, stored in this widget's
+                        // own spelling); a non-matching duplicate
+                        // field in the group goes /Off (N10).
+                        per_widget_on
+                            .iter()
+                            .find(|on| on.eq_ignore_ascii_case(&desired))
+                            .cloned()
+                            .unwrap_or_else(|| "Off".to_string())
                     }
                 }
             };
@@ -1181,8 +1236,21 @@ pub fn fill_form_with_report(
     }
     for (name, value) in values {
         if let Some(infos) = by_name.get(name.as_str()) {
+            // Whole-group exports/widget count (N10), read before any
+            // field of this group is mutated: a radio value must
+            // validate against every same-named field's exports, and
+            // non-matching fields are switched off by `apply_value`.
+            let group_exports: Vec<String> = infos
+                .iter()
+                .flat_map(|info| {
+                    info.widgets
+                        .iter()
+                        .map(|widget_id| widget_on_state(&doc, *widget_id))
+                })
+                .collect();
+            let group_widget_count: usize = infos.iter().map(|info| info.widgets.len()).sum();
             for info in infos {
-                apply_value(&mut doc, info, value)?;
+                apply_value(&mut doc, info, value, &group_exports, group_widget_count)?;
             }
         }
     }
@@ -2880,6 +2948,133 @@ mod tests {
         for p in [&src, &out] {
             let _ = std::fs::remove_file(p);
         }
+    }
+
+    /// Two SEPARATE radio fields sharing the name `choice`, exporting
+    /// `A` and `B` respectively (merged field/widgets).
+    /// Returns (path, [field/widget id for A, id for B]).
+    fn duplicate_radio_fixture(tag: &str) -> (PathBuf, Vec<ObjectId>) {
+        let mut doc = Document::with_version("1.7");
+        let content_id = crate::add_stream_object(
+            &mut doc,
+            Dictionary::new(),
+            b"BT /F1 11 Tf 72 700 Td (Duplicate radios) Tj ET\n".to_vec(),
+        );
+        let off_id = crate::add_stream_object(&mut doc, Dictionary::new(), Vec::new());
+        let mut ids = Vec::new();
+        for (export, y) in [("A", 590.0f32), ("B", 560.0f32)] {
+            let on_id = crate::add_stream_object(
+                &mut doc,
+                Dictionary::new(),
+                format!("mark-{export}\n").into_bytes(),
+            );
+            let mut normal = Dictionary::new();
+            normal.set(export.as_bytes(), Object::Reference(on_id));
+            normal.set(b"Off", Object::Reference(off_id));
+            let mut ap = Dictionary::new();
+            ap.set("N", Object::Dictionary(normal));
+            ids.push(merged_widget(
+                &mut doc,
+                "Btn",
+                "choice",
+                Object::Name(b"Off".to_vec()),
+                (72.0, y, 92.0, y + 20.0),
+                &[
+                    ("Ff", Object::Integer(1 << 15)),
+                    ("AS", Object::Name(b"Off".to_vec())),
+                    ("AP", Object::Dictionary(ap)),
+                ],
+            ));
+        }
+        let src = finish_doc(&mut doc, tag, ids.clone(), ids.clone(), content_id, None);
+        (src, ids)
+    }
+
+    #[test]
+    fn duplicate_named_radios_fill_by_group_export_n10() {
+        // N10: two separate radio fields named `choice` (exports A/B).
+        // Filling "B" must validate against the whole name group, switch
+        // B on and A off (and vice versa) — pre-fix it failed on the
+        // first field with "unknown export value".
+        let (src, ids) = duplicate_radio_fixture("dupradio");
+        let (a_id, b_id) = (ids[0], ids[1]);
+        for (given, on_id, off_id, on_name) in [("B", b_id, a_id, "B"), ("A", a_id, b_id, "A")] {
+            let out = temp_path(&format!("dupradio-{given}"));
+            let mut values = BTreeMap::new();
+            values.insert("choice".to_string(), FieldValue::Text(given.to_string()));
+            fill_form(&src, &out, &values, false)
+                .unwrap_or_else(|e| panic!("N10: filling {given} must succeed: {e}"));
+            let doc = Document::load(&out).expect("reload dup radio fill");
+            let on_v =
+                dict_get_name(doc.get_dictionary(on_id).expect("on field"), b"V").expect("on /V");
+            let off_v = dict_get_name(doc.get_dictionary(off_id).expect("off field"), b"V")
+                .expect("off /V");
+            assert_eq!(
+                String::from_utf8_lossy(&on_v),
+                on_name,
+                "N10: matching field /V must be {on_name}"
+            );
+            assert_eq!(
+                String::from_utf8_lossy(&off_v),
+                "Off",
+                "N10: non-matching duplicate radio field must be switched off"
+            );
+            assert_eq!(widget_as(&doc, on_id), on_name, "N10: matching widget AS");
+            assert_eq!(
+                widget_as(&doc, off_id),
+                "Off",
+                "N10: non-matching widget AS"
+            );
+            let _ = std::fs::remove_file(&out);
+        }
+
+        // Boolean true cannot name a member of a multi-option radio
+        // group: typed error naming the group's accepted exports,
+        // never both-on. Boolean false clears the whole group.
+        let out = temp_path("dupradio-booltrue");
+        let mut values = BTreeMap::new();
+        values.insert("choice".to_string(), FieldValue::Bool(true));
+        let err = fill_form(&src, &out, &values, false)
+            .expect_err("N10: boolean true on a duplicate-named radio group must fail");
+        assert!(
+            matches!(err, EditError::InvalidFieldValue { .. }),
+            "N10: {err:?}"
+        );
+        let msg = err.to_string();
+        assert!(msg.contains("choice"), "N10: {msg}");
+        assert!(msg.contains("boolean"), "N10: {msg}");
+        assert!(
+            msg.contains('A'),
+            "N10: group exports must be listed: {msg}"
+        );
+        assert!(
+            msg.contains('B'),
+            "N10: group exports must be listed: {msg}"
+        );
+        assert!(!out.exists(), "N10: no output on ambiguous boolean true");
+
+        let mut values = BTreeMap::new();
+        values.insert("choice".to_string(), FieldValue::Bool(false));
+        fill_form(&src, &out, &values, false).expect("N10: boolean false clears the group");
+        let doc = Document::load(&out).expect("reload bool false");
+        for id in [a_id, b_id] {
+            assert_eq!(widget_as(&doc, id), "Off", "N10: bool false switches off");
+        }
+        let _ = std::fs::remove_file(&out);
+
+        // Unknown export: the error lists the WHOLE group's exports.
+        let out = temp_path("dupradio-bogus");
+        let mut values = BTreeMap::new();
+        values.insert("choice".to_string(), FieldValue::Text("Bogus".to_string()));
+        let err =
+            fill_form(&src, &out, &values, false).expect_err("N10: unknown group export must fail");
+        let msg = err.to_string();
+        assert!(
+            msg.contains('A') && msg.contains('B') && msg.contains("Bogus"),
+            "N10: error must name group exports A and B: {msg}"
+        );
+        assert!(!out.exists(), "N10: no output on unknown export");
+        let _ = std::fs::remove_file(&src);
     }
 
     fn ap_with_bbox_matrix(
