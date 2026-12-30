@@ -5177,24 +5177,33 @@ mod tests {
     #[test]
     fn n8_crafted_inline_image_without_colorspace_returns_typed_error() {
         // N8: `BI … ID x EI` with no /CS makes lopdf unwrap a
-        // missing key inside its inline-image parser. replace_text
-        // must surface a typed parse error naming that panic, not
-        // propagate the panic out of the call.
+        // missing key inside its inline-image parser. The decode
+        // guard in core (`decode_content_guarded`) turns that panic
+        // into a typed extraction error, so replace_text surfaces
+        // `EditError::Extract` (via the `Ok(Err(e))` arm in
+        // `extract_selected_pages`) naming the decode failure and
+        // the parser panic — never a propagated panic, and no
+        // `EditError::Parse` (which is reserved for panics that
+        // escape core's guard).
         let mut content = b"BT /F1 14 Tf 1 0 0 1 72 652 Tm (Status: DRAFT) Tj ET\n".to_vec();
         content.extend_from_slice(b"BI /W 1 /H 1 /BPC 8 ID x EI\n");
         let src = write_pdf("n8bi-src", &build_custom_pdf(&content, None, false));
         let out = temp_path("n8bi-out");
         let result = replace_text(&src, &out, &[rule("DRAFT", "FINAL")], None);
         let err = result.expect_err("crafted inline image must be a typed error, not a panic");
+        let reason = match &err {
+            EditError::Extract { reason, .. } => reason.clone(),
+            other => panic!("expected EditError::Extract, got {other:?}"),
+        };
         assert!(
-            matches!(err, EditError::Parse { .. }),
-            "expected EditError::Parse, got {err:?}"
+            reason.contains("content stream failed to decode"),
+            "error must name the decode failure, got: {reason}"
         );
         assert!(
-            err.to_string().contains("panick"),
-            "error must name the parser panic cause, got: {err}"
+            reason.contains("panick"),
+            "error must name the parser panic cause, got: {reason}"
         );
-        assert!(!out.exists(), "no output may be written on parse error");
+        assert!(!out.exists(), "no output may be written on extract error");
         let _ = std::fs::remove_file(&src);
     }
 
