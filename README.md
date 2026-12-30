@@ -302,9 +302,14 @@ razorpdf split book.pdf "1-3,7,9-" -o excerpt.pdf --rotate 90
 # Rotate pages 2-4 by 180 degrees (added to any existing /Rotate)
 razorpdf rotate book.pdf 180 -o rotated.pdf --pages "2-4"
 
-# AES-256 encrypt / decrypt (owner password defaults to the user password)
-razorpdf encrypt book.pdf -o book.locked.pdf --user-password "$PW"
-razorpdf decrypt book.locked.pdf -o book.open.pdf --password "$PW"
+# AES-256 encrypt / decrypt (owner password defaults to the user password).
+# Prefer stdin or an env var: a password passed as a flag is visible in the
+# process list and prints a warning. Precedence is stdin > flag > env
+# (RAZORPDF_USER_PASSWORD / RAZORPDF_OWNER_PASSWORD for encrypt,
+# RAZORPDF_PASSWORD for decrypt); an empty env var counts as unset.
+printf '%s\n' "$PW" | razorpdf encrypt book.pdf -o book.locked.pdf --user-password-stdin
+printf '%s\n' "$PW" | razorpdf decrypt book.locked.pdf -o book.open.pdf --password-stdin
+# --owner-password-stdin reads the next stdin line when both stdin flags are given
 
 # Stamp text (or an image with --image path.png) on pages 2-3; coordinates
 # are PDF points, origin bottom-left. --color accepts "r,g,b" or "#RRGGBB".
@@ -324,7 +329,7 @@ razorpdf fill-form book.pdf -o filled.pdf --values values.json [--flatten]
 # bbox, and draw "FINAL" as real text at the original baseline.
 # (--font-size overrides the fit-to-bbox size; --fill #RRGGBB recolors the box.
 #  Matches spanning spans, in rotated runs, or too wide for their bbox are
-#  reported in skipped/overflowed — never silently edited.)
+#  reported in skipped/overflowed and left untouched.)
 razorpdf replace-text book.pdf -o final.pdf --rule "DRAFT=>FINAL" [--page "1-3"]
 
 # EXPERIMENTAL, VLM-dependent: render page 2 (requires pdftoppm/poppler
@@ -418,8 +423,8 @@ fails in the published container; install poppler (e.g. the
 | `razorpdf merge <pdf>... -o <out> [--bookmarks]` | Merge PDFs in order; prints a JSON report |
 | `razorpdf split <pdf> <ranges> -o <out> [--rotate <deg>]` | Extract 1-based page ranges (e.g. `1-3,7,9-`); prints a JSON report |
 | `razorpdf rotate <pdf> <degrees> -o <out> [--pages <ranges>]` | Rotate pages by 90/180/270 deg (1-based ranges); prints a JSON report |
-| `razorpdf encrypt <pdf> -o <out> --user-password <pw> [--owner-password <pw>]` | AES-256 encrypt; prints a JSON report (password never echoed) |
-| `razorpdf decrypt <pdf> -o <out> --password <pw>` | Decrypt; prints a JSON report (password never echoed) |
+| `razorpdf encrypt <pdf> -o <out> [--user-password-stdin] [--user-password <pw>] [--owner-password-stdin] [--owner-password <pw>]` | AES-256 encrypt; prints a JSON report (password never echoed). Precedence: stdin > flag > `RAZORPDF_USER_PASSWORD`/`RAZORPDF_OWNER_PASSWORD` (empty env = unset); a flag password is visible in the process list and warns |
+| `razorpdf decrypt <pdf> -o <out> [--password-stdin] [--password <pw>]` | Decrypt; prints a JSON report (password never echoed). Precedence: stdin > flag > `RAZORPDF_PASSWORD` (empty env = unset); a flag password is visible in the process list and warns |
 | `razorpdf stamp <pdf> -o <out> (--text <s>\|--image <png>) [--page <ranges>] [--x <pt>] [--y <pt>] [--font-size <pt>] [--rotation <deg>] [--opacity <0..1>] [--color <r,g,b\|#RRGGBB>] [--font <base14>] [--width <pt>] [--height <pt>]` | Stamp text or an image onto 1-based pages (PDF points, origin bottom-left); prints a JSON report |
 | `razorpdf watermark <pdf> -o <out> --stamp <stamp.pdf> [--under]` | Overlay/underlay a one-page stamp PDF on every page; prints a JSON report |
 | `razorpdf fields <pdf>` | List AcroForm fields as JSON (`name`, `type`, `value`, `page`, `bbox`) |
@@ -546,10 +551,10 @@ razorpdf/
 * **Completed (v0.2.0):** Corrupt-CMap/math-glyph triage routing, hyperlink + AcroForm extraction, cross-page table/paragraph stitching, header-preserving token chunking with `page_spans` provenance, visual citation overlays, blake3 VLM response cache, 7-tool progressive-disclosure MCP server (TOC/BM25/page-range/region-render), expanded Python bindings, and the OmniDocBench-style benchmark harness.
 * **Completed (v0.3.0):** Deterministic spatial JSON Schema extractor (AcroForm/inline/spatial/table tiers with bbox provenance), running header/footer stripper + footnote graph linker (`[^n]`), deterministic math-to-LaTeX reconstructor (`_{}`, `^{}`, `\frac{}{}`), columnar Arrow/Polars export + JSONL, structural PDF diff engine, 10-tool MCP server, `schema`/`diff`/`jsonl` CLI subcommands, 8-function Python API with PEP 561 stubs, and LaTeX-aware math triage.
 * **Completed (v0.4.0):** `razorpdf-edit` crate — structural editing (merge/split/rotate/AES-256 encrypt-decrypt), imaging stamps + watermark, AcroForm list/fill/flatten, bbox `replace_text`, and experimental VLM `redraw_page`, each exposed on the CLI, as MCP tools (21 total), and in Python; offline tesseract OCR behind the VLM seam (`--ocr` / `RAZORPDF_OCR`).
-* **Completed (v0.4.1):** Editing-correctness fixes — `merge` inherits page attributes, `split` drops removed-page references and undrawn shared `/XObject`s (other shared resource categories such as `/Pattern` are not pruned), form value escaping and radio export matching, `flatten` appearance resources, Windows encryption, unique stamp resources, `replace_text` occurrence/width/MediaBox handling, `redraw_page` real-raster + returned-image OCR, MCP numeric args + panic isolation, and invalid `RAZORPDF_OCR` now errors everywhere.
-* **Completed (v0.4.2):** Editing-correctness fixes — `split` drops removed-page form fields even when a widget lacks `/P` and prunes undrawn `/XObject`s through shared `/Resources` (with the guarantee scoped in the docs), `replace_text` paints with real glyph widths and same-baseline matching, and `stamp`/`flatten` page-content wrapping avoids rewriting the original content streams when they cannot be safely rewritten (indirect `/Filter`, array `/DecodeParms`, a stream shared by two pages), falling back to separate `q`/`Q` streams instead.
-* **Completed (v0.4.3):** Editing-correctness fixes — `stamp`/`flatten` report the page-content expansion-budget error instead of silently succeeding, `flatten` writes one overlay stream per page and accepts reversed widget `/Rect` corners, Invisible (`/F 1`) widgets flatten as visible while genuinely hidden fields are reported, non-breaking spaces survive form filling and unbalanced page content no longer affects stamping, indirect `/MediaBox` references resolve, MCP `rotate_pdf_pages` accepts the singular `page` key, `redraw_page` replaces the page's `/Resources` and remaps annotations on rotated pages, and an empty `RAZORPDF_OCR` counts as unset.
-* **Completed (v0.4.4):** Editing-hardening fixes — `stamp`/`watermark` return a typed error for cyclic or over-budget source `/Contents`, over-large stamp image headers are refused before allocation, saves are atomic, empty user/owner passwords are rejected and passwords can be given via stdin/env, `merge` keeps fillable fields from every input, AcroForm classification honours pushbutton/radio-flag/duplicate-name rules, and CI runs the Python binding tests.
+* **Completed (v0.4.1):** Editing-correctness fixes — `merge` inherits page attributes, `split` drops removed-page references and undrawn shared `/XObject`s (other shared resource categories such as `/Pattern` are not pruned; `/XFA` datasets and nested shared resources were only pruned from 0.4.5), form value escaping and radio export matching, `flatten` appearance resources, Windows encryption, unique stamp resources, `replace_text` occurrence/width/MediaBox handling, `redraw_page` real-raster + returned-image OCR, MCP numeric args + panic isolation, and invalid `RAZORPDF_OCR` now errors everywhere.
+* **Completed (v0.4.2):** Editing-correctness fixes — `split` drops removed-page AcroForm fields even when a widget lacks `/P` (`/XFA` values were only dropped from 0.4.5) and prunes undrawn `/XObject`s at the page level through shared `/Resources` (nested-form shared resources were only pruned from 0.4.5; with the guarantee scoped in the docs), `replace_text` paints with real glyph widths for fonts carrying `/Widths` and same-baseline matching (base-14 fallback faces, `Tz`, and `Tc`/`Tw` leaked from `q … Q` were only completed in 0.4.5), and `stamp`/`flatten` page-content wrapping avoids rewriting the original content streams for the indirect-`/Filter`, array-`/DecodeParms` and shared-stream shapes, falling back to separate `q`/`Q` streams instead (all unsafe shapes were generalised to separate streams in 0.4.5).
+* **Completed (v0.4.3):** Editing-correctness fixes — `stamp`/`flatten` report the page-content expansion-budget error instead of silently succeeding, `flatten` writes one overlay stream per page and accepts reversed widget `/Rect` corners, Invisible (`/F 1`) widgets flatten as visible while genuinely hidden fields are reported in the Rust API (`hidden_skipped` on the CLI/MCP/Python surfaces from 0.4.5), non-breaking spaces survive form filling and unbalanced page content no longer affects stamping, indirect `/MediaBox` references resolve (indirect array elements agreed between extraction and editing only from 0.4.5), MCP `rotate_pdf_pages` accepts the singular `page` key, `redraw_page` replaces the page's `/Resources` (dropping the old `/Thumb` and `/PieceInfo` only from 0.4.5) and remaps annotations on rotated pages, and an empty `RAZORPDF_OCR` counts as unset.
+* **Completed (v0.4.4):** Editing-hardening fixes — `stamp`/`watermark` return a typed error for cyclic or over-budget source `/Contents` (a cyclic target page was only covered from 0.4.5), over-large stamp image headers are refused before allocation, saves are atomic (symlink/permission semantics completed in 0.4.5), empty user/owner passwords are rejected at encryption and passwords can be given via stdin/env (precedence stdin > flag > env, with an empty env var counting as unset, settled in 0.4.5; `decrypt` has no empty-password check), `merge` keeps fillable fields from inputs with distinct form roots (same-root forms were only kept from 0.4.5), AcroForm classification honours pushbutton/radio-flag rules and duplicate text-field names fill every matching widget (duplicate-named radios only from 0.4.5), and CI runs the Python binding tests.
 * **Planned:**
   * `pdfium` render backend (`--features pdfium`)
   * Exact token counting via vendored `tiktoken` ranks (currently opt-in download + heuristic fallback)
