@@ -908,26 +908,20 @@ fn stream_shared_with_other_page(
     Ok(false)
 }
 
-/// Point `page_id`'s `/Contents` at `new_id` in place of `old_id`
-/// (every position `old_id` occupies in the page's flattened
-/// stream list), leaving the original stream object untouched for
-/// any other page still referencing it.
-fn rewire_page_contents(
-    doc: &mut lopdf::Document,
-    page_id: ObjectId,
-    stream_ids: &[ObjectId],
-    old_id: ObjectId,
-    new_id: ObjectId,
-) {
+/// Point `page_id`'s `/Contents` at `stream_ids` verbatim (a
+/// single reference, or an array in list order), leaving any
+/// original stream objects untouched for other pages still
+/// referencing them. Callers pass the LIVE current list — updated
+/// by position at each cloned stream — never a stale snapshot:
+/// rebuilding from a snapshot taken before the write loop would
+/// reset slots cloned earlier in the same page to their original
+/// stream ids (and, for a repeated stream id, by-id mapping
+/// cannot tell the touched position from an untouched one).
+fn rewire_page_contents(doc: &mut lopdf::Document, page_id: ObjectId, stream_ids: &[ObjectId]) {
     let contents = if stream_ids.len() == 1 {
-        Object::Reference(new_id)
+        Object::Reference(stream_ids[0])
     } else {
-        Object::Array(
-            stream_ids
-                .iter()
-                .map(|&id| Object::Reference(if id == old_id { new_id } else { id }))
-                .collect(),
-        )
+        Object::Array(stream_ids.iter().map(|&id| Object::Reference(id)).collect())
     };
     if let Ok(dict) = doc.get_dictionary_mut(page_id) {
         dict.set("Contents", contents);
@@ -1125,6 +1119,12 @@ fn blank_candidates(
         if blanks.is_empty() {
             continue;
         }
+        // Live contents list for rewires: starts as the snapshot
+        // above and is updated BY POSITION at each cloned stream,
+        // so a later clone never resurrects an earlier slot's
+        // original id (and a repeated stream id is rewired only
+        // at the touched position).
+        let mut current_ids = stream_ids.clone();
         for (stream_idx, content) in contents.iter_mut().enumerate() {
             if stream_unsafe[stream_idx] {
                 continue;
@@ -1173,7 +1173,8 @@ fn blank_candidates(
                     cloned.set_plain_content(encoded);
                     let _ = cloned.compress();
                     let new_id = doc.add_object(Object::Stream(cloned));
-                    rewire_page_contents(doc, page_id, &stream_ids, stream_id, new_id);
+                    current_ids[stream_idx] = new_id;
+                    rewire_page_contents(doc, page_id, &current_ids);
                 }
             } else if let Ok(Object::Stream(stream)) = doc.get_object_mut(stream_id) {
                 // set_plain_content drops Filter/DecodeParms AND sets
@@ -4036,6 +4037,176 @@ mod tests {
                 .all(|t| t.contains("FINAL") && !t.contains("DRAFT")),
             "both pages replaced: {after:?}"
         );
+        let _ = std::fs::remove_file(&src);
+        let _ = std::fs::remove_file(&out);
+    }
+
+    #[test]
+    fn n5_multi_stream_shared_contents_rewire_by_position() {
+        // N5 round-2: pages 1 and 2 share Contents=[A, B], each
+        // stream holding one DRAFT. Cloning the 2nd touched stream
+        // must not reset the 1st slot to the original stream id
+        // (stale-snapshot rewire left A's DRAFT extractable on the
+        // edited page while reporting it replaced).
+        fn build_multi_stream_shared_pdf() -> Vec<u8> {
+            let mut doc = lopdf::Document::with_version("1.7");
+            let mut font = lopdf::Dictionary::new();
+            font.set("Type", Object::Name(b"Font".to_vec()));
+            font.set("Subtype", Object::Name(b"Type1".to_vec()));
+            font.set("BaseFont", Object::Name(b"Helvetica".to_vec()));
+            let font_id = doc.add_object(Object::Dictionary(font));
+            let mut font_map = lopdf::Dictionary::new();
+            font_map.set("F1", Object::Reference(font_id));
+            let mut resources = lopdf::Dictionary::new();
+            resources.set("Font", Object::Dictionary(font_map));
+            let stream_a = doc.add_object(Object::Stream(lopdf::Stream::new(
+                lopdf::Dictionary::new(),
+                b"BT /F1 14 Tf 1 0 0 1 72 652 Tm (Alpha DRAFT one) Tj ET\n".to_vec(),
+            )));
+            let stream_b = doc.add_object(Object::Stream(lopdf::Stream::new(
+                lopdf::Dictionary::new(),
+                b"BT /F1 14 Tf 1 0 0 1 72 620 Tm (Beta DRAFT two) Tj ET\n".to_vec(),
+            )));
+            let mut pages_node = lopdf::Dictionary::new();
+            pages_node.set("Type", Object::Name(b"Pages".to_vec()));
+            pages_node.set("Count", Object::Integer(2));
+            let pages_id = doc.add_object(Object::Dictionary(pages_node));
+            let mut kids = Vec::new();
+            for _ in 0..2 {
+                let mut page = lopdf::Dictionary::new();
+                page.set("Type", Object::Name(b"Page".to_vec()));
+                page.set("Parent", Object::Reference(pages_id));
+                page.set(
+                    "Contents",
+                    Object::Array(vec![
+                        Object::Reference(stream_a),
+                        Object::Reference(stream_b),
+                    ]),
+                );
+                page.set("Resources", Object::Dictionary(resources.clone()));
+                page.set(
+                    "MediaBox",
+                    Object::Array(vec![
+                        Object::Integer(0),
+                        Object::Integer(0),
+                        Object::Integer(612),
+                        Object::Integer(792),
+                    ]),
+                );
+                kids.push(Object::Reference(doc.add_object(Object::Dictionary(page))));
+            }
+            if let Ok(Object::Dictionary(node)) = doc.get_object_mut(pages_id) {
+                node.set("Kids", Object::Array(kids));
+            }
+            let mut catalog = lopdf::Dictionary::new();
+            catalog.set("Type", Object::Name(b"Catalog".to_vec()));
+            catalog.set("Pages", Object::Reference(pages_id));
+            let catalog_id = doc.add_object(Object::Dictionary(catalog));
+            doc.trailer.set("Root", Object::Reference(catalog_id));
+            let mut buf = Vec::new();
+            doc.save_to(&mut buf).expect("build multi-stream pdf");
+            buf
+        }
+
+        fn page_texts(path: &Path) -> Vec<String> {
+            let bytes = std::fs::read(path).expect("read output");
+            let pages = razorpdf_core::extractor::extract_document(&bytes, &path.to_string_lossy())
+                .expect("extract output");
+            pages
+                .iter()
+                .map(|p| {
+                    p.spans
+                        .iter()
+                        .map(|s| s.text.as_str())
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                })
+                .collect()
+        }
+
+        let src = write_pdf("n5-multi-src", &build_multi_stream_shared_pdf());
+        let before = page_texts(&src);
+        assert_eq!(before.len(), 2, "fixture pages: {before:?}");
+        for text in &before {
+            assert_eq!(
+                text.matches("DRAFT").count(),
+                2,
+                "both pages must start with 2xDRAFT: {text:?}"
+            );
+            assert_eq!(text.matches("FINAL").count(), 0, "fixture: {text:?}");
+        }
+
+        // Page 1 only: page 1 loses both DRAFTs and gains both
+        // FINALs; page 2 keeps both DRAFTs and gains no FINAL.
+        let out = temp_path("n5-multi-one-out");
+        let report =
+            replace_text(&src, &out, &[rule("DRAFT", "FINAL")], Some("1")).expect("replace p1");
+        assert_eq!(report.replaced.len(), 2, "{report:?}");
+        assert!(
+            report.replaced.iter().all(|r| r.page == 1),
+            "page-1-only report: {report:?}"
+        );
+        let after = page_texts(&out);
+        assert_eq!(after.len(), 2, "{after:?}");
+        assert_eq!(
+            after[0].matches("DRAFT").count(),
+            0,
+            "page 1 must have no DRAFT: {:?}",
+            after[0]
+        );
+        assert_eq!(
+            after[0].matches("FINAL").count(),
+            2,
+            "page 1 must have 2xFINAL: {:?}",
+            after[0]
+        );
+        assert_eq!(
+            after[1].matches("DRAFT").count(),
+            2,
+            "page 2 must keep 2xDRAFT: {:?}",
+            after[1]
+        );
+        assert_eq!(
+            after[1].matches("FINAL").count(),
+            0,
+            "page 2 must have no FINAL: {:?}",
+            after[1]
+        );
+        let _ = std::fs::remove_file(&out);
+
+        // Both pages: 2 replaced per page, no DRAFT anywhere.
+        let out = temp_path("n5-multi-both-out");
+        let report =
+            replace_text(&src, &out, &[rule("DRAFT", "FINAL")], None).expect("replace both");
+        assert_eq!(report.replaced.len(), 4, "{report:?}");
+        assert_eq!(
+            report.replaced.iter().filter(|r| r.page == 1).count(),
+            2,
+            "page 1 must report 2: {report:?}"
+        );
+        assert_eq!(
+            report.replaced.iter().filter(|r| r.page == 2).count(),
+            2,
+            "page 2 must report 2: {report:?}"
+        );
+        assert!(
+            report.skipped.is_empty() && report.overflowed.is_empty(),
+            "{report:?}"
+        );
+        let after = page_texts(&out);
+        assert_eq!(after.len(), 2, "{after:?}");
+        for text in &after {
+            assert_eq!(
+                text.matches("DRAFT").count(),
+                0,
+                "no DRAFT anywhere: {text:?}"
+            );
+            assert_eq!(
+                text.matches("FINAL").count(),
+                2,
+                "each page must have 2xFINAL: {text:?}"
+            );
+        }
         let _ = std::fs::remove_file(&src);
         let _ = std::fs::remove_file(&out);
     }
