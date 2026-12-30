@@ -445,9 +445,11 @@ async fn redraw_page_inner(
         // N17: `/Thumb` is a raster of the OLD page and `/PieceInfo`
         // describes it — keeping either leaves old-page pixels/data
         // reachable from the redrawn page (the prune below then drops
-        // the orphaned thumb stream).
+        // the orphaned thumb stream). P3: the page `/Metadata` stream
+        // likewise describes the OLD content, so it goes too.
         let _ = dict.remove(b"Thumb");
         let _ = dict.remove(b"PieceInfo");
+        let _ = dict.remove(b"Metadata");
         if rotate.rem_euclid(360) != 0 {
             // `pdftoppm` already applied /Rotate to the raster (and the
             // returned image derives from it); keeping /Rotate would
@@ -465,7 +467,12 @@ async fn redraw_page_inner(
     // N17: structure elements tied to the redrawn page still carry the
     // old content's `/ActualText` and marked-content (`/K`) references;
     // detach them before pruning so those objects (and texts) drop out.
-    detach_structure_for_page(&mut doc, page_id);
+    // A structure budget/depth exhaustion is a typed error (no output
+    // is written) rather than a silent partial detach (N6).
+    detach_structure_for_page(&mut doc, page_id).map_err(|reason| EditError::Redraw {
+        path: input.to_path_buf(),
+        reason,
+    })?;
     // The replacement `/Contents` + `/Resources` make the old page
     // content and resources unreachable from this page; prune them so
     // the output does not carry the replaced page twice. Objects
@@ -649,15 +656,117 @@ fn transformed_quad_points(values: &[f64], page_box: &[f64; 4], rotate: i64) -> 
     Some(out)
 }
 
-/// Remapped `/Rect` and `/QuadPoints` objects for one annotation
-/// dictionary: each is `Some` only when the source entry parses and
-/// transforms. Either may be present without the other.
+/// Map a flat `[x1 y1 x2 y2 ...]` point list into display space with
+/// the same [`map_point`] rotation as `/Rect` (P3: `/Vertices` and
+/// `/L`). `None` for an empty or odd-length list, non-finite input,
+/// or a non-quarter turn (the entry is then left as-is).
+fn transformed_point_list(values: &[f64], page_box: &[f64; 4], rotate: i64) -> Option<Vec<f64>> {
+    if values.is_empty()
+        || !values.len().is_multiple_of(2)
+        || !values.iter().chain(page_box).all(|value| value.is_finite())
+        || !matches!(rotate.rem_euclid(360), 0 | 90 | 180 | 270)
+    {
+        return None;
+    }
+    let mut out = Vec::with_capacity(values.len());
+    for pair in values.as_chunks::<2>().0 {
+        let (x, y) = map_point(pair[0], pair[1], page_box, rotate);
+        out.push(x);
+        out.push(y);
+    }
+    Some(out)
+}
+
+/// Map an annotation `/InkList` into display space (P3). The spec
+/// shape is an array of strokes, each stroke a flat point list; a
+/// flat numeric array is also accepted. Each point rotates with the
+/// same [`map_point`] map as `/Rect`. `None` when any stroke does
+/// not parse as an even finite point list (left as-is).
+fn transformed_ink_list(
+    doc: &lopdf::Document,
+    obj: &Object,
+    page_box: &[f64; 4],
+    rotate: i64,
+) -> Option<Object> {
+    let items = match obj {
+        Object::Array(items) => items.clone(),
+        Object::Reference(id) => match doc.get_object(*id) {
+            Ok(Object::Array(items)) => items.clone(),
+            _ => return None,
+        },
+        _ => return None,
+    };
+    if items.is_empty() {
+        return None;
+    }
+    let is_stroke_array = |item: &Object| match item {
+        Object::Array(_) => true,
+        Object::Reference(id) => matches!(doc.get_object(*id), Ok(Object::Array(_))),
+        _ => false,
+    };
+    if items.iter().any(|item| is_stroke_array(item)) {
+        let mut strokes = Vec::with_capacity(items.len());
+        for item in &items {
+            let values = numbers_from_object(doc, item)?;
+            let mapped = transformed_point_list(&values, page_box, rotate)?;
+            strokes.push(numbers_array_object(&mapped));
+        }
+        return Some(Object::Array(strokes));
+    }
+    let values = numbers_from_object(doc, obj)?;
+    transformed_point_list(&values, page_box, rotate).map(|values| numbers_array_object(&values))
+}
+
+/// Remapped annotation geometry for one dictionary: each entry is
+/// `Some` only when the source entry parses and transforms.
+#[derive(Default)]
+struct RemappedAnnotationGeometry {
+    rect: Option<Object>,
+    quad_points: Option<Object>,
+    ink_list: Option<Object>,
+    vertices: Option<Object>,
+    line: Option<Object>,
+}
+
+impl RemappedAnnotationGeometry {
+    fn is_empty(&self) -> bool {
+        self.rect.is_none()
+            && self.quad_points.is_none()
+            && self.ink_list.is_none()
+            && self.vertices.is_none()
+            && self.line.is_none()
+    }
+
+    fn apply(&self, dict: &mut Dictionary) {
+        if let Some(rect) = &self.rect {
+            dict.set("Rect", rect.clone());
+        }
+        if let Some(quad_points) = &self.quad_points {
+            dict.set("QuadPoints", quad_points.clone());
+        }
+        if let Some(ink_list) = &self.ink_list {
+            dict.set("InkList", ink_list.clone());
+        }
+        if let Some(vertices) = &self.vertices {
+            dict.set("Vertices", vertices.clone());
+        }
+        if let Some(line) = &self.line {
+            dict.set("L", line.clone());
+        }
+    }
+}
+
+/// Remapped `/Rect`, `/QuadPoints`, `/InkList`, `/Vertices` and `/L`
+/// objects for one annotation dictionary (N14 `/Rect`, N17
+/// `/QuadPoints`, P3 point lists): each is `Some` only when the
+/// source entry parses and transforms. Any may be present without
+/// the others.
 fn remapped_annotation_geometry(
     doc: &lopdf::Document,
     dict: &Dictionary,
     page_box: &[f64; 4],
     rotate: i64,
-) -> (Option<Object>, Option<Object>) {
+) -> RemappedAnnotationGeometry {
     let rect = dict
         .get(b"Rect")
         .ok()
@@ -670,7 +779,24 @@ fn remapped_annotation_geometry(
         .and_then(|obj| numbers_from_object(doc, obj))
         .and_then(|values| transformed_quad_points(&values, page_box, rotate))
         .map(|values| numbers_array_object(&values));
-    (rect, quad_points)
+    let ink_list = dict
+        .get(b"InkList")
+        .ok()
+        .and_then(|obj| transformed_ink_list(doc, obj, page_box, rotate));
+    let point_list = |key: &[u8]| {
+        dict.get(key)
+            .ok()
+            .and_then(|obj| numbers_from_object(doc, obj))
+            .and_then(|values| transformed_point_list(&values, page_box, rotate))
+            .map(|values| numbers_array_object(&values))
+    };
+    RemappedAnnotationGeometry {
+        rect,
+        quad_points,
+        ink_list,
+        vertices: point_list(b"Vertices"),
+        line: point_list(b"L"),
+    }
 }
 
 /// Remap every annotation `/Rect` and `/QuadPoints` on `page_id` from
@@ -712,28 +838,18 @@ fn remap_annotation_geometry(
                     Ok(Object::Stream(stream)) => Some(stream.dict),
                     _ => None,
                 };
-                let (rect, quad_points) = annot_dict
+                let remapped = annot_dict
                     .as_ref()
                     .map(|dict| remapped_annotation_geometry(doc, dict, page_box, rotate))
                     .unwrap_or_default();
-                if rect.is_some() || quad_points.is_some() {
+                if !remapped.is_empty() {
                     let mutated = match doc.get_object_mut(*id) {
                         Ok(Object::Dictionary(dict)) => {
-                            if let Some(rect) = rect {
-                                dict.set("Rect", rect);
-                            }
-                            if let Some(quad_points) = quad_points {
-                                dict.set("QuadPoints", quad_points);
-                            }
+                            remapped.apply(dict);
                             true
                         }
                         Ok(Object::Stream(stream)) => {
-                            if let Some(rect) = rect {
-                                stream.dict.set("Rect", rect);
-                            }
-                            if let Some(quad_points) = quad_points {
-                                stream.dict.set("QuadPoints", quad_points);
-                            }
+                            remapped.apply(&mut stream.dict);
                             true
                         }
                         _ => false,
@@ -744,28 +860,18 @@ fn remap_annotation_geometry(
             }
             Object::Dictionary(dict) => {
                 let mut dict = dict.clone();
-                let (rect, quad_points) =
-                    remapped_annotation_geometry(doc, &dict, page_box, rotate);
-                if let Some(rect) = rect {
-                    dict.set("Rect", rect);
-                    changed = true;
-                }
-                if let Some(quad_points) = quad_points {
-                    dict.set("QuadPoints", quad_points);
+                let remapped = remapped_annotation_geometry(doc, &dict, page_box, rotate);
+                if !remapped.is_empty() {
+                    remapped.apply(&mut dict);
                     changed = true;
                 }
                 new_items.push(Object::Dictionary(dict));
             }
             Object::Stream(stream) => {
                 let mut stream = stream.clone();
-                let (rect, quad_points) =
-                    remapped_annotation_geometry(doc, &stream.dict, page_box, rotate);
-                if let Some(rect) = rect {
-                    stream.dict.set("Rect", rect);
-                    changed = true;
-                }
-                if let Some(quad_points) = quad_points {
-                    stream.dict.set("QuadPoints", quad_points);
+                let remapped = remapped_annotation_geometry(doc, &stream.dict, page_box, rotate);
+                if !remapped.is_empty() {
+                    remapped.apply(&mut stream.dict);
                     changed = true;
                 }
                 new_items.push(Object::Stream(stream));
@@ -781,10 +887,12 @@ fn remap_annotation_geometry(
 }
 
 /// Budget of indirect structure objects visited while detaching
-/// (N17). A tree past this keeps its remaining entries as-is rather
-/// than walking unbounded untrusted input.
+/// (N17). Exhausting it (or the depth cap) is an error: a partial
+/// detach must never pass silently and leave old-page text behind
+/// (N6).
 const MAX_STRUCTURE_NODES: usize = 10_000;
-/// Depth cap for the same walk: entries nested deeper keep as-is.
+/// Depth cap for the same walk: entries nested deeper error out
+/// for the same reason (N6).
 const MAX_STRUCTURE_DEPTH: usize = 64;
 
 /// Whether `dict`'s `/Pg` entry references `page_id`.
@@ -806,10 +914,77 @@ fn dict_pg_tied(dict: &Dictionary, page_id: lopdf::ObjectId, on_page: bool) -> b
 }
 
 /// Whether `dict` is a marked-content reference (MCR): `/Type /MCR`,
-/// or an `/McID`-bearing dictionary with no kids of its own.
+/// or an `/MCID`-bearing dictionary with no kids of its own. (The
+/// PDF key is `/MCID`; `/McID` was a typo that missed untyped MCRs.)
 fn dict_is_mcr(dict: &Dictionary) -> bool {
     matches!(dict.get(b"Type"), Ok(Object::Name(name)) if name == b"MCR")
-        || (dict.get(b"McID").is_ok() && dict.get(b"K").is_err())
+        || (dict.get(b"MCID").is_ok() && dict.get(b"K").is_err())
+}
+
+/// Whether one `/K` entry is a direct MCR child naming `page_id`
+/// (N6): a direct or indirect MCR dictionary whose own `/Pg` is the
+/// page, possibly nested inside `/K` arrays, but never inside a
+/// child structure element (that element's own tie decides its
+/// subtree). Indirect arrays are visited once (`seen`) and the scan
+/// is depth-capped, so cyclic/shared arrays terminate.
+fn k_entry_is_direct_mcr_for_page(
+    doc: &lopdf::Document,
+    entry: &Object,
+    page_id: lopdf::ObjectId,
+    seen: &mut HashSet<lopdf::ObjectId>,
+    depth: usize,
+) -> bool {
+    if depth > MAX_STRUCTURE_DEPTH {
+        return false;
+    }
+    match entry {
+        Object::Dictionary(dict) => dict_is_mcr(dict) && dict_pg_is(dict, page_id),
+        Object::Array(items) => items
+            .iter()
+            .any(|item| k_entry_is_direct_mcr_for_page(doc, item, page_id, seen, depth + 1)),
+        Object::Reference(id) => {
+            if !seen.insert(*id) {
+                return false;
+            }
+            if let Some(dict) = crate::resolve_dict(doc, entry) {
+                return dict_is_mcr(&dict) && dict_pg_is(&dict, page_id);
+            }
+            match doc.get_object(*id) {
+                Ok(Object::Array(items)) => {
+                    let items = items.clone();
+                    items.iter().any(|item| {
+                        k_entry_is_direct_mcr_for_page(doc, item, page_id, seen, depth + 1)
+                    })
+                }
+                _ => false,
+            }
+        }
+        _ => false,
+    }
+}
+
+/// Whether any DIRECT MCR child of `dict` names the redrawn page
+/// (N6): an element with no `/Pg` (or a `/Pg` for another page) can
+/// still be tied to the page purely through an MCR in its `/K`.
+fn dict_has_direct_mcr_for_page(
+    doc: &lopdf::Document,
+    dict: &Dictionary,
+    page_id: lopdf::ObjectId,
+) -> bool {
+    dict.get(b"K")
+        .is_ok_and(|k| k_entry_is_direct_mcr_for_page(doc, k, page_id, &mut HashSet::new(), 0))
+}
+
+/// Effective tie of a structure element to the redrawn page: its
+/// own/inherited `/Pg` tie ([`dict_pg_tied`]), or a direct MCR child
+/// naming the page (N6, Repro A).
+fn dict_effectively_tied(
+    doc: &lopdf::Document,
+    dict: &Dictionary,
+    page_id: lopdf::ObjectId,
+    on_page: bool,
+) -> bool {
+    dict_pg_tied(dict, page_id, on_page) || dict_has_direct_mcr_for_page(doc, dict, page_id)
 }
 
 /// Whether `dict` is a structure element: `/Type /StructElem`, or any
@@ -833,11 +1008,14 @@ fn set_object_dict(doc: &mut lopdf::Document, id: lopdf::ObjectId, dict: Diction
 /// Detach one structure element dictionary tied to the redrawn page:
 /// drop its `/Pg`, `/ActualText`, `/Alt` and `/E`, and rewrite its
 /// `/K` through [`detach_k_entry`] (marked content for the old page
-/// drops out). The tie is effective: own `/Pg` naming the page, or
-/// no `/Pg` under a tied enclosing element (`on_page`).
-/// Returns the rewritten dictionary. Elements not tied to the page
-/// keep `/Pg`/`/ActualText`; their `/K` is still walked so a nested
-/// MCR naming the redrawn page drops out.
+/// drops out). The tie is effective: own `/Pg` naming the page, no
+/// `/Pg` under a tied enclosing element (`on_page`), or a direct MCR
+/// child naming the page (N6). Returns the rewritten dictionary.
+/// Elements not tied to the page keep `/Pg`/`/ActualText`; their
+/// `/K` is still walked so a nested MCR naming the redrawn page
+/// drops out. Budget/depth exhaustion sets `budget_exceeded`
+/// (charged on attempt) so the caller can error instead of stopping
+/// silently (N6).
 #[allow(clippy::too_many_arguments)]
 fn detach_struct_elem_dict(
     doc: &mut lopdf::Document,
@@ -845,16 +1023,24 @@ fn detach_struct_elem_dict(
     page_id: lopdf::ObjectId,
     on_page: bool,
     visited: &mut HashSet<lopdf::ObjectId>,
-    detached: &mut HashSet<lopdf::ObjectId>,
     budget: &mut usize,
+    budget_exceeded: &mut bool,
     depth: usize,
 ) -> Dictionary {
-    let tied = dict_pg_tied(dict, page_id, on_page);
+    let tied = dict_effectively_tied(doc, dict, page_id, on_page);
     let mut dict = dict.clone();
-    let new_k = dict
-        .get(b"K")
-        .ok()
-        .and_then(|k| detach_k_entry(doc, k, tied, page_id, visited, detached, budget, depth + 1));
+    let new_k = dict.get(b"K").ok().and_then(|k| {
+        detach_k_entry(
+            doc,
+            k,
+            tied,
+            page_id,
+            visited,
+            budget,
+            budget_exceeded,
+            depth + 1,
+        )
+    });
     if tied {
         let _ = dict.remove(b"Pg");
         let _ = dict.remove(b"ActualText");
@@ -880,6 +1066,8 @@ fn detach_struct_elem_dict(
 ///   detached in place) so the tree shape survives; indirect objects
 ///   are visited once (`visited`) and the walk is capped by `budget`
 ///   decremented on attempt, so cyclic or huge trees terminate.
+///   Exhausting the budget or the depth cap sets `budget_exceeded`
+///   instead of silently leaving the rest attached (N6).
 #[allow(clippy::too_many_arguments)]
 fn detach_k_entry(
     doc: &mut lopdf::Document,
@@ -887,11 +1075,12 @@ fn detach_k_entry(
     on_page: bool,
     page_id: lopdf::ObjectId,
     visited: &mut HashSet<lopdf::ObjectId>,
-    detached: &mut HashSet<lopdf::ObjectId>,
     budget: &mut usize,
+    budget_exceeded: &mut bool,
     depth: usize,
 ) -> Option<Object> {
     if depth > MAX_STRUCTURE_DEPTH {
+        *budget_exceeded = true;
         return Some(entry.clone());
     }
     match entry {
@@ -912,8 +1101,8 @@ fn detach_k_entry(
                         on_page,
                         page_id,
                         visited,
-                        detached,
                         budget,
+                        budget_exceeded,
                         depth + 1,
                     )
                 })
@@ -939,8 +1128,8 @@ fn detach_k_entry(
                     page_id,
                     on_page,
                     visited,
-                    detached,
                     budget,
+                    budget_exceeded,
                     depth + 1,
                 );
                 return Some(Object::Dictionary(dict));
@@ -957,28 +1146,56 @@ fn detach_k_entry(
             Some(entry.clone())
         }
         Object::Reference(id) => {
-            if !visited.insert(*id) || *budget == 0 {
+            if !visited.insert(*id) {
+                return Some(entry.clone());
+            }
+            if *budget == 0 {
+                *budget_exceeded = true;
                 return Some(entry.clone());
             }
             *budget -= 1;
             let Some(dict) = crate::resolve_dict(doc, entry) else {
+                // An indirect `/K` array: walk its items like an
+                // inline array (an MCR child here is still a direct
+                // child) and store the kept items back.
+                let items = match doc.get_object(*id) {
+                    Ok(Object::Array(items)) => items.clone(),
+                    _ => return Some(entry.clone()),
+                };
+                let kept: Vec<Object> = items
+                    .iter()
+                    .filter_map(|item| {
+                        detach_k_entry(
+                            doc,
+                            item,
+                            on_page,
+                            page_id,
+                            visited,
+                            budget,
+                            budget_exceeded,
+                            depth + 1,
+                        )
+                    })
+                    .collect();
+                if kept.is_empty() {
+                    return None;
+                }
+                if let Ok(Object::Array(target)) = doc.get_object_mut(*id) {
+                    *target = kept;
+                }
                 return Some(entry.clone());
             };
             if dict_is_struct_elem(&dict) {
-                let tied = dict_pg_tied(&dict, page_id, on_page);
                 let dict = detach_struct_elem_dict(
                     doc,
                     &dict,
                     page_id,
                     on_page,
                     visited,
-                    detached,
                     budget,
+                    budget_exceeded,
                     depth + 1,
                 );
-                if tied {
-                    detached.insert(*id);
-                }
                 set_object_dict(doc, *id, dict);
                 return Some(entry.clone());
             }
@@ -1000,52 +1217,105 @@ fn detach_k_entry(
     }
 }
 
-/// Scrub the `/ParentTree` number tree (N17): drop each `/Nums` pair
-/// whose (integer) key's value array references a detached structure
-/// element. Returns the rewritten dictionary when `parent_tree` is an
-/// inline dictionary the caller owns; indirect trees are mutated in
-/// place and return `None`. Number-tree `/Kids` nodes are left alone
-/// (their keys cannot be attributed without resolving page numbers).
+/// Scrub one number-tree node (N7): drop the `/Nums` pair whose key
+/// is `key` — the redrawn page's `/StructParents` — and recurse
+/// into `/Kids` children (direct or indirect). Only that key is
+/// removed: a pair for another page that happens to reference a
+/// detached element keeps its structure mapping. Returns the
+/// rewritten dictionary and whether anything changed. Indirect
+/// kids are mutated in place; each indirect node is visited once
+/// (`visited`), so cyclic trees terminate.
+fn scrub_number_tree_dict(
+    doc: &mut lopdf::Document,
+    dict: &Dictionary,
+    key: i64,
+    visited: &mut HashSet<lopdf::ObjectId>,
+) -> (Dictionary, bool) {
+    let mut out = dict.clone();
+    let mut changed = false;
+    if let Ok(nums_obj) = dict.get(b"Nums") {
+        if let Some(nums) = numbers_items(doc, nums_obj) {
+            let mut kept: Vec<Object> = Vec::with_capacity(nums.len());
+            for pair in nums.chunks(2) {
+                let drop = pair.len() == 2 && pair[0].as_i64().ok() == Some(key);
+                if !drop {
+                    kept.extend(pair.iter().cloned());
+                }
+            }
+            if kept.len() != nums.len() {
+                out.set("Nums", Object::Array(kept));
+                changed = true;
+            }
+        }
+    }
+    if let Ok(kids_obj) = dict.get(b"Kids") {
+        if let Some(kids) = numbers_items(doc, kids_obj) {
+            let mut new_kids: Vec<Object> = Vec::with_capacity(kids.len());
+            let mut kids_changed = false;
+            for kid in &kids {
+                match kid {
+                    Object::Reference(id) => {
+                        if visited.insert(*id) {
+                            if let Some(kid_dict) = crate::resolve_dict(doc, kid) {
+                                let (scrubbed, kid_changed) =
+                                    scrub_number_tree_dict(doc, &kid_dict, key, visited);
+                                if kid_changed {
+                                    set_object_dict(doc, *id, scrubbed);
+                                    kids_changed = true;
+                                }
+                            }
+                        }
+                        new_kids.push(kid.clone());
+                    }
+                    Object::Dictionary(kid_dict) => {
+                        let (scrubbed, kid_changed) =
+                            scrub_number_tree_dict(doc, kid_dict, key, visited);
+                        kids_changed |= kid_changed;
+                        new_kids.push(Object::Dictionary(scrubbed));
+                    }
+                    other => new_kids.push(other.clone()),
+                }
+            }
+            if kids_changed {
+                out.set("Kids", Object::Array(new_kids));
+                changed = true;
+            }
+        }
+    }
+    (out, changed)
+}
+
+/// Scrub the `/ParentTree` number tree (N7): remove only the pair
+/// keyed by the redrawn page's `/StructParents` (`struct_parents`),
+/// in both flat `/Nums` and `/Kids`-shaped trees. A page without
+/// `/StructParents` has no ParentTree key to remove. Returns the
+/// rewritten dictionary when `parent_tree` is an inline dictionary
+/// the caller owns; indirect trees are mutated in place and return
+/// `None`.
 fn scrub_parent_tree(
     doc: &mut lopdf::Document,
     parent_tree: &Object,
-    detached: &HashSet<lopdf::ObjectId>,
+    struct_parents: Option<i64>,
 ) -> Option<Dictionary> {
-    if detached.is_empty() {
-        return None;
-    }
-    let scrubbed_nums = |doc: &lopdf::Document, dict: &Dictionary| -> Option<Object> {
-        let nums_obj = dict.get(b"Nums").ok()?;
-        let nums = numbers_items(doc, nums_obj)?;
-        let mut kept: Vec<Object> = Vec::with_capacity(nums.len());
-        for pair in nums.chunks(2) {
-            let drop = pair.len() == 2
-                && pair[0].as_i64().is_ok()
-                && value_refs_detached(&pair[1], detached);
-            if !drop {
-                kept.extend(pair.iter().cloned());
-            }
-        }
-        if kept.len() == nums.len() {
-            return None;
-        }
-        Some(Object::Array(kept))
-    };
+    let key = struct_parents?;
+    let mut visited: HashSet<lopdf::ObjectId> = HashSet::new();
     match parent_tree {
         Object::Reference(id) => {
+            visited.insert(*id);
             let dict = crate::resolve_dict(doc, parent_tree)?;
-            if let Some(nums) = scrubbed_nums(doc, &dict) {
-                let mut dict = dict;
-                dict.set("Nums", nums);
-                set_object_dict(doc, *id, dict);
+            let (scrubbed, changed) = scrub_number_tree_dict(doc, &dict, key, &mut visited);
+            if changed {
+                set_object_dict(doc, *id, scrubbed);
             }
             None
         }
         Object::Dictionary(dict) => {
-            let nums = scrubbed_nums(doc, dict)?;
-            let mut dict = dict.clone();
-            dict.set("Nums", nums);
-            Some(dict)
+            let (scrubbed, changed) = scrub_number_tree_dict(doc, dict, key, &mut visited);
+            if changed {
+                Some(scrubbed)
+            } else {
+                None
+            }
         }
         _ => None,
     }
@@ -1063,49 +1333,56 @@ fn numbers_items(doc: &lopdf::Document, obj: &Object) -> Option<Vec<Object>> {
     }
 }
 
-/// Whether a ParentTree value (an array of element references, or a
-/// single reference) mentions any detached element.
-fn value_refs_detached(value: &Object, detached: &HashSet<lopdf::ObjectId>) -> bool {
-    match value {
-        Object::Reference(id) => detached.contains(id),
-        Object::Array(items) => items
-            .iter()
-            .any(|item| matches!(item, Object::Reference(id) if detached.contains(id))),
-        _ => false,
-    }
-}
-
-/// N17: detach structure-tree entries pointing at the redrawn page's
-/// replaced content. Walking the tree from `/StructTreeRoot`, every
-/// element tied to the redrawn page (its own `/Pg` is the page, or
-/// it has no `/Pg` under a tied enclosing element) loses `/Pg`,
+/// N17/N6/N7: detach structure-tree entries pointing at the redrawn
+/// page's replaced content. Walking the tree from
+/// `/StructTreeRoot`, every element tied to the redrawn page (its
+/// own `/Pg` is the page, it has no `/Pg` under a tied enclosing
+/// element, or a direct MCR child names the page) loses `/Pg`,
 /// `/ActualText`, `/Alt` and `/E` and drops its marked-content `/K`
 /// entries (bare MCIDs and MCRs for that page); MCRs naming the page
-/// anywhere in the tree drop out of their parent `/K`; and the
-/// `/ParentTree` pairs referencing detached elements are removed.
+/// anywhere in the tree drop out of their parent `/K`; and from the
+/// `/ParentTree` only the pair keyed by the page's `/StructParents`
+/// is removed (other pages' keys survive, `/Kids` trees included).
 /// Untied elements (and the tree shape itself) are preserved.
 /// Everything dropped here becomes unreachable and is removed by
-/// the caller's prune.
-fn detach_structure_for_page(doc: &mut lopdf::Document, page_id: lopdf::ObjectId) {
+/// the caller's prune. Budget/depth exhaustion is `Err` (N6): the
+/// caller writes no output rather than a partial detach.
+fn detach_structure_for_page(
+    doc: &mut lopdf::Document,
+    page_id: lopdf::ObjectId,
+) -> Result<(), String> {
     let catalog_id = doc.trailer.get(b"Root").and_then(Object::as_reference).ok();
     let Some(catalog_id) = catalog_id else {
-        return;
+        return Ok(());
     };
     let root_obj = match doc.get_object(catalog_id) {
         Ok(Object::Dictionary(catalog)) => catalog.get(b"StructTreeRoot").cloned().ok(),
         _ => None,
     };
     let Some(root_obj) = root_obj else {
-        return;
+        return Ok(());
     };
+    // N7: the only ParentTree key a redraw may remove is this page's.
+    let struct_parents = doc
+        .get_dictionary(page_id)
+        .ok()
+        .and_then(|page| page.get(b"StructParents").ok())
+        .and_then(|obj| obj.as_i64().ok());
     let mut visited: HashSet<lopdf::ObjectId> = HashSet::new();
-    let mut detached: HashSet<lopdf::ObjectId> = HashSet::new();
     let mut budget = MAX_STRUCTURE_NODES;
+    let mut budget_exceeded = false;
+    let budget_error = || {
+        format!(
+            "structure tree visit budget exceeded: detaching more than {MAX_STRUCTURE_NODES} \
+             indirect structure objects (or nesting deeper than {MAX_STRUCTURE_DEPTH}) \
+             would be needed; refusing a partial detach that could leave old page text behind"
+        )
+    };
     match &root_obj {
         Object::Reference(root_id) => {
             visited.insert(*root_id);
             let Some(dict) = crate::resolve_dict(doc, &root_obj) else {
-                return;
+                return Ok(());
             };
             let new_k = dict.get(b"K").ok().and_then(|k| {
                 detach_k_entry(
@@ -1114,15 +1391,18 @@ fn detach_structure_for_page(doc: &mut lopdf::Document, page_id: lopdf::ObjectId
                     false,
                     page_id,
                     &mut visited,
-                    &mut detached,
                     &mut budget,
+                    &mut budget_exceeded,
                     0,
                 )
             });
+            if budget_exceeded {
+                return Err(budget_error());
+            }
             let parent_tree = dict.get(b"ParentTree").cloned().ok();
             let inline_pt = parent_tree
                 .as_ref()
-                .and_then(|pt| scrub_parent_tree(doc, pt, &detached));
+                .and_then(|pt| scrub_parent_tree(doc, pt, struct_parents));
             let mut dict = dict;
             match new_k {
                 Some(k) => dict.set("K", k),
@@ -1143,15 +1423,18 @@ fn detach_structure_for_page(doc: &mut lopdf::Document, page_id: lopdf::ObjectId
                     false,
                     page_id,
                     &mut visited,
-                    &mut detached,
                     &mut budget,
+                    &mut budget_exceeded,
                     0,
                 )
             });
+            if budget_exceeded {
+                return Err(budget_error());
+            }
             let parent_tree = dict.get(b"ParentTree").cloned().ok();
             let inline_pt = parent_tree
                 .as_ref()
-                .and_then(|pt| scrub_parent_tree(doc, pt, &detached));
+                .and_then(|pt| scrub_parent_tree(doc, pt, struct_parents));
             let mut dict = dict.clone();
             match new_k {
                 Some(k) => dict.set("K", k),
@@ -1168,6 +1451,7 @@ fn detach_structure_for_page(doc: &mut lopdf::Document, page_id: lopdf::ObjectId
         }
         _ => {}
     }
+    Ok(())
 }
 
 /// Re-encode a decoded image as PNG for tesseract (whose PNG support
@@ -2725,6 +3009,11 @@ mod tests {
         let mut doc = lopdf::Document::load_mem(&razorpdf_core::test_fixtures::draft_status_pdf())
             .expect("load fixture");
         let page_id = doc.get_pages()[&1u32];
+        // The redrawn page's /StructParents key is ParentTree key 0
+        // below (N7): only that key may be removed on redraw.
+        if let Ok(page) = doc.get_dictionary_mut(page_id) {
+            page.set("StructParents", Object::Integer(0));
+        }
         let actual = |text: &[u8]| Object::String(text.to_vec(), lopdf::StringFormat::Literal);
 
         let mut child = Dictionary::new();
@@ -2739,7 +3028,7 @@ mod tests {
         // nested no-/Pg MCR must all detach on redraw.
         let mut nopg_mcr = Dictionary::new();
         nopg_mcr.set("Type", Object::Name(b"MCR".to_vec()));
-        nopg_mcr.set("McID", Object::Integer(6));
+        nopg_mcr.set("MCID", Object::Integer(6));
         nopg_mcr.set("ActualText", actual(b"OLDNOPGMCR"));
         let mut nopg_child = Dictionary::new();
         nopg_child.set("Type", Object::Name(b"StructElem".to_vec()));
@@ -2765,7 +3054,7 @@ mod tests {
         let mut mcr = Dictionary::new();
         mcr.set("Type", Object::Name(b"MCR".to_vec()));
         mcr.set("Pg", Object::Reference(page_id));
-        mcr.set("McID", Object::Integer(3));
+        mcr.set("MCID", Object::Integer(3));
         mcr.set("ActualText", actual(b"OLDINDIRECTACTUAL"));
         let mcr_id = doc.add_object(Object::Dictionary(mcr));
 
@@ -2778,7 +3067,7 @@ mod tests {
         let mut direct_mcr = Dictionary::new();
         direct_mcr.set("Type", Object::Name(b"MCR".to_vec()));
         direct_mcr.set("Pg", Object::Reference(page_id));
-        direct_mcr.set("McID", Object::Integer(1));
+        direct_mcr.set("MCID", Object::Integer(1));
         direct_mcr.set("ActualText", actual(b"OLDMCRACTUAL"));
         tied.set(
             "K",
@@ -3014,6 +3303,540 @@ mod tests {
         assert!(
             tied.get(b"Pg").is_err() && page_id.0 > 0,
             "redrawn page id sanity (control)"
+        );
+        let _ = std::fs::remove_file(&src);
+        let _ = std::fs::remove_file(&out);
+    }
+
+    /// N6 fixture: a structure element with `/ActualText`/`/Alt`, no
+    /// `/Pg`, whose only tie to the page is a direct MCR child naming
+    /// it (one typed, one carrying only the spec `/MCID` key and no
+    /// `/Type`). Both MCRs must drop out and the element must count
+    /// as tied, so its old text cannot survive.
+    fn pdf_with_mcr_only_structure() -> Vec<u8> {
+        let mut doc = lopdf::Document::load_mem(&razorpdf_core::test_fixtures::draft_status_pdf())
+            .expect("load fixture");
+        let page_id = doc.get_pages()[&1u32];
+        if let Ok(page) = doc.get_dictionary_mut(page_id) {
+            page.set("StructParents", Object::Integer(0));
+        }
+        let actual = |text: &[u8]| Object::String(text.to_vec(), lopdf::StringFormat::Literal);
+        let mut mcr_typed = Dictionary::new();
+        mcr_typed.set("Type", Object::Name(b"MCR".to_vec()));
+        mcr_typed.set("Pg", Object::Reference(page_id));
+        mcr_typed.set("MCID", Object::Integer(0));
+        mcr_typed.set("ActualText", actual(b"OLDMCRONE"));
+        let mut mcr_untyped = Dictionary::new();
+        mcr_untyped.set("Pg", Object::Reference(page_id));
+        mcr_untyped.set("MCID", Object::Integer(1));
+        mcr_untyped.set("ActualText", actual(b"OLDMCRTWO"));
+        let mut elem = Dictionary::new();
+        elem.set("Type", Object::Name(b"StructElem".to_vec()));
+        elem.set("ActualText", actual(b"OLDMCRONLYACTUAL"));
+        elem.set("Alt", actual(b"OLDMCRONLYALT"));
+        elem.set(
+            "K",
+            Object::Array(vec![
+                Object::Dictionary(mcr_typed),
+                Object::Dictionary(mcr_untyped),
+            ]),
+        );
+        let elem_id = doc.add_object(Object::Dictionary(elem));
+
+        // Second element: same shape but its `/K` is an indirect
+        // array holding the MCR — still a direct MCR child.
+        let mut mcr3 = Dictionary::new();
+        mcr3.set("Type", Object::Name(b"MCR".to_vec()));
+        mcr3.set("Pg", Object::Reference(page_id));
+        mcr3.set("MCID", Object::Integer(9));
+        mcr3.set("ActualText", actual(b"OLDMCRINDKTEXT"));
+        let k_array_id = doc.add_object(Object::Array(vec![Object::Dictionary(mcr3)]));
+        let mut elem2 = Dictionary::new();
+        elem2.set("Type", Object::Name(b"StructElem".to_vec()));
+        elem2.set("ActualText", actual(b"OLDMCRINDKACTUAL"));
+        elem2.set("K", Object::Reference(k_array_id));
+        let elem2_id = doc.add_object(Object::Dictionary(elem2));
+        let mut parent_tree = Dictionary::new();
+        parent_tree.set(
+            "Nums",
+            Object::Array(vec![
+                Object::Integer(0),
+                Object::Array(vec![Object::Reference(elem_id)]),
+            ]),
+        );
+        let parent_tree_id = doc.add_object(Object::Dictionary(parent_tree));
+        let mut root = Dictionary::new();
+        root.set("Type", Object::Name(b"StructTreeRoot".to_vec()));
+        root.set(
+            "K",
+            Object::Array(vec![
+                Object::Reference(elem_id),
+                Object::Reference(elem2_id),
+            ]),
+        );
+        root.set("ParentTree", Object::Reference(parent_tree_id));
+        let root_id = doc.add_object(Object::Dictionary(root));
+        if let Ok(catalog) = doc.catalog_mut() {
+            catalog.set("StructTreeRoot", Object::Reference(root_id));
+        }
+        let mut buf = Vec::new();
+        doc.save_to(&mut buf).expect("serialize fixture");
+        buf
+    }
+
+    /// N6 (opus-review §3): an element tied only through a direct MCR
+    /// child must detach (`/ActualText`/`/Alt` stripped, MCR dropped),
+    /// including an MCR spelled with the spec `/MCID` key and no `/Type`.
+    #[tokio::test]
+    async fn redraw_detaches_mcr_only_structure_element_n6() {
+        let src_bytes = pdf_with_mcr_only_structure();
+        assert!(
+            src_bytes
+                .windows(b"OLDMCRONLYACTUAL".len())
+                .any(|w| w == b"OLDMCRONLYACTUAL"),
+            "fixture must carry the old ActualText (control)"
+        );
+        let src = write_pdf("n6mcr-src", &src_bytes);
+        let (port, _captured, server) = spawn_mock(Scenario::Happy);
+        let mut config = config_for(port);
+        config.ocr = false;
+        let out = temp_path("n6mcr-out");
+        redraw_synthetic(&src, &out, 1, "make it blue", &config)
+            .await
+            .expect("redraw");
+        server.join().expect("server thread");
+        let out_bytes = std::fs::read(&out).expect("read output");
+        for marker in [
+            &b"OLDMCRONLYACTUAL"[..],
+            b"OLDMCRONLYALT",
+            b"OLDMCRONE",
+            b"OLDMCRTWO",
+            b"OLDMCRINDKACTUAL",
+            b"OLDMCRINDKTEXT",
+        ] {
+            assert!(
+                !out_bytes.windows(marker.len()).any(|w| w == marker),
+                "MCR-only tied text {marker:?} must not survive redraw"
+            );
+        }
+        let doc = lopdf::Document::load(&out).expect("load output");
+        let catalog = doc.catalog().expect("catalog");
+        let root = crate::resolve_dict(&doc, catalog.get(b"StructTreeRoot").expect("root"))
+            .expect("struct root dict");
+        let root_k = match root.get(b"K").expect("root K") {
+            Object::Array(items) => items.clone(),
+            other => vec![other.clone()],
+        };
+        let elem = crate::resolve_dict(&doc, &root_k[0]).expect("elem dict");
+        assert!(
+            elem.get(b"ActualText").is_err() && elem.get(b"Alt").is_err(),
+            "MCR-only tied element must lose ActualText/Alt: {elem:?}"
+        );
+        let elem_k = match elem.get(b"K") {
+            Ok(Object::Array(items)) => items.clone(),
+            Ok(other) => vec![other.clone()],
+            Err(_) => Vec::new(),
+        };
+        assert!(
+            elem_k.is_empty(),
+            "both direct MCR children must drop out of /K: {elem_k:?}"
+        );
+        // The indirect-/K-array element ties the same way, and its
+        // (now empty) /K array object carries no MCR any more.
+        let elem2 = crate::resolve_dict(&doc, &root_k[1]).expect("second elem dict");
+        assert!(
+            elem2.get(b"ActualText").is_err(),
+            "indirect-K MCR-only element must lose ActualText: {elem2:?}"
+        );
+        let elem2_k = match elem2.get(b"K") {
+            Ok(Object::Array(items)) => items.clone(),
+            Ok(Object::Reference(id)) => match doc.get_object(*id).expect("elem2 K array") {
+                Object::Array(items) => items.clone(),
+                other => panic!("elem2 K is {other:?}"),
+            },
+            Ok(other) => panic!("elem2 K is {other:?}"),
+            Err(_) => Vec::new(),
+        };
+        assert!(
+            elem2_k.is_empty(),
+            "MCR in indirect /K array must drop out: {elem2_k:?}"
+        );
+        let _ = std::fs::remove_file(&src);
+        let _ = std::fs::remove_file(&out);
+    }
+
+    /// N6 fixture: more indirect structure objects than the visit
+    /// budget before the redrawn page's element, so detaching cannot
+    /// complete within the cap.
+    fn pdf_with_structure_over_budget() -> Vec<u8> {
+        let mut doc = lopdf::Document::load_mem(&razorpdf_core::test_fixtures::draft_status_pdf())
+            .expect("load fixture");
+        let page_id = doc.get_pages()[&1u32];
+        let actual = |text: &[u8]| Object::String(text.to_vec(), lopdf::StringFormat::Literal);
+        let mut k: Vec<Object> = Vec::new();
+        for _ in 0..(MAX_STRUCTURE_NODES + 5) {
+            let mut dummy = Dictionary::new();
+            dummy.set("Type", Object::Name(b"StructElem".to_vec()));
+            dummy.set("K", Object::Integer(0));
+            k.push(Object::Reference(doc.add_object(Object::Dictionary(dummy))));
+        }
+        let mut target = Dictionary::new();
+        target.set("Type", Object::Name(b"StructElem".to_vec()));
+        target.set("Pg", Object::Reference(page_id));
+        target.set("ActualText", actual(b"OLDBUDGETTARGET"));
+        target.set("K", Object::Integer(0));
+        k.push(Object::Reference(
+            doc.add_object(Object::Dictionary(target)),
+        ));
+        let mut root = Dictionary::new();
+        root.set("Type", Object::Name(b"StructTreeRoot".to_vec()));
+        root.set("K", Object::Array(k));
+        let root_id = doc.add_object(Object::Dictionary(root));
+        if let Ok(catalog) = doc.catalog_mut() {
+            catalog.set("StructTreeRoot", Object::Reference(root_id));
+        }
+        let mut buf = Vec::new();
+        doc.save_to(&mut buf).expect("serialize fixture");
+        buf
+    }
+
+    /// N6 (opus-review §3): exhausting the structure-visit budget
+    /// must be a typed error naming the budget (and write no output),
+    /// not a silent partial detach.
+    #[tokio::test]
+    async fn redraw_structure_budget_exceeded_is_typed_error_n6() {
+        let src_bytes = pdf_with_structure_over_budget();
+        let fixture = lopdf::Document::load_mem(&src_bytes).expect("load fixture");
+        let catalog = fixture.catalog().expect("catalog");
+        let root = crate::resolve_dict(&fixture, catalog.get(b"StructTreeRoot").expect("root"))
+            .expect("struct root dict");
+        let root_k_len = match root.get(b"K").expect("root K") {
+            Object::Array(items) => items.len(),
+            other => panic!("root K is {other:?}"),
+        };
+        assert!(
+            root_k_len > MAX_STRUCTURE_NODES,
+            "fixture must exceed the structure budget before the target element: {root_k_len}"
+        );
+        let src = write_pdf("n6budget-src", &src_bytes);
+        let (port, _captured, server) = spawn_mock(Scenario::Happy);
+        let mut config = config_for(port);
+        config.ocr = false;
+        let out = temp_path("n6budget-out");
+        let err = redraw_synthetic(&src, &out, 1, "make it blue", &config)
+            .await
+            .expect_err("structure budget exhaustion must error, not silently stop");
+        server.join().expect("server thread");
+        let message = err.to_string();
+        assert!(
+            message.contains("structure") && message.contains("budget"),
+            "error must name the structure budget cause: {message}"
+        );
+        assert!(
+            !out.exists(),
+            "no output may be written when the budget error fires"
+        );
+        let _ = std::fs::remove_file(&src);
+    }
+
+    /// N7 fixture: a paragraph tied to page 1 (`/Pg` page 1, redrawn)
+    /// that also carries an MCR on page 2, so both ParentTree keys 0
+    /// (page 1 /StructParents) and 1 (page 2) reference the paragraph.
+    /// `kids` selects a `/Kids` number tree over a flat `/Nums` tree.
+    fn pdf_with_cross_page_paragraph(kids: bool) -> Vec<u8> {
+        let mut doc = lopdf::Document::load_mem(&razorpdf_core::test_fixtures::draft_status_pdf())
+            .expect("load fixture");
+        let page_id = doc.get_pages()[&1u32];
+        if let Ok(page) = doc.get_dictionary_mut(page_id) {
+            page.set("StructParents", Object::Integer(0));
+        }
+        let actual = |text: &[u8]| Object::String(text.to_vec(), lopdf::StringFormat::Literal);
+        let mut other_page = Dictionary::new();
+        other_page.set("Type", Object::Name(b"Page".to_vec()));
+        let other_page_id = doc.add_object(Object::Dictionary(other_page));
+        let mut mcr2 = Dictionary::new();
+        mcr2.set("Type", Object::Name(b"MCR".to_vec()));
+        mcr2.set("Pg", Object::Reference(other_page_id));
+        mcr2.set("MCID", Object::Integer(4));
+        mcr2.set("ActualText", actual(b"OLDCROSSMCR2"));
+        let mut para = Dictionary::new();
+        para.set("Type", Object::Name(b"StructElem".to_vec()));
+        para.set("Pg", Object::Reference(page_id));
+        para.set("ActualText", actual(b"OLDCROSSPAGE"));
+        para.set(
+            "K",
+            Object::Array(vec![Object::Dictionary(mcr2), Object::Integer(3)]),
+        );
+        let para_id = doc.add_object(Object::Dictionary(para));
+        let mut kept = Dictionary::new();
+        kept.set("Type", Object::Name(b"StructElem".to_vec()));
+        kept.set("ActualText", actual(b"KEPTCROSS"));
+        kept.set("K", Object::Integer(7));
+        let kept_id = doc.add_object(Object::Dictionary(kept));
+        let pair = |key: i64, elem: lopdf::ObjectId| {
+            vec![
+                Object::Integer(key),
+                Object::Array(vec![Object::Reference(elem)]),
+            ]
+        };
+        let mut parent_tree = Dictionary::new();
+        if kids {
+            let mut leaf1 = Dictionary::new();
+            leaf1.set(
+                "Limits",
+                Object::Array(vec![Object::Integer(0), Object::Integer(1)]),
+            );
+            let mut nums1 = pair(0, para_id);
+            nums1.extend(pair(1, para_id));
+            leaf1.set("Nums", Object::Array(nums1));
+            let leaf1_id = doc.add_object(Object::Dictionary(leaf1));
+            let mut leaf2 = Dictionary::new();
+            leaf2.set(
+                "Limits",
+                Object::Array(vec![Object::Integer(2), Object::Integer(2)]),
+            );
+            leaf2.set("Nums", Object::Array(pair(2, kept_id)));
+            parent_tree.set(
+                "Limits",
+                Object::Array(vec![Object::Integer(0), Object::Integer(2)]),
+            );
+            parent_tree.set(
+                "Kids",
+                Object::Array(vec![Object::Reference(leaf1_id), Object::Dictionary(leaf2)]),
+            );
+        } else {
+            let mut nums = pair(0, para_id);
+            nums.extend(pair(1, para_id));
+            nums.extend(pair(2, kept_id));
+            parent_tree.set("Nums", Object::Array(nums));
+        }
+        let parent_tree_id = doc.add_object(Object::Dictionary(parent_tree));
+        let mut root = Dictionary::new();
+        root.set("Type", Object::Name(b"StructTreeRoot".to_vec()));
+        root.set(
+            "K",
+            Object::Array(vec![Object::Reference(para_id), Object::Reference(kept_id)]),
+        );
+        root.set("ParentTree", Object::Reference(parent_tree_id));
+        let root_id = doc.add_object(Object::Dictionary(root));
+        if let Ok(catalog) = doc.catalog_mut() {
+            catalog.set("StructTreeRoot", Object::Reference(root_id));
+        }
+        let mut buf = Vec::new();
+        doc.save_to(&mut buf).expect("serialize fixture");
+        buf
+    }
+
+    fn nums_keys(doc: &lopdf::Document, dict: &Dictionary) -> Vec<i64> {
+        let nums = numbers_items(doc, dict.get(b"Nums").expect("nums")).expect("nums array");
+        nums.iter()
+            .step_by(2)
+            .map(|item| item.as_i64().expect("parent tree key"))
+            .collect()
+    }
+
+    fn output_parent_tree(doc: &lopdf::Document) -> Dictionary {
+        let catalog = doc.catalog().expect("catalog");
+        let root = crate::resolve_dict(&doc, catalog.get(b"StructTreeRoot").expect("root"))
+            .expect("struct root dict");
+        crate::resolve_dict(&doc, root.get(b"ParentTree").expect("parent tree"))
+            .expect("parent tree dict")
+    }
+
+    /// N7 (opus-review §3): redrawing page 1 removes only ParentTree
+    /// key 0 (page 1's `/StructParents`); key 1 still references the
+    /// (detached) paragraph, so page 2 keeps its structure mapping.
+    #[tokio::test]
+    async fn redraw_parent_tree_keeps_other_pages_keys_n7() {
+        for kids in [false, true] {
+            let src_bytes = pdf_with_cross_page_paragraph(kids);
+            let tag = if kids { "n7kids" } else { "n7nums" };
+            let src = write_pdf(tag, &src_bytes);
+            let (port, _captured, server) = spawn_mock(Scenario::Happy);
+            let mut config = config_for(port);
+            config.ocr = false;
+            let out = temp_path(tag);
+            redraw_synthetic(&src, &out, 1, "make it blue", &config)
+                .await
+                .expect("redraw");
+            server.join().expect("server thread");
+            let doc = lopdf::Document::load(&out).expect("load output");
+            let parent_tree = output_parent_tree(&doc);
+            if kids {
+                let kids_arr = match parent_tree.get(b"Kids").expect("kids") {
+                    Object::Array(items) => items.clone(),
+                    other => panic!("Kids is {other:?}"),
+                };
+                assert_eq!(kids_arr.len(), 2, "both Kids leaves stay: {kids_arr:?}");
+                let leaf1 = crate::resolve_dict(&doc, &kids_arr[0]).expect("leaf1");
+                assert_eq!(
+                    nums_keys(&doc, &leaf1),
+                    vec![1],
+                    "Kids leaf: only redrawn page key 0 removed, page-2 key 1 kept"
+                );
+                let leaf2 = crate::resolve_dict(&doc, &kids_arr[1]).expect("leaf2");
+                assert_eq!(
+                    nums_keys(&doc, &leaf2),
+                    vec![2],
+                    "Kids leaf2 keys untouched"
+                );
+            } else {
+                assert_eq!(
+                    nums_keys(&doc, &parent_tree),
+                    vec![1, 2],
+                    "only redrawn page key 0 removed; keys 1 and 2 kept"
+                );
+            }
+            let _ = std::fs::remove_file(&src);
+            let _ = std::fs::remove_file(&out);
+        }
+    }
+
+    fn annots_of(doc: &lopdf::Document, page_id: lopdf::ObjectId) -> Vec<Dictionary> {
+        let page = doc.get_dictionary(page_id).expect("page dict");
+        let annots = page.get(b"Annots").expect("annots");
+        let items = match annots {
+            Object::Array(items) => items.clone(),
+            Object::Reference(id) => match doc.get_object(*id).expect("annots array") {
+                Object::Array(items) => items.clone(),
+                other => panic!("annots is {other:?}"),
+            },
+            other => panic!("annots is {other:?}"),
+        };
+        items
+            .iter()
+            .map(|item| crate::resolve_dict(doc, item).expect("annot dict"))
+            .collect()
+    }
+
+    fn annot_by_subtype<'a>(annots: &'a [Dictionary], subtype: &[u8]) -> &'a Dictionary {
+        annots
+            .iter()
+            .find(|dict| matches!(dict.get(b"Subtype"), Ok(Object::Name(name)) if name == subtype))
+            .unwrap_or_else(|| panic!("no annot with subtype {subtype:?}: {annots:?}"))
+    }
+
+    fn annot_numbers(doc: &lopdf::Document, dict: &Dictionary, key: &[u8]) -> Vec<f64> {
+        numbers_from_object(doc, dict.get(key).expect("annot numbers key"))
+            .expect("annot numbers parse")
+    }
+
+    /// P3 fixture: a 90°-rotated page with Ink, Polygon and Line
+    /// annotations carrying `/InkList`, `/Vertices` and `/L`, plus a
+    /// stale page `/Metadata` stream describing the old content.
+    fn rotated90_with_point_list_annots_pdf() -> Vec<u8> {
+        let mut doc = lopdf::Document::load_mem(&razorpdf_core::test_fixtures::draft_status_pdf())
+            .expect("load fixture");
+        let page_id = doc.get_pages()[&1u32];
+        let nums = |values: &[i64]| -> Object {
+            Object::Array(
+                values
+                    .iter()
+                    .map(|v| Object::Integer(*v))
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let rect = nums(&[72, 700, 200, 720]);
+        let mut ink = Dictionary::new();
+        ink.set("Type", Object::Name(b"Annot".to_vec()));
+        ink.set("Subtype", Object::Name(b"Ink".to_vec()));
+        ink.set("Rect", rect.clone());
+        ink.set("InkList", Object::Array(vec![nums(&[72, 700, 200, 720])]));
+        let ink_id = doc.add_object(Object::Dictionary(ink));
+        let mut poly = Dictionary::new();
+        poly.set("Type", Object::Name(b"Annot".to_vec()));
+        poly.set("Subtype", Object::Name(b"Polygon".to_vec()));
+        poly.set("Rect", rect.clone());
+        poly.set("Vertices", nums(&[72, 700, 200, 720, 100, 650]));
+        let poly_id = doc.add_object(Object::Dictionary(poly));
+        let mut line = Dictionary::new();
+        line.set("Type", Object::Name(b"Annot".to_vec()));
+        line.set("Subtype", Object::Name(b"Line".to_vec()));
+        line.set("Rect", rect.clone());
+        line.set("L", nums(&[72, 700, 200, 720]));
+        let line_id = doc.add_object(Object::Dictionary(line));
+        let mut meta_dict = Dictionary::new();
+        meta_dict.set("Type", Object::Name(b"Metadata".to_vec()));
+        meta_dict.set("Subtype", Object::Name(b"XML".to_vec()));
+        let meta_id =
+            crate::add_stream_object(&mut doc, meta_dict, b"<xmp>OLDMETADATA</xmp>".to_vec());
+        let page = doc.get_dictionary_mut(page_id).expect("page dict");
+        page.set("Rotate", Object::Integer(90));
+        page.set(
+            "Annots",
+            Object::Array(vec![
+                Object::Reference(ink_id),
+                Object::Reference(poly_id),
+                Object::Reference(line_id),
+            ]),
+        );
+        page.set("Metadata", Object::Reference(meta_id));
+        let mut buf = Vec::new();
+        doc.save_to(&mut buf).expect("serialize fixture");
+        buf
+    }
+
+    /// P3 (opus-review §3): on a 90° redraw, `/InkList`, `/Vertices`
+    /// and `/L` rotate with `/Rect` (point map `(x, y) -> (y, 612 - x)`
+    /// on the 612x792 box) and the stale page `/Metadata` is dropped.
+    #[tokio::test]
+    async fn redraw_rotated_page_remaps_point_lists_and_drops_metadata_p3() {
+        let src_bytes = rotated90_with_point_list_annots_pdf();
+        let fixture = lopdf::Document::load_mem(&src_bytes).expect("load fixture");
+        let fixture_page = fixture
+            .get_dictionary(fixture.get_pages()[&1u32])
+            .expect("page");
+        assert!(
+            fixture_page.get(b"Metadata").is_ok(),
+            "fixture must carry page Metadata (control)"
+        );
+        let src = write_pdf("p3lists-src", &src_bytes);
+        let (port, _captured, server) = spawn_mock(Scenario::Happy);
+        let mut config = config_for(port);
+        config.ocr = false;
+        let out = temp_path("p3lists-out");
+        redraw_synthetic(&src, &out, 1, "make it blue", &config)
+            .await
+            .expect("redraw rotated");
+        server.join().expect("server thread");
+        let doc = lopdf::Document::load(&out).expect("load output");
+        let page_id = doc.get_pages()[&1u32];
+        let page = doc.get_dictionary(page_id).expect("page dict");
+        assert!(
+            page.get(b"Metadata").is_err(),
+            "stale page /Metadata must be dropped on redraw: {page:?}"
+        );
+        let out_bytes = std::fs::read(&out).expect("read output");
+        assert!(
+            !out_bytes
+                .windows(b"OLDMETADATA".len())
+                .any(|w| w == b"OLDMETADATA"),
+            "old Metadata content must not survive in output bytes"
+        );
+        let annots = annots_of(&doc, page_id);
+        let ink = annot_by_subtype(&annots, b"Ink");
+        let ink_list = match ink.get(b"InkList").expect("inklist") {
+            Object::Array(items) => items.clone(),
+            other => panic!("InkList is {other:?}"),
+        };
+        assert_eq!(ink_list.len(), 1, "one Ink stroke: {ink_list:?}");
+        let stroke = numbers_from_object(&doc, &ink_list[0]).expect("stroke numbers");
+        assert_eq!(
+            stroke,
+            vec![700.0, 540.0, 720.0, 412.0],
+            "InkList points must rotate with the page"
+        );
+        let poly = annot_by_subtype(&annots, b"Polygon");
+        assert_eq!(
+            annot_numbers(&doc, poly, b"Vertices"),
+            vec![700.0, 540.0, 720.0, 412.0, 650.0, 512.0],
+            "Vertices must rotate with the page"
+        );
+        let line = annot_by_subtype(&annots, b"Line");
+        assert_eq!(
+            annot_numbers(&doc, line, b"L"),
+            vec![700.0, 540.0, 720.0, 412.0],
+            "/L endpoints must rotate with the page"
         );
         let _ = std::fs::remove_file(&src);
         let _ = std::fs::remove_file(&out);
