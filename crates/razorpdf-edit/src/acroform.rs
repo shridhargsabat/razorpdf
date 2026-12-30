@@ -26,8 +26,13 @@
 //!   stream's own `/BBox`/`/Matrix` mapping onto the widget `/Rect`,
 //!   with the appearance's real `/Resources` travelling with it, so a
 //!   name collision with page resources cannot restyle either side).
-//!   A field with a value but no `/AP` gets a generated appearance
-//!   rather than being dropped; hidden widgets are never baked.
+//!   A field with a value but no `/AP` — or with an EMPTY `/AP`
+//!   stream — gets a generated appearance rather than being dropped;
+//!   hidden widgets are never baked. A valued field whose appearance
+//!   still cannot be drawn (degenerate `/Rect`, no page, or a state
+//!   no appearance can be synthesised for) is kept as a live widget
+//!   and reported in [`FillFormReport::unflattenable`] instead of
+//!   being silently discarded.
 //!   Multi-line text fields are drawn on one line.
 //! - Signature fields cannot be filled (no signing key material here);
 //!   attempting to fill one is an [`EditError::UnsupportedField`].
@@ -890,6 +895,74 @@ fn widget_appearance_stream(doc: &Document, widget_id: ObjectId) -> Option<Objec
     }
 }
 
+/// Whether an appearance stream carries no drawable content (the
+/// same decompressed-or-raw view [`flatten_widget`] bakes from).
+fn appearance_stream_is_empty(doc: &Document, ap_id: ObjectId) -> bool {
+    match doc.get_object(ap_id) {
+        Ok(Object::Stream(stream)) => stream
+            .decompressed_content()
+            .map(|bytes| bytes.is_empty())
+            .unwrap_or_else(|_| stream.content.is_empty()),
+        _ => true,
+    }
+}
+
+/// Whether a widget currently has an appearance [`flatten_widget`]
+/// can bake: a resolvable, non-empty appearance stream on a
+/// non-degenerate `/Rect`.
+fn widget_appearance_is_drawable(doc: &Document, widget_id: ObjectId) -> bool {
+    let Some(ap_id) = widget_appearance_stream(doc, widget_id) else {
+        return false;
+    };
+    if appearance_stream_is_empty(doc, ap_id) {
+        return false;
+    }
+    let rect = widget_rect(doc, widget_id);
+    rect.iter().all(|v| v.is_finite()) && rect[2] > rect[0] && rect[3] > rect[1]
+}
+
+/// Whether the field carries a value that is meant to be SEEN (so
+/// losing it on flatten loses content). Pushbuttons carry no
+/// persistent value; an unchecked button (`Off`) draws nothing, so
+/// its empty `/Off` appearance loses nothing either.
+fn field_has_display_value(doc: &Document, info: &FieldInfo) -> bool {
+    match &info.field_type {
+        FieldType::Text | FieldType::Dropdown | FieldType::Other(_) => {
+            field_value(doc, info.field_id).is_some_and(|v| !v.is_empty())
+        }
+        FieldType::Checkbox | FieldType::Radio => {
+            field_value(doc, info.field_id).is_some_and(|v| !v.is_empty() && v != "Off")
+        }
+        FieldType::PushButton => false,
+    }
+}
+
+/// [`field_has_display_value`] refined per widget: a button widget
+/// only displays a value when IT is the selected one (its `/AS`, or
+/// the field `/V` naming its export for multi-widget groups).
+fn widget_has_display_value(doc: &Document, info: &FieldInfo, widget_id: ObjectId) -> bool {
+    match &info.field_type {
+        FieldType::Checkbox | FieldType::Radio => {
+            if let Some(as_name) = doc
+                .get_dictionary(widget_id)
+                .ok()
+                .and_then(|dict| dict_get_name(dict, b"AS"))
+            {
+                let shown = String::from_utf8_lossy(&as_name).into_owned();
+                return !shown.is_empty() && shown != "Off";
+            }
+            let Some(value) = field_value(doc, info.field_id) else {
+                return false;
+            };
+            if value.is_empty() || value == "Off" {
+                return false;
+            }
+            info.widgets.len() == 1 || widget_on_state(doc, widget_id) == value
+        }
+        _ => field_has_display_value(doc, info),
+    }
+}
+
 /// Whether a widget annotation is hidden for flatten purposes.
 /// Only the Hidden (2) and NoView (32) bits hide a widget. The
 /// Invisible bit (1) applies only to non-widget annotation types —
@@ -938,13 +1011,19 @@ fn appearance_matrix(doc: &Document, dict: &Dictionary) -> [f64; 6] {
 
 /// Generate a missing appearance for a widget that carries a field
 /// value, so flattening never silently drops the value with the widget.
-/// Widgets that already resolve an appearance stream (including an
-/// empty `/Off` state) are left untouched.
+/// Widgets that already resolve a NON-EMPTY appearance stream are left
+/// untouched. An existing but EMPTY appearance stream is treated as
+/// missing (D8 residual): `widget_appearance_stream` alone cannot
+/// distinguish "draws nothing because the state is /Off" from "draws
+/// nothing although the field is valued" — the button arm below keeps
+/// the empty `/Off` stream when the displayed state is off.
 fn ensure_widget_appearance(doc: &mut Document, info: &FieldInfo, widget_id: ObjectId) {
     if widget_is_hidden(doc, widget_id) {
         return;
     }
-    if widget_appearance_stream(doc, widget_id).is_some() {
+    if widget_appearance_stream(doc, widget_id)
+        .is_some_and(|ap_id| !appearance_stream_is_empty(doc, ap_id))
+    {
         return;
     }
     match &info.field_type {
@@ -987,6 +1066,13 @@ fn ensure_widget_appearance(doc: &mut Document, info: &FieldInfo, widget_id: Obj
                 Some(name) if name != "Off" && !name.is_empty() => (name.to_string(), true),
                 _ => (widget_on_state(doc, widget_id), false),
             };
+            // An existing (necessarily empty, per the guard above)
+            // appearance for the /Off display state is correct as-is:
+            // regenerating would only replace it with another empty
+            // stream. Keep it; the valued/on case falls through.
+            if !show_on && widget_appearance_stream(doc, widget_id).is_some() {
+                return;
+            }
             let rect = widget_rect(doc, widget_id);
             let on_id = button_state_stream(doc, rect, true);
             let off_id = button_state_stream(doc, rect, false);
@@ -1009,27 +1095,9 @@ fn ensure_widget_appearance(doc: &mut Document, info: &FieldInfo, widget_id: Obj
     }
 }
 
-/// Bake one widget's appearance into page content and detach the
-/// widget annotation. The appearance is always placed as a Form XObject:
-/// the stream keeps its own real `/Resources` (read from its `/Resources`
-/// entry, never merged into the page), so an AP resource name that
-/// collides with a different page resource cannot restyle either side.
-/// The placement honours the spec mapping — the appearance's
-/// `/Matrix`-transformed `/BBox` is scaled/translated onto the widget
-/// `/Rect`. Hidden widgets are detached without being baked.
-///
-/// Returns the page-content bytes that draw this widget (the caller
-/// concatenates one page's widgets and appends them in a SINGLE
-/// stream, so the page is `q`-wrapped once rather than once per widget
-/// — N7), or `None` when nothing is baked (hidden, no appearance,
-/// degenerate rect/content).
-fn flatten_widget(
-    doc: &mut Document,
-    widget_id: ObjectId,
-    page_id: ObjectId,
-    counter: &mut u32,
-) -> Option<Vec<u8>> {
-    // Detach from /Annots first (bake may re-read the dict).
+/// Remove a widget from its page's `/Annots` (dropping the entry
+/// when it was the last annotation).
+fn detach_widget_from_page(doc: &mut Document, widget_id: ObjectId, page_id: ObjectId) {
     if let Ok(page) = doc.get_dictionary(page_id).cloned() {
         if let Ok(annots_obj) = page.get(b"Annots").cloned() {
             let items: Vec<Object> = match &annots_obj {
@@ -1053,10 +1121,32 @@ fn flatten_widget(
             }
         }
     }
+}
 
-    if widget_is_hidden(doc, widget_id) {
-        return None;
-    }
+/// Bake one widget's appearance into page content and detach the
+/// widget annotation. The appearance is always placed as a Form XObject:
+/// the stream keeps its own real `/Resources` (read from its `/Resources`
+/// entry, never merged into the page), so an AP resource name that
+/// collides with a different page resource cannot restyle either side.
+/// The placement honours the spec mapping — the appearance's
+/// `/Matrix`-transformed `/BBox` is scaled/translated onto the widget
+/// `/Rect`. Hidden widgets are the caller's concern: it detaches and
+/// reports them without calling this.
+///
+/// Returns the page-content bytes that draw this widget (the caller
+/// concatenates one page's widgets and appends them in a SINGLE
+/// stream, so the page is `q`-wrapped once rather than once per widget
+/// — N7), or `None` when nothing is baked (no appearance, degenerate
+/// rect/content). The widget is detached from `/Annots` only AFTER
+/// every `None` check has passed, so a `None` return leaves the
+/// widget attached — the caller can keep and report a valued field
+/// instead of losing it (D8 residual).
+fn flatten_widget(
+    doc: &mut Document,
+    widget_id: ObjectId,
+    page_id: ObjectId,
+    counter: &mut u32,
+) -> Option<Vec<u8>> {
     let ap_id = widget_appearance_stream(doc, widget_id)?;
     let rect = widget_rect(doc, widget_id);
     let rect_w = rect[2] - rect[0];
@@ -1120,6 +1210,10 @@ fn flatten_widget(
     let tx = rect[0] - bx0 * sx;
     let ty = rect[1] - by0 * sy;
 
+    // Every bail-out is behind us: detach now, so a `None` above
+    // leaves the widget attached for the caller to keep/report.
+    detach_widget_from_page(doc, widget_id, page_id);
+
     // Normalize the appearance stream dict before `Do` references it as
     // a Form XObject: a bare-dict AP stream (no /Subtype, no /BBox) is
     // dropped by real renderers ("XObject subtype is missing" / "Bad
@@ -1177,6 +1271,126 @@ fn flatten_widget(
     Some(content.into_bytes())
 }
 
+/// Drop every field/widget id in `removed_fields`/`removed_widgets`
+/// from a `/Fields` (or `/Kids`) id list, recursing into kept nodes
+/// and dropping a node whose kids all vanished. Returns the kept ids.
+fn clean_field_tree(
+    doc: &mut Document,
+    ids: Vec<ObjectId>,
+    removed_fields: &HashSet<ObjectId>,
+    removed_widgets: &HashSet<ObjectId>,
+    depth: usize,
+) -> Vec<ObjectId> {
+    let mut kept = Vec::new();
+    for id in ids {
+        if removed_fields.contains(&id) || removed_widgets.contains(&id) {
+            continue;
+        }
+        let kids: Vec<ObjectId> = doc
+            .get_dictionary(id)
+            .ok()
+            .and_then(|dict| dict.get(b"Kids").ok().cloned())
+            .map(|obj| match &obj {
+                Object::Array(items) => {
+                    items.iter().filter_map(|i| i.as_reference().ok()).collect()
+                }
+                Object::Reference(kid_list) => match doc.get_object(*kid_list) {
+                    Ok(Object::Array(items)) => {
+                        items.iter().filter_map(|i| i.as_reference().ok()).collect()
+                    }
+                    _ => Vec::new(),
+                },
+                _ => Vec::new(),
+            })
+            .unwrap_or_default();
+        if !kids.is_empty() && depth <= MAX_OBJECT_DEPTH {
+            let kept_kids = clean_field_tree(
+                doc,
+                kids.clone(),
+                removed_fields,
+                removed_widgets,
+                depth + 1,
+            );
+            if kept_kids.is_empty() {
+                continue;
+            }
+            if kept_kids.len() != kids.len() {
+                if let Ok(dict) = doc.get_dictionary_mut(id) {
+                    dict.set(
+                        "Kids",
+                        Object::Array(
+                            kept_kids
+                                .iter()
+                                .map(|kid| Object::Reference(*kid))
+                                .collect(),
+                        ),
+                    );
+                }
+            }
+        }
+        kept.push(id);
+    }
+    kept
+}
+
+/// Rewrite the catalog `/AcroForm /Fields` tree keeping only the
+/// fields that were NOT flattened (the unflattenable survivors):
+/// fully-flattened fields and baked widgets of surviving fields are
+/// removed, so [`list_fields`] on the output shows exactly the kept
+/// fields. Used instead of dropping `/AcroForm` when any valued
+/// field could not be flattened.
+fn retain_unflattened_fields(
+    doc: &mut Document,
+    removed_fields: &HashSet<ObjectId>,
+    removed_widgets: &HashSet<ObjectId>,
+) {
+    let Ok(catalog_id) = doc.trailer.get(b"Root").and_then(Object::as_reference) else {
+        return;
+    };
+    let Some(acro_obj) = doc
+        .get_dictionary(catalog_id)
+        .ok()
+        .and_then(|catalog| catalog.get(b"AcroForm").ok().cloned())
+    else {
+        return;
+    };
+    let Some(acro) = resolve_dict(doc, &acro_obj) else {
+        return;
+    };
+    let top_ids: Vec<ObjectId> = acro
+        .get(b"Fields")
+        .ok()
+        .cloned()
+        .map(|obj| match &obj {
+            Object::Array(items) => items.iter().filter_map(|i| i.as_reference().ok()).collect(),
+            Object::Reference(list_id) => match doc.get_object(*list_id) {
+                Ok(Object::Array(items)) => {
+                    items.iter().filter_map(|i| i.as_reference().ok()).collect()
+                }
+                _ => Vec::new(),
+            },
+            _ => Vec::new(),
+        })
+        .unwrap_or_default();
+    let kept = clean_field_tree(doc, top_ids, removed_fields, removed_widgets, 0);
+    let fields_array = Object::Array(kept.iter().map(|id| Object::Reference(*id)).collect());
+    match acro_obj {
+        Object::Reference(acro_id) => {
+            if let Ok(dict) = doc.get_dictionary_mut(acro_id) {
+                dict.set("Fields", fields_array);
+            }
+        }
+        Object::Dictionary(_) => {
+            if let Ok(catalog) = doc.get_dictionary_mut(catalog_id) {
+                if let Ok(Object::Dictionary(acro_dict)) = catalog.get_mut(b"AcroForm") {
+                    acro_dict.set("Fields", fields_array);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 /// What [`fill_form_with_report`] did beyond writing the output.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize)]
 pub struct FillFormReport {
@@ -1185,6 +1399,14 @@ pub struct FillFormReport {
     /// [`fill_form_with_report`]). Empty when nothing was skipped or
     /// `flatten` was false.
     pub hidden_skipped: Vec<String>,
+    /// Fully-qualified names of VALUED, visible fields that could
+    /// not be flattened (no drawable appearance could be generated:
+    /// empty `/AP` that regeneration cannot fix, degenerate `/Rect`,
+    /// or no page). Their widgets are KEPT as live
+    /// form fields in the output (with `/AcroForm` retained for them)
+    /// instead of being silently dropped, and the names are reported
+    /// here. Empty when nothing was kept or `flatten` was false.
+    pub unflattenable: Vec<String>,
 }
 
 /// Fill AcroForm fields in `input`, writing `out`.
@@ -1200,9 +1422,13 @@ pub struct FillFormReport {
 /// the `/F` Hidden or NoView bits are detached without being baked and
 /// their field names are reported in
 /// [`FillFormReport::hidden_skipped`] instead of being dropped silently
-/// (N16). All widgets of a page bake into ONE appended content stream,
-/// so each page is `q`-wrapped once no matter how many widgets it
-/// carries (N7).
+/// (N16). A valued, visible field whose appearance still cannot be
+/// drawn after generation is KEPT as a live widget (`/AcroForm` is
+/// retained for the kept fields only) and reported in
+/// [`FillFormReport::unflattenable`] — never silently discarded
+/// (D8 residual). All widgets of a page bake into ONE appended content
+/// stream, so each page is `q`-wrapped once no matter how many widgets
+/// it carries (N7).
 ///
 /// # Limits
 ///
@@ -1259,13 +1485,39 @@ pub fn fill_form_with_report(
     if flatten {
         // Bake every widget (filled or not) that has an appearance,
         // then drop the whole AcroForm: remaining widget objects
-        // become unreachable and are pruned below.
+        // become unreachable and are pruned below. Valued, visible
+        // widgets that still cannot be drawn are kept live and
+        // reported in `unflattenable` instead (D8 residual).
         let mut counter = 0u32;
         let mut widgets: Vec<(ObjectId, ObjectId, usize)> = Vec::new();
+        let mut kept_fields: HashSet<ObjectId> = HashSet::new();
+        let mut kept_widgets: HashSet<ObjectId> = HashSet::new();
         for (idx, info) in fields.iter().enumerate() {
+            if info.widgets.is_empty() {
+                // A widget-less, value-only field has no appearance,
+                // page, or rect — nothing was ever drawn for it, so
+                // flatten removes it with the AcroForm as before
+                // (pinned by the CLI wire fixture's widget-less
+                // field). The keep-and-report path below is for
+                // WIDGETS whose appearance cannot be baked.
+                continue;
+            }
             for widget_id in &info.widgets {
-                if let Some(page_id) = widget_page(&doc, *widget_id) {
-                    widgets.push((*widget_id, page_id, idx));
+                match widget_page(&doc, *widget_id) {
+                    Some(page_id) => widgets.push((*widget_id, page_id, idx)),
+                    None => {
+                        if widget_is_hidden(&doc, *widget_id) {
+                            if !report.hidden_skipped.contains(&info.name) {
+                                report.hidden_skipped.push(info.name.clone());
+                            }
+                        } else if widget_has_display_value(&doc, info, *widget_id) {
+                            kept_fields.insert(info.field_id);
+                            kept_widgets.insert(*widget_id);
+                            if !report.unflattenable.contains(&info.name) {
+                                report.unflattenable.push(info.name.clone());
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1274,29 +1526,81 @@ pub fn fill_form_with_report(
         // `add_page_content`, not once per widget.
         let mut per_page: Vec<(ObjectId, Vec<u8>)> = Vec::new();
         for (widget_id, page_id, idx) in widgets {
-            // Generate a missing appearance first (never drop a valued
-            // field), then bake it — hidden widgets are skipped inside
-            // both steps and reported here (N16).
-            ensure_widget_appearance(&mut doc, &fields[idx], widget_id);
-            if widget_is_hidden(&doc, widget_id)
-                && !report.hidden_skipped.contains(&fields[idx].name)
-            {
-                report.hidden_skipped.push(fields[idx].name.clone());
+            let info = &fields[idx];
+            // Read "valued" BEFORE ensuring an appearance:
+            // generation may rewrite a button widget's /AS (the
+            // multi-widget no-/AS case sets /Off), which would mask
+            // the /V-driven display value the check exists to catch.
+            let valued = widget_has_display_value(&doc, info, widget_id);
+            // Generate a missing (or empty) appearance first (never
+            // drop a valued field), then bake it — hidden widgets are
+            // detached without being baked and reported here (N16).
+            ensure_widget_appearance(&mut doc, info, widget_id);
+            if widget_is_hidden(&doc, widget_id) {
+                if !report.hidden_skipped.contains(&info.name) {
+                    report.hidden_skipped.push(info.name.clone());
+                }
+                detach_widget_from_page(&mut doc, widget_id, page_id);
+                continue;
             }
-            if let Some(content) = flatten_widget(&mut doc, widget_id, page_id, &mut counter) {
-                match per_page.iter_mut().find(|(id, _)| *id == page_id) {
+            if valued && !widget_appearance_is_drawable(&doc, widget_id) {
+                // Nothing drawable to bake (degenerate rect, or an
+                // empty appearance regeneration cannot fix): keep the
+                // widget attached and report the field.
+                kept_fields.insert(info.field_id);
+                kept_widgets.insert(widget_id);
+                if !report.unflattenable.contains(&info.name) {
+                    report.unflattenable.push(info.name.clone());
+                }
+                continue;
+            }
+            match flatten_widget(&mut doc, widget_id, page_id, &mut counter) {
+                Some(content) => match per_page.iter_mut().find(|(id, _)| *id == page_id) {
                     Some((_, bytes)) => bytes.extend_from_slice(&content),
                     None => per_page.push((page_id, content)),
+                },
+                None if valued => {
+                    // Drawable by the check above yet unbakeable
+                    // (e.g. placement overflowed): flatten_widget
+                    // leaves the widget attached, so keep + report.
+                    kept_fields.insert(info.field_id);
+                    kept_widgets.insert(widget_id);
+                    if !report.unflattenable.contains(&info.name) {
+                        report.unflattenable.push(info.name.clone());
+                    }
+                }
+                None => {
+                    // Unvalued and undrawable (empty text field,
+                    // unchecked /Off): nothing is lost by removing
+                    // the widget, as before.
+                    detach_widget_from_page(&mut doc, widget_id, page_id);
                 }
             }
         }
         for (page_id, content) in per_page {
             add_page_content(&mut doc, page_id, content, false)?;
         }
-        if let Ok(catalog_id) = doc.trailer.get(b"Root").and_then(Object::as_reference) {
-            if let Ok(catalog) = doc.get_dictionary_mut(catalog_id) {
-                let _ = catalog.remove(b"AcroForm");
+        if kept_fields.is_empty() {
+            if let Ok(catalog_id) = doc.trailer.get(b"Root").and_then(Object::as_reference) {
+                if let Ok(catalog) = doc.get_dictionary_mut(catalog_id) {
+                    let _ = catalog.remove(b"AcroForm");
+                }
             }
+        } else {
+            // Retain /AcroForm for the survivors only: fully-flattened
+            // fields (and baked widgets of surviving fields) leave the
+            // field tree; kept widgets stay attached to their pages.
+            let removed_fields: HashSet<ObjectId> = fields
+                .iter()
+                .map(|info| info.field_id)
+                .filter(|id| !kept_fields.contains(id))
+                .collect();
+            let removed_widgets: HashSet<ObjectId> = fields
+                .iter()
+                .flat_map(|info| info.widgets.iter().copied())
+                .filter(|id| !kept_widgets.contains(id))
+                .collect();
+            retain_unflattened_fields(&mut doc, &removed_fields, &removed_widgets);
         }
         doc.prune_objects();
     }
@@ -2077,6 +2381,235 @@ mod tests {
             content.windows(8).any(|w| w == b"KeepMe99"),
             "value without /AP vanished on flatten: {}",
             String::from_utf8_lossy(&content)
+        );
+        for p in [&src, &out] {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+
+    #[test]
+    fn flatten_value_with_empty_ap_stream_is_regenerated_and_baked() {
+        // D8 residual: a valued field whose /AP stream exists but is
+        // EMPTY must not vanish on flatten — a fresh appearance is
+        // generated from /V and baked like the no-/AP case.
+        let mut doc = Document::with_version("1.7");
+        let content_id = crate::add_stream_object(
+            &mut doc,
+            Dictionary::new(),
+            b"BT /F1 11 Tf 72 700 Td (PageHead) Tj ET\n".to_vec(),
+        );
+        let ap_id = crate::add_stream_object(&mut doc, Dictionary::new(), Vec::new());
+        let mut ap = Dictionary::new();
+        ap.set("N", Object::Reference(ap_id));
+        let widget_id = merged_widget(
+            &mut doc,
+            "Tx",
+            "EmptyAP",
+            Object::string_literal("KeepMe99"),
+            (72.0, 620.0, 300.0, 640.0),
+            &[
+                ("AP", Object::Dictionary(ap)),
+                ("DA", Object::string_literal("/Helv 12 Tf 0 g")),
+            ],
+        );
+        let src = finish_doc(
+            &mut doc,
+            "flatemptyap",
+            vec![widget_id],
+            vec![widget_id],
+            content_id,
+            None,
+        );
+        let out = temp_path("flatemptyap-out");
+        let report = fill_form_with_report(&src, &out, &BTreeMap::new(), true)
+            .expect("flatten empty-AP field");
+        assert!(
+            report.unflattenable.is_empty() && report.hidden_skipped.is_empty(),
+            "regenerated field must not be reported: {report:?}"
+        );
+        assert!(
+            list_fields(&out).expect("list flattened").is_empty(),
+            "fields must be removed"
+        );
+        let content = page_content_bytes(&out);
+        assert!(
+            content.windows(8).any(|w| w == b"KeepMe99"),
+            "value with empty /AP vanished on flatten: {}",
+            String::from_utf8_lossy(&content)
+        );
+        for p in [&src, &out] {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+
+    #[test]
+    fn flatten_checked_value_with_empty_ap_stream_bakes_mark() {
+        // D8 residual (button branch): a checked checkbox whose
+        // selected /AP state stream is empty must still bake its
+        // mark instead of silently flattening to nothing.
+        let mut doc = Document::with_version("1.7");
+        let content_id = crate::add_stream_object(
+            &mut doc,
+            Dictionary::new(),
+            b"BT /F1 11 Tf 72 700 Td (PageHead) Tj ET\n".to_vec(),
+        );
+        let yes_id = crate::add_stream_object(&mut doc, Dictionary::new(), Vec::new());
+        let off_id = crate::add_stream_object(&mut doc, Dictionary::new(), Vec::new());
+        let mut normal = Dictionary::new();
+        normal.set(b"Yes", Object::Reference(yes_id));
+        normal.set(b"Off", Object::Reference(off_id));
+        let mut ap = Dictionary::new();
+        ap.set("N", Object::Dictionary(normal));
+        let widget_id = merged_widget(
+            &mut doc,
+            "Btn",
+            "Subscribe",
+            Object::Name(b"Yes".to_vec()),
+            (72.0, 590.0, 86.0, 604.0),
+            &[
+                ("AP", Object::Dictionary(ap)),
+                ("AS", Object::Name(b"Yes".to_vec())),
+            ],
+        );
+        let src = finish_doc(
+            &mut doc,
+            "flatemptybtn",
+            vec![widget_id],
+            vec![widget_id],
+            content_id,
+            None,
+        );
+        let out = temp_path("flatemptybtn-out");
+        fill_form(&src, &out, &BTreeMap::new(), true).expect("flatten empty-AP checkbox");
+        assert!(
+            list_fields(&out).expect("list flattened").is_empty(),
+            "fields must be removed"
+        );
+        let content = page_content_bytes(&out);
+        let as_text = String::from_utf8_lossy(&content);
+        assert!(
+            as_text.contains(" l ") && as_text.contains(" S"),
+            "checked mark from empty /AP was not baked: {as_text}"
+        );
+        for p in [&src, &out] {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+
+    #[test]
+    fn flatten_valued_field_with_degenerate_rect_is_kept_not_dropped() {
+        // D8 residual (undrawable shape): a valued visible field
+        // whose widget rect has zero width cannot be baked at any
+        // size — its value must survive flatten as a live field, and
+        // an unvalued sibling must still be removed.
+        let mut doc = Document::with_version("1.7");
+        let content_id = crate::add_stream_object(
+            &mut doc,
+            Dictionary::new(),
+            b"BT /F1 11 Tf 72 700 Td (PageHead) Tj ET\n".to_vec(),
+        );
+        let degenerate_id = merged_widget(
+            &mut doc,
+            "Tx",
+            "Degenerate",
+            Object::string_literal("KeepMe99"),
+            (72.0, 620.0, 72.0, 640.0),
+            &[("DA", Object::string_literal("/Helv 12 Tf 0 g"))],
+        );
+        let ap_id = crate::add_stream_object(&mut doc, Dictionary::new(), Vec::new());
+        let mut ap = Dictionary::new();
+        ap.set("N", Object::Reference(ap_id));
+        let empty_id = merged_widget(
+            &mut doc,
+            "Tx",
+            "EmptyValued",
+            Object::string_literal(""),
+            (72.0, 580.0, 300.0, 600.0),
+            &[
+                ("AP", Object::Dictionary(ap)),
+                ("DA", Object::string_literal("/Helv 12 Tf 0 g")),
+            ],
+        );
+        let src = finish_doc(
+            &mut doc,
+            "flatdegen",
+            vec![degenerate_id, empty_id],
+            vec![degenerate_id, empty_id],
+            content_id,
+            None,
+        );
+        let out = temp_path("flatdegen-out");
+        let report = fill_form_with_report(&src, &out, &BTreeMap::new(), true)
+            .expect("flatten degenerate field");
+        assert_eq!(
+            report.unflattenable,
+            vec!["Degenerate".to_string()],
+            "undrawable valued field must be reported: {report:?}"
+        );
+        assert!(
+            report.hidden_skipped.is_empty(),
+            "unvalued sibling must not be reported hidden: {report:?}"
+        );
+        let fields = list_fields(&out).expect("list flattened");
+        assert_eq!(
+            fields.len(),
+            1,
+            "only the undrawable valued field may remain: {fields:?}"
+        );
+        assert_eq!(fields[0].name, "Degenerate", "{fields:?}");
+        assert_eq!(
+            fields[0].value.as_deref(),
+            Some("KeepMe99"),
+            "valued field value vanished on flatten: {fields:?}"
+        );
+        for p in [&src, &out] {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+
+    #[test]
+    fn flatten_widgetless_value_only_field_is_removed_with_acroform() {
+        // Contract pin (CLI wire fixture shape): a widget-less,
+        // value-only field was never drawn anywhere, so flatten
+        // removes it with the AcroForm and does NOT report it as
+        // unflattenable — the keep path is for widgets only.
+        let mut doc = Document::with_version("1.7");
+        let content_id = crate::add_stream_object(
+            &mut doc,
+            Dictionary::new(),
+            b"BT /F1 11 Tf 72 700 Td (PageHead) Tj ET\n".to_vec(),
+        );
+        let widget_id = merged_widget(
+            &mut doc,
+            "Tx",
+            "Visible",
+            Object::string_literal("Seen77"),
+            (72.0, 620.0, 300.0, 640.0),
+            &[("DA", Object::string_literal("/Helv 12 Tf 0 g"))],
+        );
+        let mut orphan = Dictionary::new();
+        orphan.set("FT", Object::Name(b"Tx".to_vec()));
+        orphan.set("T", Object::string_literal("Orphan"));
+        orphan.set("V", Object::string_literal("secret"));
+        let orphan_id = doc.add_object(Object::Dictionary(orphan));
+        let src = finish_doc(
+            &mut doc,
+            "flatwidgetless",
+            vec![widget_id],
+            vec![widget_id, orphan_id],
+            content_id,
+            None,
+        );
+        let out = temp_path("flatwidgetless-out");
+        let report =
+            fill_form_with_report(&src, &out, &BTreeMap::new(), true).expect("flatten widgetless");
+        assert!(
+            report.unflattenable.is_empty() && report.hidden_skipped.is_empty(),
+            "widget-less field must not be reported: {report:?}"
+        );
+        assert!(
+            list_fields(&out).expect("list flattened").is_empty(),
+            "widget-less field must be removed with the AcroForm"
         );
         for p in [&src, &out] {
             let _ = std::fs::remove_file(p);
