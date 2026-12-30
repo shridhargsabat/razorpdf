@@ -224,6 +224,73 @@ def test_canvas_source_kwarg():
         raise AssertionError("expected ValueError")
 
 
+def _hidden_field_pdf_bytes():
+    # Minimal one-page PDF whose only field is a text widget with
+    # /F 36 (Print|NoView - hidden for flatten purposes, N14).
+    # Hand-assembled with a computed xref table.
+    def stream_obj(dict_extra, body):
+        head = f"<< {dict_extra} /Length {len(body)} >>\nstream\n".encode()
+        return head + body + b"\nendstream"
+
+    objs = [
+        b"<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [5 0 R] >> >>",
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R "
+        b"/Annots [5 0 R] /Resources << /Font << /F1 6 0 R >> >> >>",
+        stream_obj("", b"BT /F1 11 Tf 72 700 Td (Hidden page) Tj ET"),
+        b"<< /Type /Annot /Subtype /Widget /FT /Tx /T (SecretField) "
+        b"/V (shh-value) /Rect [72 620 272 640] /F 36 "
+        b"/DA (/Helv 12 Tf 0 g) /AP << /N 7 0 R >> >>",
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica "
+        b"/Encoding /WinAnsiEncoding >>",
+        stream_obj(
+            "/Type /XObject /Subtype /Form /BBox [0 0 200 20] "
+            "/Resources << /Font << /F1 6 0 R >> >>",
+            b"BT /F1 11 Tf 2 5 Td (shh-value) Tj ET",
+        ),
+    ]
+    out = bytearray(b"%PDF-1.7\n")
+    offsets = []
+    for i, obj in enumerate(objs, start=1):
+        offsets.append(len(out))
+        out += f"{i} 0 obj\n".encode() + obj + b"\nendobj\n"
+    xref = len(out)
+    out += f"xref\n0 {len(objs) + 1}\n0000000000 65535 f \n".encode()
+    for offset in offsets:
+        out += f"{offset:010d} 00000 n \n".encode()
+    out += (
+        f"trailer\n<< /Size {len(objs) + 1} /Root 1 0 R >>\n"
+        f"startxref\n{xref}\n%%EOF\n"
+    ).encode()
+    return bytes(out)
+
+
+def test_fill_form_flatten_reports_hidden_skipped():
+    import razorpdf
+
+    src = "/tmp/razorpdf-py-hidden.pdf"
+    out = "/tmp/razorpdf-py-hidden-out.pdf"
+    with open(src, "wb") as fh:
+        fh.write(_hidden_field_pdf_bytes())
+    # Non-vacuity: the fixture really carries the hidden field.
+    before = razorpdf.form_fields(src)
+    assert len(before) == 1, before
+    assert before[0]["name"] == "SecretField", before
+
+    result = razorpdf.fill_form(
+        src, out, {"SecretField": "new-value"}, flatten=True
+    )
+    assert result["hidden_skipped"] == ["SecretField"], result
+    assert result["filled"] == 1, result
+    assert result["flatten"] is True, result
+    assert os.path.exists(out), result
+    assert razorpdf.form_fields(out) == [], "flattened output keeps no fields"
+
+    # Without flatten nothing is skipped: key present, empty list.
+    result2 = razorpdf.fill_form(src, out, {"SecretField": "new-value"})
+    assert result2["hidden_skipped"] == [], result2
+
+
 def test_threads_parse_concurrently():
     import razorpdf
 
@@ -244,6 +311,7 @@ def main():
         test_messy_without_vlm_keeps_raw_text,
         test_missing_file_raises,
         test_canvas_source_kwarg,
+        test_fill_form_flatten_reports_hidden_skipped,
         test_threads_parse_concurrently,
     ]
     for test in tests:

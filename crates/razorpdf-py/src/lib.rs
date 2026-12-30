@@ -591,8 +591,9 @@ fn form_fields(py: Python<'_>, path: &str) -> PyResult<Py<PyAny>> {
 ///
 /// `values` maps field names to strings or booleans. Unknown names
 /// raise rather than being ignored. With `flatten=True`, appearances
-/// are baked into page content and all widgets are removed. Returns
-/// `{output, flatten, filled}`.
+/// are baked into page content and all widgets are removed; hidden
+/// widgets are skipped and their field names reported. Returns
+/// `{output, flatten, filled, hidden_skipped}`.
 #[pyfunction]
 #[pyo3(signature = (path, output, values, flatten=false))]
 fn fill_form(
@@ -619,17 +620,23 @@ fn fill_form(
     }
     let count = converted.len();
     let (path, output) = (path.to_string(), output.to_string());
-    py.detach(|| {
-        razorpdf_edit::fill_form(
-            std::path::Path::new(&path),
-            std::path::Path::new(&output),
-            &converted,
-            flatten,
-        )
-        .map_err(|e| e.to_string())
-    })
-    .map_err(PyRuntimeError::new_err)?;
-    let value = serde_json::json!({"output": output, "flatten": flatten, "filled": count});
+    let report = py
+        .detach(|| {
+            razorpdf_edit::fill_form_with_report(
+                std::path::Path::new(&path),
+                std::path::Path::new(&output),
+                &converted,
+                flatten,
+            )
+            .map_err(|e| e.to_string())
+        })
+        .map_err(PyRuntimeError::new_err)?;
+    let value = serde_json::json!({
+        "output": output,
+        "flatten": flatten,
+        "filled": count,
+        "hidden_skipped": report.hidden_skipped,
+    });
     Ok(pythonize::pythonize(py, &value)?.unbind())
 }
 
