@@ -43,6 +43,8 @@ pub enum FieldType {
     Checkbox,
     /// `/FT /Btn` with the radio flag (`/Ff` bit 16).
     Radio,
+    /// `/FT /Btn` with the pushbutton flag (`/Ff` bit 17).
+    PushButton,
     /// `/FT /Ch`
     Dropdown,
     /// Anything else (e.g. signature), keeping the raw `/FT` name.
@@ -55,6 +57,7 @@ impl Serialize for FieldType {
             FieldType::Text => "text",
             FieldType::Checkbox => "checkbox",
             FieldType::Radio => "radio",
+            FieldType::PushButton => "pushbutton",
             FieldType::Dropdown => "dropdown",
             FieldType::Other(raw) => raw.as_str(),
         };
@@ -88,7 +91,7 @@ impl FieldValue {
 pub struct FormField {
     /// Fully-qualified field name (`Parent.Child` for nested fields).
     pub name: String,
-    /// Field kind (`text`/`checkbox`/`radio`/`dropdown`/other).
+    /// Field kind (`text`/`checkbox`/`radio`/`pushbutton`/`dropdown`/other).
     #[serde(rename = "type")]
     pub field_type: FieldType,
     /// Current `/V` value, when present (checkbox/radio export names
@@ -155,13 +158,23 @@ fn dict_get_i64(doc: &Document, dict: &Dictionary, key: &[u8]) -> Option<i64> {
     }
 }
 
+/// `/Ff` flag bits for `/FT /Btn` fields: bit 16 (1-based) is Radio,
+/// bit 17 is PushButton.
+const FF_RADIO: i64 = 1 << 15;
+const FF_PUSHBUTTON: i64 = 1 << 16;
+
 /// Classify a field from its `/FT` name and `/Ff` flags.
 fn classify(ft: Option<&[u8]>, flags: i64) -> FieldType {
     match ft {
         Some(b"Tx") => FieldType::Text,
         Some(b"Ch") => FieldType::Dropdown,
         Some(b"Btn") => {
-            if flags & (1 << 15) != 0 {
+            // PushButton wins over Radio: the flags are mutually
+            // exclusive in well-formed files, and a pushbutton carries
+            // no persistent on/off state at all (D25).
+            if flags & FF_PUSHBUTTON != 0 {
+                FieldType::PushButton
+            } else if flags & FF_RADIO != 0 {
                 FieldType::Radio
             } else {
                 FieldType::Checkbox
@@ -234,7 +247,7 @@ fn widget_page_and_rect(doc: &Document, widget_id: ObjectId) -> (Option<usize>, 
 
 /// Walk `/Fields` recursively (depth-bounded, cycle-safe), collecting
 /// leaf fields. Non-field intermediate nodes contribute their `/T` to
-/// the qualified name and their `/FT`/`/V`/`/DA` as inherited values.
+/// the qualified name and their `/FT`/`/Ff`/`/V`/`/DA` as inherited values.
 #[allow(clippy::too_many_arguments)]
 fn walk_fields(
     doc: &Document,
@@ -243,6 +256,7 @@ fn walk_fields(
     inherited_ft: Option<Vec<u8>>,
     inherited_value: Option<String>,
     inherited_da: Option<String>,
+    inherited_flags: Option<i64>,
     depth: usize,
     visited: &mut HashSet<ObjectId>,
     out: &mut Vec<FieldInfo>,
@@ -264,7 +278,10 @@ fn walk_fields(
     let ft = dict_get_name(dict, b"FT").or(inherited_ft);
     let value = dict_get_text(doc, dict, b"V").or(inherited_value);
     let da = dict_get_text(doc, dict, b"DA").or(inherited_da);
-    let flags = dict_get_i64(doc, dict, b"Ff").unwrap_or(0);
+    // /Ff is inheritable (D25): a leaf with no local /Ff takes its
+    // ancestors' flags, so a parent radio/pushbutton field classifies
+    // its kids correctly instead of defaulting to checkbox.
+    let flags = dict_get_i64(doc, dict, b"Ff").or(inherited_flags);
 
     let widgets = widget_ids_of(doc, node_id, dict);
     let mut subfields = Vec::new();
@@ -282,7 +299,7 @@ fn walk_fields(
         if !name.is_empty() || ft.is_some() {
             out.push(FieldInfo {
                 name,
-                field_type: classify(ft.as_deref(), flags),
+                field_type: classify(ft.as_deref(), flags.unwrap_or(0)),
                 field_id: node_id,
                 widgets,
                 da,
@@ -298,6 +315,7 @@ fn walk_fields(
             ft.clone(),
             value.clone(),
             da.clone(),
+            flags,
             depth + 1,
             visited,
             out,
@@ -332,7 +350,18 @@ fn collect_fields(doc: &Document) -> Vec<FieldInfo> {
     };
     let mut visited = HashSet::new();
     for id in field_ids {
-        walk_fields(doc, id, "", None, None, None, 0, &mut visited, &mut out);
+        walk_fields(
+            doc,
+            id,
+            "",
+            None,
+            None,
+            None,
+            None,
+            0,
+            &mut visited,
+            &mut out,
+        );
     }
     out
 }
@@ -363,7 +392,7 @@ fn field_value(doc: &Document, field_id: ObjectId) -> Option<String> {
 /// List the AcroForm fields of the PDF at `input`.
 ///
 /// Each entry carries the fully-qualified name, kind
-/// (`text`/`checkbox`/`radio`/`dropdown`/other), current value, 1-based
+/// (`text`/`checkbox`/`radio`/`pushbutton`/`dropdown`/other), current value, 1-based
 /// page of its first widget, and that widget's `/Rect` bbox when known.
 ///
 /// # Limits
@@ -750,6 +779,11 @@ fn apply_value(doc: &mut Document, info: &FieldInfo, value: &FieldValue) -> Resu
             }
             Ok(())
         }
+        FieldType::PushButton => Err(EditError::UnsupportedField {
+            field: info.name.clone(),
+            reason: "pushbutton field cannot be filled: pushbuttons carry no persistent value"
+                .to_string(),
+        }),
         FieldType::Other(raw) => {
             let reason = if raw.is_empty() {
                 "field type cannot be filled".to_string()
@@ -916,7 +950,7 @@ fn ensure_widget_appearance(doc: &mut Document, info: &FieldInfo, widget_id: Obj
                 dict.set("AS", Object::Name(widget_as.as_bytes().to_vec()));
             }
         }
-        FieldType::Other(_) => {}
+        FieldType::PushButton | FieldType::Other(_) => {}
     }
 }
 
@@ -1137,13 +1171,19 @@ pub fn fill_form_with_report(
         return Err(EditError::UnknownFields { names: unknown });
     }
 
-    let by_name: BTreeMap<&str, &FieldInfo> = fields
-        .iter()
-        .map(|info| (info.name.as_str(), info))
-        .collect();
+    // Group by full field name (D25): distinct field objects may
+    // share one name, and a value for that name must fill every one
+    // of them — a by-name map keyed on the field would keep only
+    // the last and silently leave the others at their old values.
+    let mut by_name: BTreeMap<&str, Vec<&FieldInfo>> = BTreeMap::new();
+    for info in &fields {
+        by_name.entry(info.name.as_str()).or_default().push(info);
+    }
     for (name, value) in values {
-        if let Some(info) = by_name.get(name.as_str()) {
-            apply_value(&mut doc, info, value)?;
+        if let Some(infos) = by_name.get(name.as_str()) {
+            for info in infos {
+                apply_value(&mut doc, info, value)?;
+            }
         }
     }
 
@@ -2645,6 +2685,324 @@ mod tests {
         assert_eq!(
             wraps, 1,
             "N7: expected exactly 1 page-level q wrap for 40 widgets, got {wraps}: {as_text}"
+        );
+        for p in [&src, &out] {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+
+    #[test]
+    fn pushbutton_field_is_not_a_checkbox_d25() {
+        // D25: /Ff bit 17 (1<<16) is the pushbutton flag. Pre-fix such a
+        // field classified as Checkbox and fill wrote /V Yes.
+        let mut doc = Document::with_version("1.7");
+        let content_id = crate::add_stream_object(
+            &mut doc,
+            Dictionary::new(),
+            b"BT /F1 11 Tf 72 700 Td (Push page) Tj ET\n".to_vec(),
+        );
+        let push_id = merged_widget(
+            &mut doc,
+            "Btn",
+            "ResetBtn",
+            Object::Name(b"Off".to_vec()),
+            (72.0, 590.0, 120.0, 614.0),
+            &[
+                ("Ff", Object::Integer(1 << 16)),
+                ("AS", Object::Name(b"Off".to_vec())),
+            ],
+        );
+        let src = finish_doc(
+            &mut doc,
+            "pushbtn",
+            vec![push_id],
+            vec![push_id],
+            content_id,
+            None,
+        );
+        let fields = list_fields(&src).expect("list pushbutton");
+        assert_eq!(fields.len(), 1, "{fields:?}");
+        assert_eq!(
+            serde_json::to_string(&fields[0].field_type).expect("serialize type"),
+            "\"pushbutton\"",
+            "D25: pushbutton must not be reported as checkbox: {fields:?}"
+        );
+        let out = temp_path("pushbtn-out");
+        let mut values = BTreeMap::new();
+        values.insert("ResetBtn".to_string(), FieldValue::Bool(true));
+        let err = fill_form(&src, &out, &values, false)
+            .expect_err("D25: filling a pushbutton must be unsupported");
+        assert!(
+            matches!(err, EditError::UnsupportedField { .. }),
+            "D25: expected UnsupportedField, got {err:?}"
+        );
+        let msg = err.to_string();
+        assert!(msg.contains("ResetBtn"), "{msg}");
+        assert!(msg.contains("pushbutton"), "{msg}");
+        assert!(!out.exists(), "no output on pushbutton fill");
+        let _ = std::fs::remove_file(&src);
+    }
+
+    #[test]
+    fn radio_flag_inherited_from_parent_field_d25() {
+        // D25: /Ff is inheritable. Parent carries FT Btn + radio bit;
+        // the leaf child field carries neither. Pre-fix the leaf read
+        // local /Ff only (0) and classified as Checkbox.
+        let mut doc = Document::with_version("1.7");
+        let content_id = crate::add_stream_object(
+            &mut doc,
+            Dictionary::new(),
+            b"BT /F1 11 Tf 72 700 Td (Inherited radio) Tj ET\n".to_vec(),
+        );
+        let mut widgets = Vec::new();
+        for i in 0..2 {
+            let mut dict = Dictionary::new();
+            dict.set("Type", Object::Name(b"Annot".to_vec()));
+            dict.set("Subtype", Object::Name(b"Widget".to_vec()));
+            dict.set(
+                "Rect",
+                rect(72.0 + 30.0 * i as f32, 590.0, 92.0 + 30.0 * i as f32, 610.0),
+            );
+            dict.set("AS", Object::Name(b"Off".to_vec()));
+            widgets.push(doc.add_object(Object::Dictionary(dict)));
+        }
+        let mut child = Dictionary::new();
+        child.set("T", Object::string_literal("InheritedChoice"));
+        child.set("V", Object::Name(b"Off".to_vec()));
+        child.set(
+            "Kids",
+            Object::Array(
+                widgets
+                    .iter()
+                    .map(|id| Object::Reference(*id))
+                    .collect::<Vec<_>>(),
+            ),
+        );
+        let child_id = doc.add_object(Object::Dictionary(child));
+        let mut parent = Dictionary::new();
+        parent.set("FT", Object::Name(b"Btn".to_vec()));
+        parent.set("Ff", Object::Integer(1 << 15));
+        parent.set("T", Object::string_literal("Group"));
+        parent.set("Kids", Object::Array(vec![Object::Reference(child_id)]));
+        let parent_id = doc.add_object(Object::Dictionary(parent));
+        for w in &widgets {
+            if let Ok(Object::Dictionary(d)) = doc.get_object_mut(*w) {
+                d.set("Parent", Object::Reference(child_id));
+            }
+        }
+        if let Ok(Object::Dictionary(d)) = doc.get_object_mut(child_id) {
+            d.set("Parent", Object::Reference(parent_id));
+        }
+        let src = finish_doc(
+            &mut doc,
+            "inheritedradio",
+            widgets,
+            vec![parent_id],
+            content_id,
+            None,
+        );
+        let fields = list_fields(&src).expect("list inherited radio");
+        assert_eq!(fields.len(), 1, "{fields:?}");
+        assert_eq!(fields[0].name, "Group.InheritedChoice", "{fields:?}");
+        assert_eq!(
+            fields[0].field_type,
+            FieldType::Radio,
+            "D25: radio bit on the parent must classify the leaf as radio: {fields:?}"
+        );
+        // And the radio semantics apply: boolean true is ambiguous.
+        let out = temp_path("inheritedradio-out");
+        let mut values = BTreeMap::new();
+        values.insert("Group.InheritedChoice".to_string(), FieldValue::Bool(true));
+        let err = fill_form(&src, &out, &values, false)
+            .expect_err("D25: boolean true on inherited multi-widget radio must fail");
+        assert!(
+            matches!(err, EditError::InvalidFieldValue { .. }),
+            "D25: expected InvalidFieldValue, got {err:?}"
+        );
+        assert!(err.to_string().contains("boolean"), "{err}");
+        assert!(!out.exists(), "no output on ambiguous boolean");
+        let _ = std::fs::remove_file(&src);
+    }
+
+    #[test]
+    fn duplicate_field_names_all_fill_d25() {
+        // D25: two distinct field objects sharing one full name.
+        // Pre-fix the by-name map kept only the last, so the first
+        // field kept its old value.
+        let mut doc = Document::with_version("1.7");
+        let content_id = crate::add_stream_object(
+            &mut doc,
+            Dictionary::new(),
+            b"BT /F1 11 Tf 72 700 Td (Dup page) Tj ET\n".to_vec(),
+        );
+        let first = merged_widget(
+            &mut doc,
+            "Tx",
+            "DupName",
+            Object::string_literal("FirstOld"),
+            (72.0, 620.0, 300.0, 640.0),
+            &[("DA", Object::string_literal("/Helv 12 Tf 0 g"))],
+        );
+        let second = merged_widget(
+            &mut doc,
+            "Tx",
+            "DupName",
+            Object::string_literal("SecondOld"),
+            (72.0, 580.0, 300.0, 600.0),
+            &[("DA", Object::string_literal("/Helv 12 Tf 0 g"))],
+        );
+        let src = finish_doc(
+            &mut doc,
+            "dupname",
+            vec![first, second],
+            vec![first, second],
+            content_id,
+            None,
+        );
+        let before = list_fields(&src).expect("list duplicates before");
+        assert_eq!(before.len(), 2, "{before:?}");
+        assert!(before.iter().all(|f| f.name == "DupName"), "{before:?}");
+        let out = temp_path("dupname-out");
+        let mut values = BTreeMap::new();
+        values.insert(
+            "DupName".to_string(),
+            FieldValue::Text("BothFilled".to_string()),
+        );
+        fill_form(&src, &out, &values, false).expect("fill duplicates");
+        let fields = list_fields(&out).expect("list duplicates after");
+        assert_eq!(fields.len(), 2, "{fields:?}");
+        assert!(
+            fields
+                .iter()
+                .all(|f| f.value.as_deref() == Some("BothFilled")),
+            "D25: every field sharing the name must be filled: {fields:?}"
+        );
+        for p in [&src, &out] {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+
+    fn ap_with_bbox_matrix(
+        doc: &mut Document,
+        text: &str,
+        bbox: [i32; 4],
+        matrix: Option<[f32; 6]>,
+    ) -> Object {
+        let mut ap_dict = Dictionary::new();
+        ap_dict.set("Type", Object::Name(b"XObject".to_vec()));
+        ap_dict.set("Subtype", Object::Name(b"Form".to_vec()));
+        ap_dict.set(
+            "BBox",
+            Object::Array(
+                bbox.iter()
+                    .map(|v| Object::Integer(i64::from(*v)))
+                    .collect::<Vec<_>>(),
+            ),
+        );
+        if let Some(m) = matrix {
+            ap_dict.set(
+                "Matrix",
+                Object::Array(m.iter().map(|v| Object::Real(*v)).collect::<Vec<_>>()),
+            );
+        }
+        let ap_id = crate::add_stream_object(
+            doc,
+            ap_dict,
+            format!("BT /Helv 12 Tf 4 6 Td ({text}) Tj ET\n").into_bytes(),
+        );
+        let mut ap = Dictionary::new();
+        ap.set("N", Object::Reference(ap_id));
+        Object::Dictionary(ap)
+    }
+
+    #[test]
+    fn flatten_ap_bbox_differing_from_rect_scales_placement_d8() {
+        // D8 (0.4.1 review §4): Rect is 200x20 at (72,620); AP /BBox is
+        // [10 5 110 25] (100x20, origin 10,5), no /Matrix.
+        // Expected cm: sx=200/100=2, sy=1, tx=72-10*2=52, ty=620-5=615.
+        let mut doc = Document::with_version("1.7");
+        let content_id = crate::add_stream_object(
+            &mut doc,
+            Dictionary::new(),
+            b"BT /F1 11 Tf 72 700 Td (PageHead) Tj ET\n".to_vec(),
+        );
+        let ap = ap_with_bbox_matrix(&mut doc, "BBoxScaled", [10, 5, 110, 25], None);
+        let widget_id = merged_widget(
+            &mut doc,
+            "Tx",
+            "BBoxField",
+            Object::string_literal("BBoxScaled"),
+            (72.0, 620.0, 272.0, 640.0),
+            &[("AP", ap)],
+        );
+        let src = finish_doc(
+            &mut doc,
+            "flatbbox",
+            vec![widget_id],
+            vec![widget_id],
+            content_id,
+            None,
+        );
+        let out = temp_path("flatbbox-out");
+        fill_form(&src, &out, &BTreeMap::new(), true).expect("flatten bbox AP");
+        let as_text = String::from_utf8_lossy(&page_content_bytes(&out)).into_owned();
+        assert!(
+            as_text.contains("BBoxScaled"),
+            "D8 control: AP text must be baked (non-vacuity): {as_text}"
+        );
+        assert!(
+            as_text.contains("q 2 0 0 1 52 615 cm /RZPDELFlat1 Do Q"),
+            "D8: BBox must scale/translate onto Rect (sx=2, tx=52, ty=615): {as_text}"
+        );
+        for p in [&src, &out] {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+
+    #[test]
+    fn flatten_ap_matrix_transforms_bbox_placement_d8() {
+        // D8: AP /BBox [0 0 100 10] with /Matrix [2 0 0 2 10 0]
+        // transforms to x 10..210, y 0..20. Rect 200x20 at (72,620)
+        // expects sx=1, sy=1, tx=72-10=62, ty=620. Ignoring /Matrix
+        // would give sx=2, tx=72.
+        let mut doc = Document::with_version("1.7");
+        let content_id = crate::add_stream_object(
+            &mut doc,
+            Dictionary::new(),
+            b"BT /F1 11 Tf 72 700 Td (PageHead) Tj ET\n".to_vec(),
+        );
+        let ap = ap_with_bbox_matrix(
+            &mut doc,
+            "MatrixScaled",
+            [0, 0, 100, 10],
+            Some([2.0, 0.0, 0.0, 2.0, 10.0, 0.0]),
+        );
+        let widget_id = merged_widget(
+            &mut doc,
+            "Tx",
+            "MatrixField",
+            Object::string_literal("MatrixScaled"),
+            (72.0, 620.0, 272.0, 640.0),
+            &[("AP", ap)],
+        );
+        let src = finish_doc(
+            &mut doc,
+            "flatmatrix",
+            vec![widget_id],
+            vec![widget_id],
+            content_id,
+            None,
+        );
+        let out = temp_path("flatmatrix-out");
+        fill_form(&src, &out, &BTreeMap::new(), true).expect("flatten matrix AP");
+        let as_text = String::from_utf8_lossy(&page_content_bytes(&out)).into_owned();
+        assert!(
+            as_text.contains("MatrixScaled"),
+            "D8 control: AP text must be baked (non-vacuity): {as_text}"
+        );
+        assert!(
+            as_text.contains("q 1 0 0 1 62 620 cm /RZPDELFlat1 Do Q"),
+            "D8: Matrix-transformed BBox must map onto Rect (sx=1, tx=62): {as_text}"
         );
         for p in [&src, &out] {
             let _ = std::fs::remove_file(p);
