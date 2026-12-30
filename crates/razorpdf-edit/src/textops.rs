@@ -702,9 +702,13 @@ fn collect_page_candidates(
             let span_len = span.text.len().max(1) as f64;
             let face = base14_face_of(&span.font_name);
             let span_widths = widths_by_base_font.get(&span.font_name);
+            // Fallback (font not in the page resources map) uses
+            // the same built-in-encoding widths `font_widths_for_dict`
+            // would produce for a no-/Encoding dict of this face.
+            let fallback_widths = builtin_widths(face, builtin_encoding_of(&span.font_name));
             let byte_width = |b: u8| match span_widths {
                 Some(widths) => widths[usize::from(b)],
-                None => base14_face_width(face, b),
+                None => fallback_widths[usize::from(b)],
             };
             let prefix_width = span.text.get(..start).map(|prefix| {
                 winansi_bytes(prefix)
@@ -1006,16 +1010,20 @@ fn stream_shared_with_other_page(
         }
         // An UNSELECTED page's broken/cyclic /Contents must not
         // fail this page's edit (0.4.7): its contents are never
-        // validated here, only consulted for sharing. If they
-        // cannot be expanded, treat the stream as not shared
-        // through that page — the caller would only rewrite a
-        // stream that page cannot draw through expanded contents
-        // anyway. (The selected page's own contents still error
-        // in `page_stream_ids` at its call site.)
-        if let Ok(ids) = page_stream_ids(doc, page_id) {
-            if ids.contains(&stream_id) {
-                return Ok(true);
+        // validated here, only consulted for sharing. But if they
+        // cannot be expanded we cannot prove the stream is NOT
+        // shared through that page, so fail CLOSED: treat errors
+        // as sharing and clone (rewriting in place could delete
+        // text from a page this edit never selected). (The
+        // selected page's own contents still error in
+        // `page_stream_ids` at its call site.)
+        match page_stream_ids(doc, page_id) {
+            Ok(ids) => {
+                if ids.contains(&stream_id) {
+                    return Ok(true);
+                }
             }
+            Err(_) => return Ok(true),
         }
     }
     Ok(false)
@@ -1089,6 +1097,11 @@ fn blank_candidates(
     for (i, c) in candidates.iter().enumerate() {
         by_page.entry(c.page).or_default().push(i);
     }
+    // Originals cloned away from (see the clone branch below):
+    // pruned after every page is processed if no page still
+    // references them, so edited-away text cannot survive in
+    // the saved file as an unreachable object.
+    let mut cloned_originals: Vec<ObjectId> = Vec::new();
     for (page_no, indices) in &by_page {
         let Some(page_id) = doc.get_pages().get(&(*page_no as u32)).copied() else {
             continue;
@@ -1311,6 +1324,9 @@ fn blank_candidates(
                     let new_id = doc.add_object(Object::Stream(cloned));
                     current_ids[stream_idx] = new_id;
                     rewire_page_contents(doc, page_id, &current_ids);
+                    if !cloned_originals.contains(&stream_id) {
+                        cloned_originals.push(stream_id);
+                    }
                 }
             } else if let Ok(Object::Stream(stream)) = doc.get_object_mut(stream_id) {
                 // set_plain_content drops Filter/DecodeParms AND sets
@@ -1320,6 +1336,21 @@ fn blank_candidates(
                 // leaves Length stale on small streams.)
                 stream.set_plain_content(encoded);
                 let _ = stream.compress();
+            }
+        }
+    }
+    // Prune cloned-away originals that no longer have any
+    // referrer (every occurrence/page was edited): lopdf saves
+    // every object in the map, reachable or not, so without this
+    // the original text would survive verbatim in the output.
+    // Reachability is trailer-rooted (`traverse_objects` is
+    // cycle-safe), so an original still drawn by an unselected
+    // page — its page dict lives under /Pages — is kept.
+    if !cloned_originals.is_empty() {
+        let referenced = doc.traverse_objects(|_| {});
+        for id in cloned_originals {
+            if !referenced.contains(&id) {
+                doc.objects.remove(&id);
             }
         }
     }
@@ -2037,6 +2068,566 @@ const STANDARD_GLYPH_NAMES: [Option<&'static str>; 256] = [
     None,
 ];
 
+/// Symbol / ZapfDingbats built-in-encoding widths and glyph
+/// names, keyed by the face's own encoding code (Adobe
+/// SymbolEncoding / ZapfDingbatsEncoding), transcribed from
+/// the URW base-35 AFM CharMetrics on the build host
+/// (`StandardSymbolsPS.afm`, `D050000L.afm`): the AFM `C`
+/// code IS the built-in encoding code for these
+/// font-specific encodings. Codes with no glyph carry the
+/// AFM `.notdef` width.
+const SYMBOL_WIDTHS: [u16; 256] = [
+    250, 250, 250, 250, 250, 250, 250, 250, 250, 250, 250, 250, 250, 250, 250, 250, 250, 250, 250,
+    250, 250, 250, 250, 250, 250, 250, 250, 250, 250, 250, 250, 250, 250, 333, 713, 500, 549, 833,
+    778, 439, 333, 333, 500, 549, 250, 549, 250, 278, 500, 500, 500, 500, 500, 500, 500, 500, 500,
+    500, 278, 278, 549, 549, 549, 444, 549, 722, 667, 722, 612, 611, 763, 603, 722, 333, 631, 722,
+    686, 889, 722, 722, 768, 741, 556, 592, 611, 690, 439, 768, 645, 795, 611, 333, 863, 333, 658,
+    500, 500, 631, 549, 549, 494, 439, 521, 411, 603, 329, 603, 549, 549, 576, 521, 549, 549, 521,
+    549, 603, 439, 576, 713, 686, 493, 686, 494, 480, 200, 480, 549, 250, 790, 250, 250, 250, 250,
+    250, 250, 250, 250, 250, 250, 250, 250, 250, 250, 250, 250, 250, 250, 250, 250, 250, 250, 250,
+    250, 250, 250, 250, 250, 250, 250, 250, 750, 620, 247, 549, 167, 713, 500, 753, 753, 753, 753,
+    1042, 987, 603, 987, 603, 400, 549, 411, 549, 549, 713, 494, 460, 549, 549, 549, 549, 1000,
+    603, 1000, 658, 823, 686, 795, 987, 768, 768, 823, 768, 768, 713, 713, 713, 713, 713, 713, 713,
+    768, 713, 790, 790, 890, 823, 549, 250, 713, 603, 603, 1042, 987, 603, 987, 603, 494, 329, 790,
+    790, 786, 713, 384, 384, 384, 384, 384, 384, 494, 494, 494, 494, 250, 329, 274, 686, 686, 686,
+    384, 384, 384, 384, 384, 384, 494, 494, 494, 250,
+];
+
+const ZAPF_WIDTHS: [u16; 256] = [
+    278, 278, 278, 278, 278, 278, 278, 278, 278, 278, 278, 278, 278, 278, 278, 278, 278, 278, 278,
+    278, 278, 278, 278, 278, 278, 278, 278, 278, 278, 278, 278, 278, 278, 974, 961, 974, 980, 719,
+    789, 790, 791, 690, 960, 939, 549, 855, 911, 933, 911, 945, 974, 755, 846, 762, 761, 571, 677,
+    763, 760, 759, 754, 494, 552, 537, 577, 692, 786, 788, 788, 790, 793, 794, 816, 823, 789, 841,
+    823, 833, 816, 831, 923, 744, 723, 749, 790, 792, 695, 776, 768, 792, 759, 707, 708, 682, 701,
+    826, 815, 789, 789, 707, 687, 696, 689, 786, 787, 713, 791, 785, 791, 873, 761, 762, 762, 759,
+    759, 892, 892, 788, 784, 438, 138, 277, 415, 392, 392, 668, 668, 278, 390, 390, 317, 317, 276,
+    276, 509, 509, 410, 410, 234, 234, 334, 334, 278, 278, 278, 278, 278, 278, 278, 278, 278, 278,
+    278, 278, 278, 278, 278, 278, 278, 278, 278, 732, 544, 544, 910, 667, 760, 760, 776, 595, 694,
+    626, 788, 788, 788, 788, 788, 788, 788, 788, 788, 788, 788, 788, 788, 788, 788, 788, 788, 788,
+    788, 788, 788, 788, 788, 788, 788, 788, 788, 788, 788, 788, 788, 788, 788, 788, 788, 788, 788,
+    788, 788, 788, 894, 838, 1016, 458, 748, 924, 748, 918, 927, 928, 928, 834, 873, 828, 924, 924,
+    917, 930, 931, 463, 883, 836, 836, 867, 867, 696, 696, 874, 278, 874, 760, 946, 771, 865, 771,
+    888, 967, 888, 831, 873, 927, 970, 918, 278,
+];
+
+const SYMBOL_GLYPH_NAMES: [Option<&'static str>; 256] = [
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    Some("space"),
+    Some("exclam"),
+    Some("universal"),
+    Some("numbersign"),
+    Some("existential"),
+    Some("percent"),
+    Some("ampersand"),
+    Some("suchthat"),
+    Some("parenleft"),
+    Some("parenright"),
+    Some("asteriskmath"),
+    Some("plus"),
+    Some("comma"),
+    Some("minus"),
+    Some("period"),
+    Some("slash"),
+    Some("zero"),
+    Some("one"),
+    Some("two"),
+    Some("three"),
+    Some("four"),
+    Some("five"),
+    Some("six"),
+    Some("seven"),
+    Some("eight"),
+    Some("nine"),
+    Some("colon"),
+    Some("semicolon"),
+    Some("less"),
+    Some("equal"),
+    Some("greater"),
+    Some("question"),
+    Some("congruent"),
+    Some("Alpha"),
+    Some("Beta"),
+    Some("Chi"),
+    Some("Delta"),
+    Some("Epsilon"),
+    Some("Phi"),
+    Some("Gamma"),
+    Some("Eta"),
+    Some("Iota"),
+    Some("theta1"),
+    Some("Kappa"),
+    Some("Lambda"),
+    Some("Mu"),
+    Some("Nu"),
+    Some("Omicron"),
+    Some("Pi"),
+    Some("Theta"),
+    Some("Rho"),
+    Some("Sigma"),
+    Some("Tau"),
+    Some("Upsilon"),
+    Some("sigma1"),
+    Some("Omega"),
+    Some("Xi"),
+    Some("Psi"),
+    Some("Zeta"),
+    Some("bracketleft"),
+    Some("therefore"),
+    Some("bracketright"),
+    Some("perpendicular"),
+    Some("underscore"),
+    Some("radicalex"),
+    Some("alpha"),
+    Some("beta"),
+    Some("chi"),
+    Some("delta"),
+    Some("epsilon"),
+    Some("phi"),
+    Some("gamma"),
+    Some("eta"),
+    Some("iota"),
+    Some("phi1"),
+    Some("kappa"),
+    Some("lambda"),
+    Some("mu"),
+    Some("nu"),
+    Some("omicron"),
+    Some("pi"),
+    Some("theta"),
+    Some("rho"),
+    Some("sigma"),
+    Some("tau"),
+    Some("upsilon"),
+    Some("omega1"),
+    Some("omega"),
+    Some("xi"),
+    Some("psi"),
+    Some("zeta"),
+    Some("braceleft"),
+    Some("bar"),
+    Some("braceright"),
+    Some("similar"),
+    None,
+    Some("apple"),
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    Some("Euro"),
+    Some("Upsilon1"),
+    Some("minute"),
+    Some("lessequal"),
+    Some("fraction"),
+    Some("infinity"),
+    Some("florin"),
+    Some("club"),
+    Some("diamond"),
+    Some("heart"),
+    Some("spade"),
+    Some("arrowboth"),
+    Some("arrowleft"),
+    Some("arrowup"),
+    Some("arrowright"),
+    Some("arrowdown"),
+    Some("degree"),
+    Some("plusminus"),
+    Some("second"),
+    Some("greaterequal"),
+    Some("multiply"),
+    Some("proportional"),
+    Some("partialdiff"),
+    Some("bullet"),
+    Some("divide"),
+    Some("notequal"),
+    Some("equivalence"),
+    Some("approxequal"),
+    Some("ellipsis"),
+    Some("arrowvertex"),
+    Some("arrowhorizex"),
+    Some("carriagereturn"),
+    Some("aleph"),
+    Some("Ifraktur"),
+    Some("Rfraktur"),
+    Some("weierstrass"),
+    Some("circlemultiply"),
+    Some("circleplus"),
+    Some("emptyset"),
+    Some("intersection"),
+    Some("union"),
+    Some("propersuperset"),
+    Some("reflexsuperset"),
+    Some("notsubset"),
+    Some("propersubset"),
+    Some("reflexsubset"),
+    Some("element"),
+    Some("notelement"),
+    Some("angle"),
+    Some("gradient"),
+    Some("registerserif"),
+    Some("copyrightserif"),
+    Some("trademarkserif"),
+    Some("product"),
+    Some("radical"),
+    Some("dotmath"),
+    Some("logicalnot"),
+    Some("logicaland"),
+    Some("logicalor"),
+    Some("arrowdblboth"),
+    Some("arrowdblleft"),
+    Some("arrowdblup"),
+    Some("arrowdblright"),
+    Some("arrowdbldown"),
+    Some("lozenge"),
+    Some("angleleft"),
+    Some("registersans"),
+    Some("copyrightsans"),
+    Some("trademarksans"),
+    Some("summation"),
+    Some("parenlefttp"),
+    Some("parenleftex"),
+    Some("parenleftbt"),
+    Some("bracketlefttp"),
+    Some("bracketleftex"),
+    Some("bracketleftbt"),
+    Some("bracelefttp"),
+    Some("braceleftmid"),
+    Some("braceleftbt"),
+    Some("braceex"),
+    None,
+    Some("angleright"),
+    Some("integral"),
+    Some("integraltp"),
+    Some("integralex"),
+    Some("integralbt"),
+    Some("parenrighttp"),
+    Some("parenrightex"),
+    Some("parenrightbt"),
+    Some("bracketrighttp"),
+    Some("bracketrightex"),
+    Some("bracketrightbt"),
+    Some("bracerighttp"),
+    Some("bracerightmid"),
+    Some("bracerightbt"),
+    None,
+];
+
+const ZAPF_GLYPH_NAMES: [Option<&'static str>; 256] = [
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    Some("space"),
+    Some("a1"),
+    Some("a2"),
+    Some("a202"),
+    Some("a3"),
+    Some("a4"),
+    Some("a5"),
+    Some("a119"),
+    Some("a118"),
+    Some("a117"),
+    Some("a11"),
+    Some("a12"),
+    Some("a13"),
+    Some("a14"),
+    Some("a15"),
+    Some("a16"),
+    Some("a105"),
+    Some("a17"),
+    Some("a18"),
+    Some("a19"),
+    Some("a20"),
+    Some("a21"),
+    Some("a22"),
+    Some("a23"),
+    Some("a24"),
+    Some("a25"),
+    Some("a26"),
+    Some("a27"),
+    Some("a28"),
+    Some("a6"),
+    Some("a7"),
+    Some("a8"),
+    Some("a9"),
+    Some("a10"),
+    Some("a29"),
+    Some("a30"),
+    Some("a31"),
+    Some("a32"),
+    Some("a33"),
+    Some("a34"),
+    Some("a35"),
+    Some("a36"),
+    Some("a37"),
+    Some("a38"),
+    Some("a39"),
+    Some("a40"),
+    Some("a41"),
+    Some("a42"),
+    Some("a43"),
+    Some("a44"),
+    Some("a45"),
+    Some("a46"),
+    Some("a47"),
+    Some("a48"),
+    Some("a49"),
+    Some("a50"),
+    Some("a51"),
+    Some("a52"),
+    Some("a53"),
+    Some("a54"),
+    Some("a55"),
+    Some("a56"),
+    Some("a57"),
+    Some("a58"),
+    Some("a59"),
+    Some("a60"),
+    Some("a61"),
+    Some("a62"),
+    Some("a63"),
+    Some("a64"),
+    Some("a65"),
+    Some("a66"),
+    Some("a67"),
+    Some("a68"),
+    Some("a69"),
+    Some("a70"),
+    Some("a71"),
+    Some("a72"),
+    Some("a73"),
+    Some("a74"),
+    Some("a203"),
+    Some("a75"),
+    Some("a204"),
+    Some("a76"),
+    Some("a77"),
+    Some("a78"),
+    Some("a79"),
+    Some("a81"),
+    Some("a82"),
+    Some("a83"),
+    Some("a84"),
+    Some("a97"),
+    Some("a98"),
+    Some("a99"),
+    Some("a100"),
+    None,
+    Some("a89"),
+    Some("a90"),
+    Some("a93"),
+    Some("a94"),
+    Some("a91"),
+    Some("a92"),
+    Some("a205"),
+    Some("a85"),
+    Some("a206"),
+    Some("a86"),
+    Some("a87"),
+    Some("a88"),
+    Some("a95"),
+    Some("a96"),
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    Some("a101"),
+    Some("a102"),
+    Some("a103"),
+    Some("a104"),
+    Some("a106"),
+    Some("a107"),
+    Some("a108"),
+    Some("a112"),
+    Some("a111"),
+    Some("a110"),
+    Some("a109"),
+    Some("a120"),
+    Some("a121"),
+    Some("a122"),
+    Some("a123"),
+    Some("a124"),
+    Some("a125"),
+    Some("a126"),
+    Some("a127"),
+    Some("a128"),
+    Some("a129"),
+    Some("a130"),
+    Some("a131"),
+    Some("a132"),
+    Some("a133"),
+    Some("a134"),
+    Some("a135"),
+    Some("a136"),
+    Some("a137"),
+    Some("a138"),
+    Some("a139"),
+    Some("a140"),
+    Some("a141"),
+    Some("a142"),
+    Some("a143"),
+    Some("a144"),
+    Some("a145"),
+    Some("a146"),
+    Some("a147"),
+    Some("a148"),
+    Some("a149"),
+    Some("a150"),
+    Some("a151"),
+    Some("a152"),
+    Some("a153"),
+    Some("a154"),
+    Some("a155"),
+    Some("a156"),
+    Some("a157"),
+    Some("a158"),
+    Some("a159"),
+    Some("a160"),
+    Some("a161"),
+    Some("a163"),
+    Some("a164"),
+    Some("a196"),
+    Some("a165"),
+    Some("a192"),
+    Some("a166"),
+    Some("a167"),
+    Some("a168"),
+    Some("a169"),
+    Some("a170"),
+    Some("a171"),
+    Some("a172"),
+    Some("a173"),
+    Some("a162"),
+    Some("a174"),
+    Some("a175"),
+    Some("a176"),
+    Some("a177"),
+    Some("a178"),
+    Some("a179"),
+    Some("a193"),
+    Some("a180"),
+    Some("a199"),
+    Some("a181"),
+    Some("a200"),
+    Some("a182"),
+    None,
+    Some("a201"),
+    Some("a183"),
+    Some("a184"),
+    Some("a197"),
+    Some("a185"),
+    Some("a194"),
+    Some("a198"),
+    Some("a186"),
+    Some("a195"),
+    Some("a187"),
+    Some("a188"),
+    Some("a189"),
+    Some("a190"),
+    Some("a191"),
+    None,
+];
+
 const HELVETICA_WINANSI: [u16; 256] = [
     556, 556, 556, 556, 556, 556, 556, 556, 556, 556, 556, 556, 556, 556, 556, 556, 556, 556, 556,
     556, 556, 556, 556, 556, 556, 556, 556, 556, 556, 556, 556, 556, 278, 278, 355, 556, 556, 889,
@@ -2151,13 +2742,19 @@ enum Base14Face {
     TimesItalic,
     TimesBoldItalic,
     Courier,
+    Symbol,
+    ZapfDingbats,
 }
 
 fn base14_face_of(base_font: &str) -> Base14Face {
     let lower = base_font.to_lowercase();
     let bold = lower.contains("bold");
     let slanted = lower.contains("italic") || lower.contains("oblique");
-    if lower.contains("courier") || lower.contains("mono") {
+    if lower.contains("zapfdingbats") {
+        Base14Face::ZapfDingbats
+    } else if lower.contains("symbol") {
+        Base14Face::Symbol
+    } else if lower.contains("courier") || lower.contains("mono") {
         Base14Face::Courier
     } else if lower.contains("times") {
         match (bold, slanted) {
@@ -2187,6 +2784,11 @@ fn base14_winansi_table(face: Base14Face) -> Option<&'static [u16; 256]> {
         Base14Face::TimesItalic => &TIMES_ITALIC_WINANSI,
         Base14Face::TimesBoldItalic => &TIMES_BOLD_ITALIC_WINANSI,
         Base14Face::Courier => return None,
+        // Symbol / ZapfDingbats are keyed by their own built-in
+        // encodings, not WinAnsi; their tables stand in here so
+        // `face_widths` yields each face's fallback advances.
+        Base14Face::Symbol => &SYMBOL_WIDTHS,
+        Base14Face::ZapfDingbats => &ZAPF_WIDTHS,
     })
 }
 
@@ -2206,13 +2808,29 @@ fn base14_face_width(face: Base14Face, byte: u8) -> f64 {
 /// ligatures/accents below). `None` for names no table knows, so
 /// callers keep their previous estimate for that code.
 fn glyph_width(face: Base14Face, name: &str) -> Option<f64> {
+    // Symbol / ZapfDingbats glyph names live in their own
+    // font-specific encodings, never WinAnsi: resolve the name in
+    // the face's own vector first.
+    let symbol_like: Option<(&[Option<&str>; 256], &[u16; 256])> = match face {
+        Base14Face::Symbol => Some((&SYMBOL_GLYPH_NAMES, &SYMBOL_WIDTHS)),
+        Base14Face::ZapfDingbats => Some((&ZAPF_GLYPH_NAMES, &ZAPF_WIDTHS)),
+        _ => None,
+    };
+    if let Some((names, table)) = symbol_like {
+        return names
+            .iter()
+            .position(|g| *g == Some(name))
+            .map(|code| f64::from(table[code]));
+    }
     if let Some(code) = WINANSI_GLYPH_NAMES.iter().position(|g| *g == Some(name)) {
         return Some(base14_face_width(face, code as u8));
     }
     if face == Base14Face::Courier {
         return match name {
-            "Lslash" | "breve" | "caron" | "dotaccent" | "dotlessi" | "fi" | "fl" | "fraction"
-            | "hungarumlaut" | "lslash" | "ogonek" | "ring" => Some(600.0),
+            "Lslash" | "breve" | "caron" | "divide" | "dotaccent" | "dotlessi" | "fi" | "fl"
+            | "fraction" | "hungarumlaut" | "lslash" | "multiply" | "ogonek" | "ring" => {
+                Some(600.0)
+            }
             _ => None,
         };
     }
@@ -2220,11 +2838,11 @@ fn glyph_width(face: Base14Face, name: &str) -> Option<f64> {
         (_, "breve" | "caron" | "dotaccent" | "hungarumlaut" | "ogonek" | "ring") => 333,
         (_, "dotlessi") => 278,
         (Base14Face::Helvetica | Base14Face::HelveticaOblique, "fraction") => 278,
-        (Base14Face::Helvetica, "fi" | "fl") => 500,
+        (Base14Face::Helvetica | Base14Face::HelveticaOblique, "fi" | "fl") => 500,
         (Base14Face::HelveticaBold | Base14Face::HelveticaBoldOblique, "fi" | "fl") => 611,
         (Base14Face::Helvetica | Base14Face::HelveticaOblique, "Lslash") => 556,
         (Base14Face::HelveticaBold | Base14Face::HelveticaBoldOblique, "Lslash") => 611,
-        (Base14Face::Helvetica, "lslash") => 222,
+        (Base14Face::Helvetica | Base14Face::HelveticaOblique, "lslash") => 222,
         (Base14Face::HelveticaBold | Base14Face::HelveticaBoldOblique, "lslash") => 278,
         (Base14Face::TimesRoman, "fi" | "fl") => 556,
         (Base14Face::TimesBold, "fi" | "fl") => 556,
@@ -2238,19 +2856,124 @@ fn glyph_width(face: Base14Face, name: &str) -> Option<f64> {
         (Base14Face::TimesBold, "lslash") => 278,
         (Base14Face::TimesItalic, "lslash") => 278,
         (Base14Face::TimesBoldItalic, "lslash") => 278,
+        // `multiply`/`divide` have no code in the WinAnsi or
+        // Standard tables above; AFM by-name widths per face
+        // (NimbusSans-* 584, NimbusRoman 564/570/675/570).
+        (Base14Face::Helvetica | Base14Face::HelveticaOblique, "multiply" | "divide") => 584,
+        (Base14Face::HelveticaBold | Base14Face::HelveticaBoldOblique, "multiply" | "divide") => {
+            584
+        }
+        (Base14Face::TimesRoman, "multiply" | "divide") => 564,
+        (Base14Face::TimesBold | Base14Face::TimesBoldItalic, "multiply" | "divide") => 570,
+        (Base14Face::TimesItalic, "multiply" | "divide") => 675,
         (_, "fraction") => 167,
         _ => return None,
     };
     Some(f64::from(width))
 }
 
-/// Remap `widths` (WinAnsi-keyed) through a font's declared
+/// A font's built-in encoding: what its codes mean when it
+/// declares no `/Encoding` (PDF 32000 §5.5.5 — the standard
+/// fourteen fonts carry built-in encodings). The text faces use
+/// StandardEncoding; Symbol and ZapfDingbats are font-specific;
+/// any other font keeps the WinAnsi-keyed family table, as
+/// before (its built-in encoding is its embedded font's, which
+/// this crate cannot know without `/Widths`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BuiltinEncoding {
+    Standard,
+    Symbol,
+    ZapfDingbats,
+    WinAnsi,
+}
+
+/// Normalised `/BaseFont` key for built-in-encoding lookup:
+/// subset prefix (`ABCDEF+`) stripped, lowercased, with
+/// `-`, `_` and spaces removed (`Helvetica-BoldOblique` and
+/// `HelveticaBoldOblique` key identically).
+fn base_font_key(base_font: &str) -> String {
+    let bytes = base_font.as_bytes();
+    let name =
+        if bytes.len() > 7 && bytes[6] == b'+' && bytes[..6].iter().all(|b| b.is_ascii_uppercase())
+        {
+            &base_font[7..]
+        } else {
+            base_font
+        };
+    name.chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
+}
+
+fn builtin_encoding_of(base_font: &str) -> BuiltinEncoding {
+    let key = base_font_key(base_font);
+    if key.starts_with("zapfdingbats") {
+        BuiltinEncoding::ZapfDingbats
+    } else if key.starts_with("symbol") {
+        BuiltinEncoding::Symbol
+    } else if matches!(
+        key.as_str(),
+        "helvetica"
+            | "helveticabold"
+            | "helveticaoblique"
+            | "helveticaboldoblique"
+            | "timesroman"
+            | "timesbold"
+            | "timesitalic"
+            | "timesbolditalic"
+            | "courier"
+            | "courierbold"
+            | "courieroblique"
+            | "courierboldoblique"
+    ) {
+        BuiltinEncoding::Standard
+    } else {
+        BuiltinEncoding::WinAnsi
+    }
+}
+
+/// Remap `widths` in place so each code carries the Standard-
+/// encoding glyph's width for `face` (codes with no Standard
+/// glyph keep their incoming width).
+fn apply_standard_encoding(face: Base14Face, widths: &mut FontWidths) {
+    for (code, glyph) in STANDARD_GLYPH_NAMES.iter().enumerate() {
+        if let Some(name) = glyph {
+            if let Some(w) = glyph_width(face, name) {
+                widths[code] = w;
+            }
+        }
+    }
+}
+
+/// Widths for a face with NO declared `/Encoding`: its built-in
+/// encoding applied over the family table (Symbol/ZapfDingbats
+/// tables are already keyed by their own encodings).
+fn builtin_widths(face: Base14Face, builtin: BuiltinEncoding) -> FontWidths {
+    let mut widths = face_widths(face);
+    if builtin == BuiltinEncoding::Standard {
+        apply_standard_encoding(face, &mut widths);
+    }
+    widths
+}
+
+/// Reset `widths` to the face's WinAnsi-keyed table (for the
+/// Symbol/ZapfDingbats faces that IS their own-encoding table —
+/// a declared WinAnsiEncoding on those faces is not a shape
+/// this crate remaps).
+fn reset_winansi_widths(face: Base14Face, widths: &mut FontWidths) {
+    *widths = face_widths(face);
+}
+
+/// Remap `widths` (starting from the font's built-in-encoding
+/// widths — see [`builtin_widths`]) through a font's declared
 /// `/Encoding`: StandardEncoding selects the Standard glyph at
 /// each code, an encoding dictionary applies its `/BaseEncoding`
-/// and then `/Differences` by glyph name. WinAnsiEncoding and
-/// PDFDocEncoding agree with the tables on every glyph this crate
-/// draws or matches; MacRomanEncoding is not remapped (its high
-/// half differs — a font using it without `/Widths` keeps the
+/// (absent = the built-in encoding, already in place) and then
+/// `/Differences` by glyph name. WinAnsiEncoding and
+/// PDFDocEncoding reset to the WinAnsi-keyed tables; MacRoman is
+/// not remapped by name beyond that reset (its high half
+/// differs — a MacRoman font without `/Widths` keeps the
 /// WinAnsi estimates, as before this fix).
 fn apply_font_encoding(
     doc: &lopdf::Document,
@@ -2259,15 +2982,6 @@ fn apply_font_encoding(
     face: Base14Face,
     widths: &mut FontWidths,
 ) {
-    fn apply_standard(face: Base14Face, widths: &mut FontWidths) {
-        for (code, glyph) in STANDARD_GLYPH_NAMES.iter().enumerate() {
-            if let Some(name) = glyph {
-                if let Some(w) = glyph_width(face, name) {
-                    widths[code] = w;
-                }
-            }
-        }
-    }
     let encoding = dict
         .get(b"Encoding")
         .ok()
@@ -2276,20 +2990,31 @@ fn apply_font_encoding(
         return;
     };
     match &encoding {
-        Object::Name(name) => {
-            if name.as_slice() == b"StandardEncoding" {
-                apply_standard(face, widths);
+        Object::Name(name) => match name.as_slice() {
+            b"StandardEncoding" => {
+                reset_winansi_widths(face, widths);
+                apply_standard_encoding(face, widths);
             }
-        }
+            b"WinAnsiEncoding" | b"PDFDocEncoding" | b"MacRomanEncoding" => {
+                reset_winansi_widths(face, widths);
+            }
+            _ => {}
+        },
         Object::Dictionary(enc) => {
-            let base_is_standard = matches!(
-                enc.get(b"BaseEncoding")
-                    .ok()
-                    .map(|o| resolve_ref(doc, o)),
-                Some(Object::Name(name)) if name.as_slice() == b"StandardEncoding"
-            );
-            if base_is_standard {
-                apply_standard(face, widths);
+            let base_name: Option<Vec<u8>> =
+                match enc.get(b"BaseEncoding").ok().map(|o| resolve_ref(doc, o)) {
+                    Some(Object::Name(name)) => Some(name.clone()),
+                    _ => None,
+                };
+            match base_name.as_deref() {
+                Some(b"StandardEncoding") => {
+                    reset_winansi_widths(face, widths);
+                    apply_standard_encoding(face, widths);
+                }
+                Some(b"WinAnsiEncoding") | Some(b"PDFDocEncoding") | Some(b"MacRomanEncoding") => {
+                    reset_winansi_widths(face, widths);
+                }
+                _ => {}
             }
             let Some(Object::Array(diffs)) =
                 enc.get(b"Differences").ok().map(|o| resolve_ref(doc, o))
@@ -2431,11 +3156,12 @@ fn font_widths_for_dict(doc: &lopdf::Document, dict: &Dictionary) -> FontWidths 
         })
         .unwrap_or_default();
     let face = base14_face_of(&base_font);
-    let mut widths = face_widths(face);
-    // Key the face table by the font's ACTUAL encoding (WinAnsi is
-    // the default this crate matches/draws in; an explicit
-    // StandardEncoding or /Differences remaps by glyph name) —
-    // before any /Widths override, which is already per-code.
+    // Start from the face's BUILT-IN encoding widths (Standard
+    // for the text faces, the font-specific tables for
+    // Symbol/ZapfDingbats, WinAnsi-keyed family table for any
+    // other font) — a font with no /Encoding means exactly that
+    // encoding. An explicit /Encoding then remaps from there.
+    let mut widths = builtin_widths(face, builtin_encoding_of(&base_font));
     apply_font_encoding(doc, dict, effective, face, &mut widths);
     let first_char = effective
         .get(b"FirstChar")
@@ -4621,12 +5347,12 @@ mod tests {
     #[test]
     fn afm_printable_ascii_widths_match_urw_base35_per_face() {
         // N3/N11: every base-14 face reachable without /Widths must
-        // use its own AFM table keyed by WinAnsiEncoding (the
-        // encoding replacement text is drawn in): code 39 is
-        // `quotesingle` and code 96 is `grave` under WinAnsi, NOT
-        // the StandardEncoding `quoteright`/`quoteleft` at the same
-        // AFM `C` codes. Pre-fix the tables were keyed by AFM
-        // Standard code, so `'`/` read 222 in Helvetica instead of
+        // use its own AFM table keyed by the face's BUILT-IN
+        // encoding (StandardEncoding when /Encoding is absent —
+        // codes 39/96 pinned separately below; explicit WinAnsi is
+        // pinned by `n11_winansi_high_range_…`). Pre-fix the tables
+        // were keyed by AFM Standard code for WinAnsi-drawn text,
+        // so WinAnsi `'`/` read 222 in Helvetica instead of
         // 191/333. Hyphen is 333 in Helvetica faces.
         let cases: [(&str, &[u32; 95]); 8] = [
             ("Helvetica", &AFM_HELVETICA),
@@ -4638,16 +5364,44 @@ mod tests {
             ("Times-Italic", &AFM_TIMES_ITALIC),
             ("Times-BoldItalic", &AFM_TIMES_BOLD_ITALIC),
         ];
+        // A font dict with NO /Encoding uses the face's built-in
+        // encoding (= StandardEncoding for the text faces), NOT
+        // WinAnsi: codes 39/96 are Standard `quoteright` /
+        // `quoteleft`, whose AFM widths differ from WinAnsi
+        // `quotesingle`/`grave` at the same codes. Every other
+        // printable code agrees between the two encodings. The
+        // Standard values below are the AFM rows NAMED
+        // quoteright (C39) / quoteleft (C96) per face.
+        let standard_quote_widths: [(&str, f64); 8] = [
+            ("Helvetica", 222.0),
+            ("Helvetica-Bold", 278.0),
+            ("Helvetica-BoldOblique", 278.0),
+            ("Helvetica-Oblique", 222.0),
+            ("Times-Roman", 333.0),
+            ("Times-Bold", 333.0),
+            ("Times-Italic", 333.0),
+            ("Times-BoldItalic", 333.0),
+        ];
         for (face, expected) in cases {
             let doc = lopdf::Document::with_version("1.7");
             let mut dict = lopdf::Dictionary::new();
             dict.set("Subtype", Object::Name(b"Type1".to_vec()));
             dict.set("BaseFont", Object::Name(face.as_bytes().to_vec()));
             let widths = font_widths_for_dict(&doc, &dict);
+            let quote = standard_quote_widths
+                .iter()
+                .find(|(f, _)| *f == face)
+                .map(|(_, w)| *w)
+                .expect("standard quote width for face");
             for code in 32u8..=126 {
+                let want = if code == 39 || code == 96 {
+                    quote
+                } else {
+                    f64::from(expected[usize::from(code - 32)])
+                };
                 assert_eq!(
                     widths[usize::from(code)],
-                    f64::from(expected[usize::from(code - 32)]),
+                    want,
                     "{face} width of {:?} (code {code})",
                     code as char
                 );
@@ -5118,6 +5872,11 @@ mod tests {
             let mut dict = lopdf::Dictionary::new();
             dict.set("Subtype", Object::Name(b"Type1".to_vec()));
             dict.set("BaseFont", Object::Name(face.as_bytes().to_vec()));
+            // Explicit WinAnsiEncoding: these expectations are the
+            // WinAnsi-named glyph widths, independent of the
+            // built-in-encoding default for a missing /Encoding
+            // (pinned separately below).
+            dict.set("Encoding", Object::Name(b"WinAnsiEncoding".to_vec()));
             let widths = font_widths_for_dict(&doc, &dict);
             for case in &cases {
                 let expected = [0.0, case.1, case.2, case.3, case.4][slot];
@@ -5125,6 +5884,42 @@ mod tests {
                     widths[usize::from(case.0)],
                     expected,
                     "{face} WinAnsi code {:#04X} width",
+                    case.0
+                );
+            }
+        }
+        // NO /Encoding at all: the text faces' built-in encoding
+        // is StandardEncoding, so each code takes the width of the
+        // STANDARD-named glyph (AFM rows by name), not WinAnsi's.
+        // Codes 39/96 are the sharpest discriminator (`'`/`` ` ``
+        // are curly quotes in Standard: 222 in Helvetica, not the
+        // WinAnsi 191/333); 169 is `quotesingle` in Standard vs
+        // `copyright` in WinAnsi; 174/175 are the fi/fl ligatures.
+        // (code, Helvetica, Helvetica-Bold, Times-Roman, Times-Bold)
+        let builtin_cases: [(u8, f64, f64, f64, f64); 10] = [
+            (39, 222.0, 278.0, 333.0, 333.0),      // quoteright
+            (96, 222.0, 278.0, 333.0, 333.0),      // quoteleft
+            (169, 191.0, 238.0, 180.0, 278.0),     // quotesingle
+            (174, 500.0, 611.0, 556.0, 556.0),     // fi
+            (175, 500.0, 611.0, 556.0, 556.0),     // fl
+            (177, 556.0, 556.0, 500.0, 500.0),     // endash
+            (180, 278.0, 278.0, 250.0, 250.0),     // periodcentered
+            (183, 350.0, 350.0, 350.0, 350.0),     // bullet
+            (188, 1000.0, 1000.0, 1000.0, 1000.0), // ellipsis
+            (208, 1000.0, 1000.0, 1000.0, 1000.0), // emdash
+        ];
+        for (face, slot) in faces {
+            let doc = lopdf::Document::with_version("1.7");
+            let mut dict = lopdf::Dictionary::new();
+            dict.set("Subtype", Object::Name(b"Type1".to_vec()));
+            dict.set("BaseFont", Object::Name(face.as_bytes().to_vec()));
+            let widths = font_widths_for_dict(&doc, &dict);
+            for case in &builtin_cases {
+                let expected = [0.0, case.1, case.2, case.3, case.4][slot];
+                assert_eq!(
+                    widths[usize::from(case.0)],
+                    expected,
+                    "{face} built-in (Standard) code {:#04X} width",
                     case.0
                 );
             }
@@ -5488,6 +6283,527 @@ mod tests {
             after.matches("DRAFT").count(),
             0,
             "no original left: {after:?}"
+        );
+        let _ = std::fs::remove_file(&src);
+        let _ = std::fs::remove_file(&out);
+    }
+
+    #[test]
+    fn glyph_gaps_multiply_divide_and_helvetica_oblique_ligatures() {
+        // AFM by-name widths for glyphs the name table missed:
+        // `multiply`/`divide` (no WinAnsi/Standard code in the
+        // tables this crate carries) and Helvetica-Oblique's
+        // fi/fl/lslash. Driven through /Differences so the lookup
+        // path under test is glyph-name resolution. Expected
+        // values are the URW AFM rows: NimbusSans-* multiply /
+        // divide 584; NimbusRoman-Regular 564, -Bold 570,
+        // -Italic 675; NimbusSans-Italic fi/fl 500, lslash 222.
+        fn diff_widths(face: &str, glyphs: &[&str]) -> Vec<f64> {
+            let doc = lopdf::Document::with_version("1.7");
+            let mut dict = lopdf::Dictionary::new();
+            dict.set("Subtype", Object::Name(b"Type1".to_vec()));
+            dict.set("BaseFont", Object::Name(face.as_bytes().to_vec()));
+            let mut enc = lopdf::Dictionary::new();
+            enc.set("BaseEncoding", Object::Name(b"WinAnsiEncoding".to_vec()));
+            let mut diffs = vec![Object::Integer(65)];
+            for g in glyphs {
+                diffs.push(Object::Name(g.as_bytes().to_vec()));
+            }
+            enc.set("Differences", Object::Array(diffs));
+            dict.set("Encoding", Object::Dictionary(enc));
+            let widths = font_widths_for_dict(&doc, &dict);
+            glyphs
+                .iter()
+                .enumerate()
+                .map(|(i, _)| widths[65 + i])
+                .collect()
+        }
+        assert_eq!(
+            diff_widths("Helvetica", &["multiply", "divide"]),
+            vec![584.0, 584.0],
+            "Helvetica multiply/divide"
+        );
+        assert_eq!(
+            diff_widths("Helvetica-Bold", &["multiply", "divide"]),
+            vec![584.0, 584.0],
+            "Helvetica-Bold multiply/divide"
+        );
+        assert_eq!(
+            diff_widths("Times-Roman", &["multiply", "divide"]),
+            vec![564.0, 564.0],
+            "Times-Roman multiply/divide"
+        );
+        assert_eq!(
+            diff_widths("Times-Bold", &["multiply", "divide"]),
+            vec![570.0, 570.0],
+            "Times-Bold multiply/divide"
+        );
+        assert_eq!(
+            diff_widths("Times-Italic", &["multiply", "divide"]),
+            vec![675.0, 675.0],
+            "Times-Italic multiply/divide"
+        );
+        assert_eq!(
+            diff_widths("Helvetica-Oblique", &["fi", "fl", "lslash"]),
+            vec![500.0, 500.0, 222.0],
+            "Helvetica-Oblique fi/fl/lslash"
+        );
+    }
+
+    #[test]
+    fn no_encoding_symbol_and_zapfdingbats_use_their_own_widths() {
+        // Symbol / ZapfDingbats have font-specific built-in
+        // encodings; with no /Encoding they must NOT fall through
+        // to Helvetica metrics. Widths are the URW AFM rows keyed
+        // by the built-in code (StandardSymbolsPS / D050000L):
+        // Symbol alpha (97) 631, Alpha (65) 722, universal (34)
+        // 713, multiply (180) 549; ZapfDingbats a1 (33) 974,
+        // a10 (65) 692, space (32) 278.
+        fn plain_widths(face: &str) -> FontWidths {
+            let doc = lopdf::Document::with_version("1.7");
+            let mut dict = lopdf::Dictionary::new();
+            dict.set("Subtype", Object::Name(b"Type1".to_vec()));
+            dict.set("BaseFont", Object::Name(face.as_bytes().to_vec()));
+            font_widths_for_dict(&doc, &dict)
+        }
+        let symbol = plain_widths("Symbol");
+        assert_eq!(symbol[97], 631.0, "Symbol alpha");
+        assert_eq!(symbol[65], 722.0, "Symbol Alpha");
+        assert_eq!(symbol[34], 713.0, "Symbol universal");
+        assert_eq!(symbol[180], 549.0, "Symbol multiply");
+        let zapf = plain_widths("ZapfDingbats");
+        assert_eq!(zapf[33], 974.0, "ZapfDingbats a1");
+        assert_eq!(zapf[65], 692.0, "ZapfDingbats a10");
+        assert_eq!(zapf[32], 278.0, "ZapfDingbats space");
+        // /Differences on a Symbol font resolves SYMBOL glyph
+        // names: code 68 remapped to /multiply takes 549.
+        let doc = lopdf::Document::with_version("1.7");
+        let mut dict = lopdf::Dictionary::new();
+        dict.set("Subtype", Object::Name(b"Type1".to_vec()));
+        dict.set("BaseFont", Object::Name(b"Symbol".to_vec()));
+        let mut enc = lopdf::Dictionary::new();
+        enc.set(
+            "Differences",
+            Object::Array(vec![
+                Object::Integer(68),
+                Object::Name(b"multiply".to_vec()),
+            ]),
+        );
+        dict.set("Encoding", Object::Dictionary(enc));
+        let widths = font_widths_for_dict(&doc, &dict);
+        assert_eq!(widths[68], 549.0, "Symbol /Differences /multiply");
+    }
+
+    #[test]
+    fn orphaned_shared_stream_original_pruned_when_every_occurrence_edited() {
+        // Both pages draw ONE shared stream. Editing both pages
+        // clones twice; the original then has no referrer and its
+        // old text must not survive in the saved file. Editing
+        // only page 1 keeps the original (page 2 still draws it).
+        fn build() -> (Vec<u8>, ObjectId) {
+            let mut doc = lopdf::Document::with_version("1.7");
+            let mut font = lopdf::Dictionary::new();
+            font.set("Type", Object::Name(b"Font".to_vec()));
+            font.set("Subtype", Object::Name(b"Type1".to_vec()));
+            font.set("BaseFont", Object::Name(b"Helvetica".to_vec()));
+            let font_id = doc.add_object(Object::Dictionary(font));
+            let mut font_map = lopdf::Dictionary::new();
+            font_map.set("F1", Object::Reference(font_id));
+            let mut resources = lopdf::Dictionary::new();
+            resources.set("Font", Object::Dictionary(font_map));
+            let content_id = doc.add_object(Object::Stream(lopdf::Stream::new(
+                lopdf::Dictionary::new(),
+                b"BT /F1 14 Tf 1 0 0 1 72 652 Tm (Status: DRAFT) Tj ET\n".to_vec(),
+            )));
+            let mut pages_node = lopdf::Dictionary::new();
+            pages_node.set("Type", Object::Name(b"Pages".to_vec()));
+            pages_node.set("Count", Object::Integer(2));
+            let pages_id = doc.add_object(Object::Dictionary(pages_node));
+            let mut kids = Vec::new();
+            for _ in 0..2 {
+                let mut page = lopdf::Dictionary::new();
+                page.set("Type", Object::Name(b"Page".to_vec()));
+                page.set("Parent", Object::Reference(pages_id));
+                page.set("Contents", Object::Reference(content_id));
+                page.set("Resources", Object::Dictionary(resources.clone()));
+                page.set(
+                    "MediaBox",
+                    Object::Array(vec![
+                        Object::Integer(0),
+                        Object::Integer(0),
+                        Object::Integer(612),
+                        Object::Integer(792),
+                    ]),
+                );
+                kids.push(Object::Reference(doc.add_object(Object::Dictionary(page))));
+            }
+            if let Ok(Object::Dictionary(node)) = doc.get_object_mut(pages_id) {
+                node.set("Kids", Object::Array(kids));
+            }
+            let mut catalog = lopdf::Dictionary::new();
+            catalog.set("Type", Object::Name(b"Catalog".to_vec()));
+            catalog.set("Pages", Object::Reference(pages_id));
+            let catalog_id = doc.add_object(Object::Dictionary(catalog));
+            doc.trailer.set("Root", Object::Reference(catalog_id));
+            let mut buf = Vec::new();
+            doc.save_to(&mut buf).expect("build shared pdf");
+            (buf, content_id)
+        }
+
+        fn build_ee() -> (Vec<u8>, ObjectId) {
+            let mut doc = lopdf::Document::with_version("1.7");
+            let mut font = lopdf::Dictionary::new();
+            font.set("Type", Object::Name(b"Font".to_vec()));
+            font.set("Subtype", Object::Name(b"Type1".to_vec()));
+            font.set("BaseFont", Object::Name(b"Helvetica".to_vec()));
+            let font_id = doc.add_object(Object::Dictionary(font));
+            let mut font_map = lopdf::Dictionary::new();
+            font_map.set("F1", Object::Reference(font_id));
+            let mut resources = lopdf::Dictionary::new();
+            resources.set("Font", Object::Dictionary(font_map));
+            let e_id = doc.add_object(Object::Stream(lopdf::Stream::new(
+                lopdf::Dictionary::new(),
+                b"BT /F1 14 Tf 1 0 0 1 72 652 Tm (Status: DRAFT) Tj ET\n".to_vec(),
+            )));
+            // Translation between the two drawings: the second
+            // occurrence sits 100pt lower, so both are claimable
+            // (identical positions would be ambiguous).
+            let t_id = doc.add_object(Object::Stream(lopdf::Stream::new(
+                lopdf::Dictionary::new(),
+                b"1 0 0 1 0 -100 cm\n".to_vec(),
+            )));
+            let mut pages_node = lopdf::Dictionary::new();
+            pages_node.set("Type", Object::Name(b"Pages".to_vec()));
+            pages_node.set("Count", Object::Integer(1));
+            let pages_id = doc.add_object(Object::Dictionary(pages_node));
+            let mut page = lopdf::Dictionary::new();
+            page.set("Type", Object::Name(b"Page".to_vec()));
+            page.set("Parent", Object::Reference(pages_id));
+            page.set(
+                "Contents",
+                Object::Array(vec![
+                    Object::Reference(e_id),
+                    Object::Reference(t_id),
+                    Object::Reference(e_id),
+                ]),
+            );
+            page.set("Resources", Object::Dictionary(resources));
+            page.set(
+                "MediaBox",
+                Object::Array(vec![
+                    Object::Integer(0),
+                    Object::Integer(0),
+                    Object::Integer(612),
+                    Object::Integer(792),
+                ]),
+            );
+            let page_id = doc.add_object(Object::Dictionary(page));
+            if let Ok(Object::Dictionary(node)) = doc.get_object_mut(pages_id) {
+                node.set("Kids", Object::Array(vec![Object::Reference(page_id)]));
+            }
+            let mut catalog = lopdf::Dictionary::new();
+            catalog.set("Pages", Object::Reference(pages_id));
+            let catalog_id = doc.add_object(Object::Dictionary(catalog));
+            doc.trailer.set("Root", Object::Reference(catalog_id));
+            let mut buf = Vec::new();
+            doc.save_to(&mut buf).expect("build [E E] pdf");
+            (buf, e_id)
+        }
+
+        let (bytes, content_id) = build();
+        let src = write_pdf("orphan-src", &bytes);
+        assert_eq!(extracted(&src).matches("DRAFT").count(), 2, "fixture");
+
+        // Both pages edited: no old text anywhere. (The original
+        // object may legitimately remain when the second page's
+        // turn rewrites it in place after the first page cloned —
+        // page processing order is unspecified — but then it holds
+        // the BLANKED content, never the old text.)
+        let out = temp_path("orphan-both-out");
+        let report =
+            replace_text(&src, &out, &[rule("DRAFT", "FINAL")], None).expect("replace both");
+        assert_eq!(report.replaced.len(), 2, "{report:?}");
+        let after = extracted(&out);
+        assert_eq!(after.matches("FINAL").count(), 2, "both retyped: {after:?}");
+        assert_eq!(after.matches("DRAFT").count(), 0, "no old text: {after:?}");
+        {
+            let doc = lopdf::Document::load(&out).expect("reload output");
+            if let Ok(Object::Stream(s)) = doc.get_object(content_id) {
+                let raw_bytes = s.decompressed_content().expect("decompress");
+                let raw = String::from_utf8_lossy(&raw_bytes);
+                assert!(
+                    !raw.contains("(Status: DRAFT)"),
+                    "surviving original must hold blanked content, got {raw:?}"
+                );
+            }
+        }
+        let _ = std::fs::remove_file(&out);
+
+        // Page 1 only: original must survive for page 2.
+        let out = temp_path("orphan-one-out");
+        let report =
+            replace_text(&src, &out, &[rule("DRAFT", "FINAL")], Some("1")).expect("replace p1");
+        assert_eq!(report.replaced.len(), 1, "{report:?}");
+        let doc = lopdf::Document::load(&out).expect("reload output");
+        assert!(
+            doc.objects.contains_key(&content_id),
+            "original shared stream must be kept while page 2 still draws it"
+        );
+        drop(doc);
+
+        // Same page, repeated stream, EVERY occurrence edited —
+        // the shape the orphan defect names: [E T E] both E slots
+        // are cloned (repeated_on_page; T translates the second
+        // drawing 100pt down so both occurrences claim), so the
+        // original has no referrer left and must be pruned
+        // (holding the old text verbatim if it survives).
+        let (ee_bytes, ee_id) = build_ee();
+        let ee_src = write_pdf("orphan-ee-src", &ee_bytes);
+        assert_eq!(
+            extracted(&ee_src).matches("DRAFT").count(),
+            2,
+            "[E E] fixture"
+        );
+        let ee_out = temp_path("orphan-ee-out");
+        let report =
+            replace_text(&ee_src, &ee_out, &[rule("DRAFT", "FINAL")], None).expect("replace [E E]");
+        assert_eq!(report.replaced.len(), 2, "{report:?}");
+        let doc = lopdf::Document::load(&ee_out).expect("reload [E E] output");
+        assert!(
+            !doc.objects.contains_key(&ee_id),
+            "original stream must be pruned when every repeated occurrence is cloned away"
+        );
+        drop(doc);
+        let after = extracted(&ee_out);
+        assert_eq!(after.matches("FINAL").count(), 2, "both retyped: {after:?}");
+        assert_eq!(after.matches("DRAFT").count(), 0, "no old text: {after:?}");
+        let _ = std::fs::remove_file(&ee_src);
+        let _ = std::fs::remove_file(&ee_out);
+
+        let _ = std::fs::remove_file(&src);
+        let _ = std::fs::remove_file(&out);
+    }
+
+    #[test]
+    fn sharing_check_unreadable_unselected_page_counts_as_sharing() {
+        // Both sides of `stream_shared_with_other_page`: a
+        // readable other page sharing the stream -> true; a
+        // readable other page with its own stream -> false; an
+        // UNREADABLE (cyclic) other page -> true (fail-closed:
+        // clone, never rewrite a stream we cannot prove unshared).
+        fn build_doc(
+            other_contents: Object,
+            share_stream: bool,
+        ) -> (lopdf::Document, ObjectId, ObjectId) {
+            let mut doc = lopdf::Document::with_version("1.7");
+            let stream_id = doc.add_object(Object::Stream(lopdf::Stream::new(
+                lopdf::Dictionary::new(),
+                b"BT /F1 14 Tf (x) Tj ET\n".to_vec(),
+            )));
+            let mut pages_node = lopdf::Dictionary::new();
+            pages_node.set("Type", Object::Name(b"Pages".to_vec()));
+            pages_node.set("Count", Object::Integer(2));
+            let pages_id = doc.add_object(Object::Dictionary(pages_node));
+            let mut kids = Vec::new();
+            let other = if share_stream {
+                Object::Reference(stream_id)
+            } else {
+                other_contents
+            };
+            for contents in [Object::Reference(stream_id), other] {
+                let mut page = lopdf::Dictionary::new();
+                page.set("Type", Object::Name(b"Page".to_vec()));
+                page.set("Parent", Object::Reference(pages_id));
+                page.set("Contents", contents);
+                kids.push(Object::Reference(doc.add_object(Object::Dictionary(page))));
+            }
+            if let Ok(Object::Dictionary(node)) = doc.get_object_mut(pages_id) {
+                node.set("Kids", Object::Array(kids.clone()));
+            }
+            let mut catalog = lopdf::Dictionary::new();
+            catalog.set("Pages", Object::Reference(pages_id));
+            let catalog_id = doc.add_object(Object::Dictionary(catalog));
+            doc.trailer.set("Root", Object::Reference(catalog_id));
+            let first_page = kids[0].as_reference().expect("page1 ref");
+            (doc, first_page, stream_id)
+        }
+
+        // Readable + sharing -> true.
+        let (mut doc, page1, stream) = build_doc(Object::Null, true);
+        assert!(
+            stream_shared_with_other_page(&mut doc, page1, stream).expect("sharing check"),
+            "readable sharing page"
+        );
+        // Readable + own stream -> false (constructed directly).
+        let mut doc3 = lopdf::Document::with_version("1.7");
+        let shared = doc3.add_object(Object::Stream(lopdf::Stream::new(
+            lopdf::Dictionary::new(),
+            b"BT (x) Tj ET\n".to_vec(),
+        )));
+        let own = doc3.add_object(Object::Stream(lopdf::Stream::new(
+            lopdf::Dictionary::new(),
+            b"BT (y) Tj ET\n".to_vec(),
+        )));
+        let mut pnode = lopdf::Dictionary::new();
+        pnode.set("Type", Object::Name(b"Pages".to_vec()));
+        pnode.set("Count", Object::Integer(2));
+        let pnode_id = doc3.add_object(Object::Dictionary(pnode));
+        let mut kids = Vec::new();
+        for contents in [Object::Reference(shared), Object::Reference(own)] {
+            let mut page = lopdf::Dictionary::new();
+            page.set("Type", Object::Name(b"Page".to_vec()));
+            page.set("Parent", Object::Reference(pnode_id));
+            page.set("Contents", contents);
+            kids.push(Object::Reference(doc3.add_object(Object::Dictionary(page))));
+        }
+        if let Ok(Object::Dictionary(node)) = doc3.get_object_mut(pnode_id) {
+            node.set("Kids", Object::Array(kids.clone()));
+        }
+        let mut catalog = lopdf::Dictionary::new();
+        catalog.set("Pages", Object::Reference(pnode_id));
+        let catalog_id = doc3.add_object(Object::Dictionary(catalog));
+        doc3.trailer.set("Root", Object::Reference(catalog_id));
+        let page1 = kids[0].as_reference().expect("page1 ref");
+        assert!(
+            !stream_shared_with_other_page(&mut doc3, page1, shared).expect("sharing check"),
+            "readable non-sharing page"
+        );
+        let _ = (page1, stream);
+
+        // Unreadable (cyclic) other page -> true (fail-closed).
+        let mut doc4 = lopdf::Document::with_version("1.7");
+        let shared = doc4.add_object(Object::Stream(lopdf::Stream::new(
+            lopdf::Dictionary::new(),
+            b"BT (x) Tj ET\n".to_vec(),
+        )));
+        let cyc = doc4.add_object(Object::Array(Vec::new()));
+        if let Ok(Object::Array(items)) = doc4.get_object_mut(cyc) {
+            items.push(Object::Reference(cyc));
+        }
+        let mut pnode = lopdf::Dictionary::new();
+        pnode.set("Type", Object::Name(b"Pages".to_vec()));
+        pnode.set("Count", Object::Integer(2));
+        let pnode_id = doc4.add_object(Object::Dictionary(pnode));
+        let mut kids = Vec::new();
+        for contents in [Object::Reference(shared), Object::Reference(cyc)] {
+            let mut page = lopdf::Dictionary::new();
+            page.set("Type", Object::Name(b"Page".to_vec()));
+            page.set("Parent", Object::Reference(pnode_id));
+            page.set("Contents", contents);
+            kids.push(Object::Reference(doc4.add_object(Object::Dictionary(page))));
+        }
+        if let Ok(Object::Dictionary(node)) = doc4.get_object_mut(pnode_id) {
+            node.set("Kids", Object::Array(kids.clone()));
+        }
+        let mut catalog = lopdf::Dictionary::new();
+        catalog.set("Pages", Object::Reference(pnode_id));
+        let catalog_id = doc4.add_object(Object::Dictionary(catalog));
+        doc4.trailer.set("Root", Object::Reference(catalog_id));
+        let page1 = kids[0].as_reference().expect("page1 ref");
+        assert!(
+            stream_shared_with_other_page(&mut doc4, page1, shared).expect("sharing check"),
+            "unreadable unselected page must count as sharing"
+        );
+    }
+
+    #[test]
+    fn spec_order_fallback_path_two_one_with_broken_third_page() {
+        // Fallback path counterpart of `spec_order_two_one_…`:
+        // page 3's cyclic /Contents makes WHOLE-document
+        // extraction fail, so extraction goes through the
+        // selected-pages-only serialisation. Spec "2,1" must
+        // still pair page 2's geometry with page 2 (distinct
+        // baselines) and replace BOTH pages, in spec order.
+        fn build() -> Vec<u8> {
+            let mut doc = lopdf::Document::with_version("1.7");
+            let mut font = lopdf::Dictionary::new();
+            font.set("Type", Object::Name(b"Font".to_vec()));
+            font.set("Subtype", Object::Name(b"Type1".to_vec()));
+            font.set("BaseFont", Object::Name(b"Helvetica".to_vec()));
+            let font_id = doc.add_object(Object::Dictionary(font));
+            let mut font_map = lopdf::Dictionary::new();
+            font_map.set("F1", Object::Reference(font_id));
+            let mut resources = lopdf::Dictionary::new();
+            resources.set("Font", Object::Dictionary(font_map));
+            let c1 = doc.add_object(Object::Stream(lopdf::Stream::new(
+                lopdf::Dictionary::new(),
+                b"BT /F1 14 Tf 1 0 0 1 72 652 Tm (Status: DRAFT) Tj ET\n".to_vec(),
+            )));
+            let c2 = doc.add_object(Object::Stream(lopdf::Stream::new(
+                lopdf::Dictionary::new(),
+                b"BT /F1 14 Tf 1 0 0 1 72 500 Tm (Status: DRAFT) Tj ET\n".to_vec(),
+            )));
+            let cyc = doc.add_object(Object::Array(Vec::new()));
+            if let Ok(Object::Array(items)) = doc.get_object_mut(cyc) {
+                items.push(Object::Reference(cyc));
+            }
+            let mut pages_node = lopdf::Dictionary::new();
+            pages_node.set("Type", Object::Name(b"Pages".to_vec()));
+            pages_node.set("Count", Object::Integer(3));
+            let pages_id = doc.add_object(Object::Dictionary(pages_node));
+            let mut kids = Vec::new();
+            for contents in [
+                Object::Reference(c1),
+                Object::Reference(c2),
+                Object::Reference(cyc),
+            ] {
+                let mut page = lopdf::Dictionary::new();
+                page.set("Type", Object::Name(b"Page".to_vec()));
+                page.set("Parent", Object::Reference(pages_id));
+                page.set("Contents", contents);
+                page.set("Resources", Object::Dictionary(resources.clone()));
+                page.set(
+                    "MediaBox",
+                    Object::Array(vec![
+                        Object::Integer(0),
+                        Object::Integer(0),
+                        Object::Integer(612),
+                        Object::Integer(792),
+                    ]),
+                );
+                kids.push(Object::Reference(doc.add_object(Object::Dictionary(page))));
+            }
+            if let Ok(Object::Dictionary(node)) = doc.get_object_mut(pages_id) {
+                node.set("Kids", Object::Array(kids));
+            }
+            let mut catalog = lopdf::Dictionary::new();
+            catalog.set("Type", Object::Name(b"Catalog".to_vec()));
+            catalog.set("Pages", Object::Reference(pages_id));
+            let catalog_id = doc.add_object(Object::Dictionary(catalog));
+            doc.trailer.set("Root", Object::Reference(catalog_id));
+            let mut buf = Vec::new();
+            doc.save_to(&mut buf)
+                .expect("build fallback spec-order pdf");
+            buf
+        }
+
+        let src = write_pdf("specfb-src", &build());
+        let out = temp_path("specfb-out");
+        let report =
+            replace_text(&src, &out, &[rule("DRAFT", "FINAL")], Some("2,1")).expect("replace");
+        let replaced_pages: Vec<usize> = report.replaced.iter().map(|r| r.page).collect();
+        assert_eq!(
+            replaced_pages,
+            vec![2, 1],
+            "fallback path must keep spec order: {report:?}"
+        );
+        assert_eq!(report.skipped.len(), 0, "no skips: {report:?}");
+        // Page 3's cyclic contents make whole-document extraction
+        // unusable on the output too; scan every stream object.
+        let doc = lopdf::Document::load(&out).expect("reload output");
+        let mut joined = Vec::new();
+        for obj in doc.objects.values() {
+            if let Object::Stream(s) = obj {
+                joined.extend_from_slice(&s.decompressed_content().expect("decompress"));
+                joined.push(b'\n');
+            }
+        }
+        let text = String::from_utf8_lossy(&joined);
+        assert_eq!(text.matches("FINAL").count(), 2, "both retyped: {text:?}");
+        assert_eq!(
+            text.matches("(Status: DRAFT)").count(),
+            0,
+            "no original left: {text:?}"
         );
         let _ = std::fs::remove_file(&src);
         let _ = std::fs::remove_file(&out);
