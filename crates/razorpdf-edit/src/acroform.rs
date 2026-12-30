@@ -1402,7 +1402,7 @@ pub struct FillFormReport {
     /// Fully-qualified names of VALUED, visible fields that could
     /// not be flattened (no drawable appearance could be generated:
     /// empty `/AP` that regeneration cannot fix, degenerate `/Rect`,
-    /// no page, or no widget at all). Their widgets are KEPT as live
+    /// or no page). Their widgets are KEPT as live
     /// form fields in the output (with `/AcroForm` retained for them)
     /// instead of being silently dropped, and the names are reported
     /// here. Empty when nothing was kept or `flatten` was false.
@@ -1494,14 +1494,12 @@ pub fn fill_form_with_report(
         let mut kept_widgets: HashSet<ObjectId> = HashSet::new();
         for (idx, info) in fields.iter().enumerate() {
             if info.widgets.is_empty() {
-                // A valued field with no widget has nowhere to draw:
-                // keep the field itself rather than dropping /V.
-                if field_has_display_value(&doc, info) {
-                    kept_fields.insert(info.field_id);
-                    if !report.unflattenable.contains(&info.name) {
-                        report.unflattenable.push(info.name.clone());
-                    }
-                }
+                // A widget-less, value-only field has no appearance,
+                // page, or rect — nothing was ever drawn for it, so
+                // flatten removes it with the AcroForm as before
+                // (pinned by the CLI wire fixture's widget-less
+                // field). The keep-and-report path below is for
+                // WIDGETS whose appearance cannot be baked.
                 continue;
             }
             for widget_id in &info.widgets {
@@ -2563,6 +2561,55 @@ mod tests {
             fields[0].value.as_deref(),
             Some("KeepMe99"),
             "valued field value vanished on flatten: {fields:?}"
+        );
+        for p in [&src, &out] {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+
+    #[test]
+    fn flatten_widgetless_value_only_field_is_removed_with_acroform() {
+        // Contract pin (CLI wire fixture shape): a widget-less,
+        // value-only field was never drawn anywhere, so flatten
+        // removes it with the AcroForm and does NOT report it as
+        // unflattenable — the keep path is for widgets only.
+        let mut doc = Document::with_version("1.7");
+        let content_id = crate::add_stream_object(
+            &mut doc,
+            Dictionary::new(),
+            b"BT /F1 11 Tf 72 700 Td (PageHead) Tj ET\n".to_vec(),
+        );
+        let widget_id = merged_widget(
+            &mut doc,
+            "Tx",
+            "Visible",
+            Object::string_literal("Seen77"),
+            (72.0, 620.0, 300.0, 640.0),
+            &[("DA", Object::string_literal("/Helv 12 Tf 0 g"))],
+        );
+        let mut orphan = Dictionary::new();
+        orphan.set("FT", Object::Name(b"Tx".to_vec()));
+        orphan.set("T", Object::string_literal("Orphan"));
+        orphan.set("V", Object::string_literal("secret"));
+        let orphan_id = doc.add_object(Object::Dictionary(orphan));
+        let src = finish_doc(
+            &mut doc,
+            "flatwidgetless",
+            vec![widget_id],
+            vec![widget_id, orphan_id],
+            content_id,
+            None,
+        );
+        let out = temp_path("flatwidgetless-out");
+        let report =
+            fill_form_with_report(&src, &out, &BTreeMap::new(), true).expect("flatten widgetless");
+        assert!(
+            report.unflattenable.is_empty() && report.hidden_skipped.is_empty(),
+            "widget-less field must not be reported: {report:?}"
+        );
+        assert!(
+            list_fields(&out).expect("list flattened").is_empty(),
+            "widget-less field must be removed with the AcroForm"
         );
         for p in [&src, &out] {
             let _ = std::fs::remove_file(p);
