@@ -83,6 +83,18 @@ pub(crate) const MAX_OBJECT_DEPTH: usize = 128;
 /// still completes in milliseconds.
 const MAX_EXPANDED_CONTENT_REFS: usize = 100_000;
 
+/// Total decompressed bytes charged per target page in
+/// `add_page_content`'s graphics-state scan ([`open_q_depth`]). The
+/// visit budget alone does not bound bytes there: a page whose
+/// `/Contents` repeats one large stream thousands of times would
+/// otherwise be decoded and parsed once per reference. Every
+/// occurrence charges the stream's decompressed length (parse
+/// results are cached per stream id, so the charge is the bound on
+/// repeated work, mirroring the stamp-source budget in `imaging.rs`
+/// and the joined-content cap in split). 64 MiB is far above any
+/// real page.
+const MAX_TARGET_CONTENT_BYTES: usize = 64 * 1024 * 1024;
+
 /// Parent-chain walk bound when inheriting `/Rotate` from a page-tree node.
 pub(crate) const MAX_ROTATE_WALK: usize = 32;
 
@@ -1309,6 +1321,83 @@ fn decoded_stream_bytes(doc: &Document, stream: &lopdf::Stream) -> Result<Vec<u8
     resolved.decompressed_content()
 }
 
+/// A failure from lopdf while decoding untrusted stream bytes: either
+/// lopdf returned an ordinary error, or it PANICKED (e.g. the
+/// `unwrap` on a missing `/ColorSpace` in its inline-image parser,
+/// `lopdf/parser/mod.rs:672` — a crafted `BI … ID x EI` stream hits it
+/// on `Content::decode`/`decode_strict`). The two are kept distinct
+/// because callers that treat an ordinary decode failure as "skip
+/// this stream" must still surface a panic as a typed error (N15).
+#[derive(Debug)]
+pub(crate) enum ContentDecodeFailure {
+    /// lopdf panicked; payload is the panic message.
+    Panic(String),
+    /// lopdf returned an ordinary error.
+    Error(lopdf::Error),
+}
+
+impl ContentDecodeFailure {
+    /// Convert to a `lopdf::Error` for `Result<_, lopdf::Error>`
+    /// signatures: a panic becomes a `Syntax` error naming the panic
+    /// so the surfaced message still states the cause.
+    fn into_lopdf(self) -> lopdf::Error {
+        match self {
+            ContentDecodeFailure::Panic(message) => lopdf::Error::Syntax(format!(
+                "content stream decoding panicked in the PDF parser: {message}"
+            )),
+            ContentDecodeFailure::Error(source) => source,
+        }
+    }
+}
+
+/// Run a lopdf decode/decompress over untrusted bytes under
+/// `catch_unwind`, converting a panic into
+/// [`ContentDecodeFailure::Panic`] (N15). This is the ONE guard every
+/// content-decode path in this crate goes through, so no `unwrap`
+/// inside lopdf is reachable as a process panic from stream bytes.
+pub(crate) fn guard_content_parse<T>(
+    decode: impl FnOnce() -> Result<T, lopdf::Error>,
+) -> Result<T, ContentDecodeFailure> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(decode)) {
+        Ok(Ok(value)) => Ok(value),
+        Ok(Err(source)) => Err(ContentDecodeFailure::Error(source)),
+        Err(payload) => {
+            let message = if let Some(text) = payload.downcast_ref::<&str>() {
+                (*text).to_string()
+            } else if let Some(text) = payload.downcast_ref::<String>() {
+                text.clone()
+            } else {
+                "unknown panic payload".to_string()
+            };
+            Err(ContentDecodeFailure::Panic(message))
+        }
+    }
+}
+
+/// Parse content-stream bytes (`strict` = `decode_strict`, else the
+/// lenient `decode`) with the lopdf panic guard applied (N15).
+pub(crate) fn decode_content_guarded(
+    raw: &[u8],
+    strict: bool,
+) -> Result<lopdf::content::Content, ContentDecodeFailure> {
+    guard_content_parse(|| {
+        if strict {
+            lopdf::content::Content::decode_strict(raw)
+        } else {
+            lopdf::content::Content::decode(raw)
+        }
+    })
+}
+
+/// Decompressed bytes of a stream (indirect `/Filter`/`/DecodeParms`
+/// resolved) with the panic guard applied (N15).
+fn decoded_stream_bytes_guarded(
+    doc: &Document,
+    stream: &lopdf::Stream,
+) -> Result<Vec<u8>, ContentDecodeFailure> {
+    guard_content_parse(|| decoded_stream_bytes(doc, stream))
+}
+
 /// Decoded bytes of an indirect stream, cached per object id so a
 /// stream referenced/endlessly redrawn many times is decoded once
 /// (N12).
@@ -1321,7 +1410,9 @@ fn cached_decoded_bytes(
     if let Some(bytes) = cache.get(&id) {
         return Ok(bytes.clone());
     }
-    let bytes = std::sync::Arc::new(decoded_stream_bytes(doc, stream)?);
+    let bytes = std::sync::Arc::new(
+        decoded_stream_bytes_guarded(doc, stream).map_err(ContentDecodeFailure::into_lopdf)?,
+    );
     cache.insert(id, bytes.clone());
     Ok(bytes)
 }
@@ -1762,11 +1853,12 @@ fn used_xobject_names(
                         limit: MAX_XOBJECT_STREAM_VISITS,
                     });
                 }
-                let bytes =
-                    decoded_stream_bytes(doc, &stream).map_err(|source| EditError::Parse {
+                let bytes = decoded_stream_bytes_guarded(doc, &stream).map_err(|failure| {
+                    EditError::Parse {
                         path: path.to_path_buf(),
-                        source,
-                    })?;
+                        source: failure.into_lopdf(),
+                    }
+                })?;
                 (ctx, std::sync::Arc::new(bytes))
             }
             XObjectWork::Joined(bytes, ctx) => {
@@ -1782,12 +1874,11 @@ fn used_xobject_names(
         contexts
             .entry(context.id)
             .or_insert_with(|| context.clone());
-        let content = lopdf::content::Content::decode_strict(raw.as_slice()).map_err(|source| {
-            EditError::Parse {
+        let content =
+            decode_content_guarded(raw.as_slice(), true).map_err(|failure| EditError::Parse {
                 path: path.to_path_buf(),
-                source,
-            }
-        })?;
+                source: failure.into_lopdf(),
+            })?;
         let xobjects = context
             .dict
             .get(b"XObject")
@@ -2439,41 +2530,69 @@ fn expand_content_refs(
     remaining: &mut usize,
     limit: usize,
 ) -> Result<(), EditError> {
-    if depth > MAX_OBJECT_DEPTH {
-        return Ok(());
-    }
-    if *remaining == 0 {
-        return Err(EditError::ContentExpansionTooLarge { limit });
-    }
-    *remaining -= 1;
-    match obj {
-        Object::Reference(id) => match doc.get_object(*id).cloned() {
-            Ok(Object::Array(items)) => {
+    fn expand_inner(
+        doc: &mut Document,
+        obj: &Object,
+        out: &mut Vec<Object>,
+        depth: usize,
+        remaining: &mut usize,
+        limit: usize,
+        active: &mut HashSet<ObjectId>,
+    ) -> Result<(), EditError> {
+        // Depth exhaustion is a typed budget error, never a silent
+        // stop (N16): a cyclic contents array used to end expansion
+        // here and report success with ~129 copies of the content.
+        if depth > MAX_OBJECT_DEPTH {
+            return Err(EditError::ContentExpansionTooLarge { limit });
+        }
+        if *remaining == 0 {
+            return Err(EditError::ContentExpansionTooLarge { limit });
+        }
+        *remaining -= 1;
+        match obj {
+            Object::Reference(id) => match doc.get_object(*id).cloned() {
+                Ok(Object::Array(items)) => {
+                    // Track arrays on the active path: re-entering
+                    // the same array object is a cycle and must
+                    // error, not expand until the depth limit (N16).
+                    // Sibling repeats of a shared array stay legal —
+                    // the id leaves the set when the visit returns.
+                    if !active.insert(*id) {
+                        return Err(EditError::ContentExpansionTooLarge { limit });
+                    }
+                    let mut result = Ok(());
+                    for item in &items {
+                        result = expand_inner(doc, item, out, depth + 1, remaining, limit, active);
+                        if result.is_err() {
+                            break;
+                        }
+                    }
+                    active.remove(id);
+                    result
+                }
+                _ => {
+                    out.push(Object::Reference(*id));
+                    Ok(())
+                }
+            },
+            Object::Array(items) => {
+                let items = items.clone();
                 for item in &items {
-                    expand_content_refs(doc, item, out, depth + 1, remaining, limit)?;
+                    expand_inner(doc, item, out, depth + 1, remaining, limit, active)?;
                 }
                 Ok(())
             }
-            _ => {
-                out.push(Object::Reference(*id));
+            Object::Stream(_) => {
+                let stream_obj = obj.clone();
+                let id = doc.add_object(stream_obj);
+                out.push(Object::Reference(id));
                 Ok(())
             }
-        },
-        Object::Array(items) => {
-            let items = items.clone();
-            for item in &items {
-                expand_content_refs(doc, item, out, depth + 1, remaining, limit)?;
-            }
-            Ok(())
+            _ => Ok(()),
         }
-        Object::Stream(_) => {
-            let stream_obj = obj.clone();
-            let id = doc.add_object(stream_obj);
-            out.push(Object::Reference(id));
-            Ok(())
-        }
-        _ => Ok(()),
     }
+    let mut active: HashSet<ObjectId> = HashSet::new();
+    expand_inner(doc, obj, out, depth, remaining, limit, &mut active)
 }
 
 /// Count occurrences of `target` references anywhere in the document
@@ -2559,40 +2678,92 @@ fn content_stream_refs_counted(
     }
 }
 
+/// Whether an object graph contains any indirect reference anywhere
+/// inside it (dictionary values included — a direct `/DecodeParms`
+/// dictionary whose `Predictor` is a reference still defeats lopdf).
+fn object_contains_reference(obj: &Object) -> bool {
+    match obj {
+        Object::Reference(_) => true,
+        Object::Array(items) => items.iter().any(object_contains_reference),
+        Object::Dictionary(dict) => dict.iter().any(|(_, v)| object_contains_reference(v)),
+        Object::Stream(stream) => stream
+            .dict
+            .iter()
+            .any(|(_, v)| object_contains_reference(v)),
+        _ => false,
+    }
+}
+
 /// Whether rewriting the first/last original streams of `page_id` in
-/// place is provably safe: every candidate stream must (a) have no
-/// filter or a single direct name filter — never an indirect
-/// `/Filter` and never a multi-filter array; (b) have no `/DecodeParms`, or a direct
-/// dictionary one — never an array (lopdf skips the predictor then and
-/// returns garbage); and (c) be referenced ONLY by this page's
-/// `/Contents` — no other page (including via a shared contents array)
-/// and no other object anywhere may reference it, or the rewrite would
-/// silently alter that other user. Anything else uses separate
-/// `q`/`Q` streams around the untouched originals.
+/// place is provably safe (N6). The rewrite goes through lopdf's
+/// `decompressed_content` + `set_plain_content`, so a stream is only
+/// eligible when lopdf decodes it EXACTLY and nothing else executes
+/// the rewritten bytes: every candidate stream must (a) have no
+/// filter or a single direct `/FlateDecode` name — never an indirect
+/// or array `/Filter`, never another filter; (b) have no
+/// `/DecodeParms`, or a direct dictionary one whose values are ALL
+/// direct (an indirect `Predictor`/`Columns` value is read by lopdf
+/// as the default 1, so still-encoded bytes would be saved as plain
+/// content) and whose `Predictor`, if present, is an integer lopdf
+/// actually applies (1, or PNG 10–15 — TIFF 2 is passed through
+/// undecoded); (c) occur exactly once in this page's `/Contents`
+/// (a repeated first==last stream such as `[E A E]` would leave the
+/// middle stream outside the wrapper), and be referenced ONLY by
+/// this page's `/Contents` — no other page (including via a shared
+/// contents array) and no other object anywhere may reference it, or
+/// the rewrite would silently alter that other user. Anything else
+/// uses separate `q`/`Q` streams around the untouched originals.
 fn wrap_in_place_is_safe(doc: &Document, original: &[Object], page_id: ObjectId) -> bool {
     let first_id = original.first().and_then(|obj| obj.as_reference().ok());
     let last_id = original.last().and_then(|obj| obj.as_reference().ok());
     let (Some(first_id), Some(last_id)) = (first_id, last_id) else {
         return false;
     };
+    // A stream that is both first and last is only rewritable when it
+    // is the page's ONLY content stream (`[E A E]` would strand A
+    // outside the wrapper — N6).
+    if first_id == last_id && original.len() != 1 {
+        return false;
+    }
     let mut candidates = vec![first_id];
     if last_id != first_id {
         candidates.push(last_id);
     }
     for candidate in &candidates {
+        // Distinct first/last candidates must each occur exactly
+        // once in this page's contents.
+        let this_count = original
+            .iter()
+            .filter(|obj| matches!(obj, Object::Reference(id) if id == candidate))
+            .count();
+        if first_id != last_id && this_count != 1 {
+            return false;
+        }
         let stream = match doc.get_object(*candidate) {
             Ok(Object::Stream(stream)) => stream,
             _ => return false,
         };
         match stream.dict.get(b"Filter") {
             Err(_) => {}
-            Ok(Object::Name(_)) => {}
+            Ok(Object::Name(name)) if name.as_slice() == b"FlateDecode" => {}
             _ => return false,
         }
-        match stream.dict.get(b"DecodeParms") {
-            Err(_) => {}
-            Ok(Object::Dictionary(_)) => {}
-            _ => return false,
+        for key in [b"DecodeParms".as_slice(), b"DP".as_slice()] {
+            match stream.dict.get(key) {
+                Err(_) => {}
+                Ok(Object::Dictionary(parms)) => {
+                    if parms.iter().any(|(_, v)| object_contains_reference(v)) {
+                        return false;
+                    }
+                    if let Ok(predictor) = parms.get(b"Predictor") {
+                        match predictor {
+                            Object::Integer(p) if *p == 1 || (10..=15).contains(p) => {}
+                            _ => return false,
+                        }
+                    }
+                }
+                _ => return false,
+            }
         }
         // No other page may draw this stream (shared stream / shared
         // contents array).
@@ -2616,10 +2787,6 @@ fn wrap_in_place_is_safe(doc: &Document, original: &[Object], page_id: ObjectId)
         }
         // And nothing else in the whole graph may reference it beyond
         // this page's own `/Contents` occurrences.
-        let this_count = original
-            .iter()
-            .filter(|obj| matches!(obj, Object::Reference(id) if id == candidate))
-            .count();
         match count_reference_occurrences(doc, *candidate) {
             Some(global) if global == this_count => {}
             _ => return false,
@@ -2634,43 +2801,107 @@ fn wrap_in_place_is_safe(doc: &Document, original: &[Object], page_id: ObjectId)
 /// of emitting an unbounded run of `Q` operators for hostile input.
 const MAX_Q_BALANCE: usize = 32;
 
+/// The typed error for a lopdf panic over untrusted content bytes
+/// (N15): `add_page_content` has no input path, so the placeholder
+/// names the failing stage instead.
+fn content_panic_error(message: String) -> EditError {
+    EditError::Parse {
+        path: PathBuf::from("<page content>"),
+        source: lopdf::Error::Syntax(format!(
+            "content stream decoding panicked in the PDF parser: {message}"
+        )),
+    }
+}
+
+/// Net `q`/`Q` delta of one parsed stream plus its lowest prefix
+/// delta (relative to depth 0 at stream start), so a cached stream
+/// can be re-applied at any incoming depth: with the floor-at-0
+/// `Q` semantics, starting depth `s` ends at
+/// `max(s + net, net − min_prefix)`.
+fn q_delta(content: &lopdf::content::Content) -> (i64, i64) {
+    let mut current: i64 = 0;
+    let mut min_prefix: i64 = 0;
+    for operation in &content.operations {
+        match operation.operator.as_str() {
+            "q" => current += 1,
+            "Q" => current -= 1,
+            _ => {}
+        }
+        min_prefix = min_prefix.min(current);
+    }
+    (current, min_prefix)
+}
+
 /// Count the graphics-state saves (`q` minus `Q`) left open across the
 /// given original content streams, capped at [`MAX_Q_BALANCE`]. Counting
-/// is operator-based (lopdf content decode), so `q`/`Q` bytes inside
-/// literal/hex strings or inline-image data never count. A stream that
-/// cannot be decompressed or decoded contributes nothing (the caller
+/// is operator-based (lopdf content decode, strict with a lenient
+/// fallback), so `q`/`Q` bytes inside literal/hex strings or
+/// inline-image data never count. Decoding runs through the panic
+/// guard ([`decode_content_guarded`]): a lopdf panic over crafted
+/// bytes (N15) is a typed `Parse` error, while an ordinary
+/// decompress/decode failure still contributes nothing (the caller
 /// still appends the wrapper's own closing `Q`).
-fn open_q_depth(doc: &Document, original: &[Object]) -> usize {
+///
+/// Per-stream results are cached by object id and every occurrence
+/// charges its decompressed length against
+/// [`MAX_TARGET_CONTENT_BYTES`] (N12): a page repeating one large
+/// stream is decoded and parsed once, and the charge — not the
+/// visit count — bounds the repeated work.
+fn open_q_depth(doc: &Document, original: &[Object]) -> Result<usize, EditError> {
+    let mut cache: HashMap<ObjectId, (usize, Option<(i64, i64)>)> = HashMap::new();
     let mut depth: i64 = 0;
+    let mut charged: usize = 0;
     for obj in original {
         let Ok(id) = obj.as_reference() else {
             continue;
         };
-        let Ok(Object::Stream(stream)) = doc.get_object(id) else {
-            continue;
-        };
-        let Ok(raw) = stream.decompressed_content() else {
-            continue;
-        };
-        let content = match lopdf::content::Content::decode_strict(&raw) {
-            Ok(content) => content,
-            Err(_) => match lopdf::content::Content::decode(&raw) {
-                Ok(content) => content,
-                Err(_) => continue,
-            },
-        };
-        for operation in &content.operations {
-            match operation.operator.as_str() {
-                "q" => depth += 1,
-                "Q" => depth = (depth - 1).max(0),
-                _ => {}
-            }
+        if let std::collections::hash_map::Entry::Vacant(slot) = cache.entry(id) {
+            let Ok(Object::Stream(stream)) = doc.get_object(id) else {
+                continue;
+            };
+            let stream = stream.clone();
+            let entry = match decoded_stream_bytes_guarded(doc, &stream) {
+                Ok(raw) => {
+                    let delta = match decode_content_guarded(&raw, true) {
+                        Ok(content) => Some(q_delta(&content)),
+                        Err(ContentDecodeFailure::Panic(message)) => {
+                            return Err(content_panic_error(message));
+                        }
+                        Err(ContentDecodeFailure::Error(_)) => {
+                            match decode_content_guarded(&raw, false) {
+                                Ok(content) => Some(q_delta(&content)),
+                                Err(ContentDecodeFailure::Panic(message)) => {
+                                    return Err(content_panic_error(message));
+                                }
+                                Err(ContentDecodeFailure::Error(_)) => None,
+                            }
+                        }
+                    };
+                    (raw.len(), delta)
+                }
+                Err(ContentDecodeFailure::Panic(message)) => {
+                    return Err(content_panic_error(message));
+                }
+                Err(ContentDecodeFailure::Error(_)) => (stream.content.len(), None),
+            };
+            slot.insert(entry);
         }
-        if depth >= MAX_Q_BALANCE as i64 {
-            return MAX_Q_BALANCE;
+        let (charge_len, delta) = cache[&id];
+        charged = charged
+            .checked_add(charge_len)
+            .ok_or(EditError::ContentExpansionTooLarge {
+                limit: MAX_TARGET_CONTENT_BYTES,
+            })?;
+        if charged > MAX_TARGET_CONTENT_BYTES {
+            return Err(EditError::ContentExpansionTooLarge {
+                limit: MAX_TARGET_CONTENT_BYTES,
+            });
+        }
+        if let Some((net, min_prefix)) = delta {
+            depth = depth.saturating_add(net).max(net - min_prefix);
         }
     }
-    depth.clamp(0, MAX_Q_BALANCE as i64) as usize
+    Ok(depth.clamp(0, MAX_Q_BALANCE as i64) as usize)
 }
 
 /// Wrap the original page content streams in `q … Q` IN PLACE: prepend
@@ -2698,7 +2929,11 @@ fn wrap_original_content_in_place(
     };
     let plain_of = |doc: &Document, id: ObjectId| -> Option<Vec<u8>> {
         match doc.get_object(id) {
-            Ok(Object::Stream(stream)) => stream.decompressed_content().ok(),
+            // Guarded decode (N15): any failure — ordinary or panic —
+            // simply makes the in-place rewrite unavailable and the
+            // caller falls back to separate streams. (`open_q_depth`
+            // has already surfaced a panic as a typed error by now.)
+            Ok(Object::Stream(stream)) => decoded_stream_bytes_guarded(doc, stream).ok(),
             _ => None,
         }
     };
@@ -2709,7 +2944,14 @@ fn wrap_original_content_in_place(
     };
     let set_plain = |doc: &mut Document, id: ObjectId, content: Vec<u8>| {
         if let Ok(Object::Stream(stream)) = doc.get_object_mut(id) {
+            // `set_plain_content` drops /Filter + /DecodeParms; a
+            // stream that came in compressed is compressed again so
+            // the rewrite does not silently bloat the file (N6).
+            let was_filtered = stream.dict.get(b"Filter").is_ok();
             stream.set_plain_content(content);
+            if was_filtered {
+                let _ = stream.compress();
+            }
         }
     };
     if first_id == last_id {
@@ -2743,16 +2985,21 @@ fn wrap_original_content_in_place(
 ///
 /// The page's original content is wrapped in `q … Q` so any unbalanced
 /// graphics state it leaves behind (a stray `cm`, flip or scale) cannot
-/// displace or rescale the appended/prepended overlay. The wrap usually
-/// prepends/appends `q`/`Q` inside the first/last original streams, but
-/// ONLY when [`wrap_in_place_is_safe`] proves that rewrite safe (direct
-/// filter / dictionary decode parms, stream referenced solely by this
-/// page); every other case — indirect `/Filter`, array `/DecodeParms`,
-/// a stream shared with another page — uses separate `q`/`Q` stream
-/// objects around the untouched originals, because `set_plain_content`
-/// drops `/Filter` and `/DecodeParms` and lopdf's lenient
-/// `decompressed_content` returns raw bytes for those stream shapes. A
-/// `/Contents` that is an indirect reference to an array is resolved
+/// displace or rescale the appended/prepended overlay. The wrap
+/// prepends/appends `q`/`Q` inside the first/last original streams
+/// ONLY when [`wrap_in_place_is_safe`] proves that rewrite cannot
+/// destroy content (N6: direct `/FlateDecode` or no filter, fully
+/// direct `/DecodeParms` with a predictor lopdf actually decodes —
+/// never indirect values, never TIFF predictor 2 — first/last streams
+/// occurring exactly once, stream referenced solely by this page);
+/// a rewritten compressed stream is compressed again. Every other
+/// shape — indirect `/Filter` or decode-parms values, array parms,
+/// TIFF predictor, a repeated first==last stream (`[E A E]`), a
+/// shared stream — uses separate `q`/`Q` stream objects around the
+/// untouched originals instead, because `set_plain_content` drops
+/// `/Filter` and `/DecodeParms` and lopdf's lenient
+/// `decompressed_content` returns raw bytes for those stream shapes.
+/// A `/Contents` that is an indirect reference to an array is resolved
 /// and spliced flat, and inline-stream contents are materialised into
 /// their own objects first so nothing is lost.
 pub(crate) fn add_page_content(
@@ -2770,11 +3017,12 @@ pub(crate) fn add_page_content(
     let mut original: Vec<Object> = Vec::new();
     if let Some(obj) = &contents_obj {
         let mut remaining = MAX_EXPANDED_CONTENT_REFS;
-        // N6: an over-budget expansion (e.g. DAG-shared content arrays
-        // multiplying exponentially) is a typed error, never a silent
-        // success. The page's `/Contents` is left untouched and no
-        // overlay stream is created; callers propagate with `?` so a
-        // stamp/flatten can never report a page done that was not.
+        // An over-budget or cyclic expansion (e.g. DAG-shared or
+        // self-referencing content arrays) is a typed error, never a
+        // silent success. The page's `/Contents` is left untouched
+        // and no overlay stream is created; callers propagate with
+        // `?` so a stamp/flatten can never report a page done that
+        // was not.
         expand_content_refs(
             doc,
             obj,
@@ -2786,16 +3034,16 @@ pub(crate) fn add_page_content(
     }
     // Close the wrapper plus every `q` the original content leaves open
     // (N17), so leftover graphics state cannot rescale the overlay.
-    let close_qs = open_q_depth(doc, &original) + 1;
+    let close_qs = open_q_depth(doc, &original)? + 1;
     let stream_id = add_stream_object(doc, Dictionary::new(), content);
     let new_ref = Object::Reference(stream_id);
     let refs = if original.is_empty() {
         vec![new_ref]
     } else if wrap_original_content_in_place(doc, &original, page_id, close_qs) {
         // `q`/`Q` are now inside the first/last original streams
-        // (provably safe streams only; see `wrap_in_place_is_safe`); the
-        // overlay sits outside the wrapped range on its prepend/append
-        // side.
+        // (provably safe streams only; see `wrap_in_place_is_safe`);
+        // the overlay sits outside the wrapped range on its
+        // prepend/append side.
         let mut refs = Vec::with_capacity(original.len() + 1);
         if prepend {
             refs.push(new_ref);
@@ -2806,10 +3054,11 @@ pub(crate) fn add_page_content(
         }
         refs
     } else {
-        // Unsafe to rewrite any original stream (indirect filter,
-        // array decode parms, shared stream, ...): separate q/Q streams
-        // around the untouched originals. The closing stream carries
-        // one `Q` per unclosed save plus the wrapper's own (N17).
+        // Unsafe to rewrite any original stream (indirect filter or
+        // decode-parms values, TIFF predictor, repeated first==last,
+        // shared stream, ...): separate q/Q streams around the
+        // untouched originals. The closing stream carries one `Q`
+        // per unclosed save plus the wrapper's own (N17).
         let q_id = add_stream_object(doc, Dictionary::new(), b"q\n".to_vec());
         let mut close_content = Vec::new();
         for _ in 0..close_qs {
@@ -6314,6 +6563,605 @@ mod tests {
             leftovers(&dir_stem)
         );
         let _ = std::fs::remove_dir(&dir_out);
+        let _ = std::fs::remove_file(&src);
+    }
+
+    // ---- 0.4.5 fix F (N6, N16, N15, N12 overlay half) ----
+
+    fn pages_root(doc: &mut Document) -> ObjectId {
+        let mut root = Dictionary::new();
+        root.set("Type", Object::Name(b"Pages".to_vec()));
+        doc.add_object(Object::Dictionary(root))
+    }
+
+    fn font_resources(font_id: ObjectId) -> Object {
+        let mut fonts = Dictionary::new();
+        fonts.set("F1", Object::Reference(font_id));
+        let mut resources = Dictionary::new();
+        resources.set("Font", Object::Dictionary(fonts));
+        Object::Dictionary(resources)
+    }
+
+    fn make_page(doc: &mut Document, root_id: ObjectId, contents: Object) -> ObjectId {
+        let mut page = Dictionary::new();
+        page.set("Type", Object::Name(b"Page".to_vec()));
+        page.set("Parent", Object::Reference(root_id));
+        page.set("MediaBox", mediabox(612, 792));
+        page.set("Contents", contents);
+        doc.add_object(Object::Dictionary(page))
+    }
+
+    fn stamp_text_args(src: &Path, out: &Path) -> Result<StampReport, EditError> {
+        stamp_text(
+            src,
+            out,
+            None,
+            "StampF",
+            72.0,
+            200.0,
+            12.0,
+            0.0,
+            1.0,
+            [0.0, 0.0, 0.0],
+            "Helvetica",
+        )
+    }
+
+    #[test]
+    fn stamp_never_rewrites_indirect_decodeparms_values_n6a() {
+        // PNG-Up (Predictor 12) encoded content whose /DecodeParms
+        // dictionary holds INDIRECT Predictor/Columns values. lopdf
+        // reads the unresolved predictor as 1, so an in-place rewrite
+        // would save still-encoded bytes as plain content and drop
+        // /Filter + /DecodeParms (N6a; TIFF predictor 2 likewise).
+        let mut doc = Document::with_version("1.7");
+        let font_id = minimal_font(&mut doc);
+        let root_id = pages_root(&mut doc);
+        let pred_id = doc.add_object(Object::Integer(12));
+        let col_id = doc.add_object(Object::Integer(4));
+        let mut plain = format!(
+            "BT /F1 11 Tf 72 700 Td (IndirectParmsText) Tj ET\n%{}\n",
+            "s".repeat(300)
+        )
+        .into_bytes();
+        while plain.len() % 4 != 0 {
+            plain.push(b' ');
+        }
+        let mut encoded: Vec<u8> = Vec::new();
+        let mut prev = [0u8; 4];
+        for row in plain.as_chunks::<4>().0 {
+            encoded.push(2);
+            for (i, &b) in row.iter().enumerate() {
+                let _ = b;
+                encoded.push(row[i].wrapping_sub(prev[i]));
+            }
+            prev.copy_from_slice(row);
+        }
+        let mut stream = lopdf::Stream::new(Dictionary::new(), encoded);
+        stream.compress().expect("compress fixture stream");
+        let coded = stream.content.clone();
+        assert!(
+            coded.len() < plain.len(),
+            "fixture stream must be compressed"
+        );
+        let mut parms = Dictionary::new();
+        parms.set("Predictor", Object::Reference(pred_id));
+        parms.set("Columns", Object::Reference(col_id));
+        stream.dict.set("DecodeParms", Object::Dictionary(parms));
+        let content_id = doc.add_object(Object::Stream(stream));
+        let mut page = Dictionary::new();
+        page.set("Type", Object::Name(b"Page".to_vec()));
+        page.set("Parent", Object::Reference(root_id));
+        page.set("MediaBox", mediabox(612, 792));
+        page.set("Contents", Object::Reference(content_id));
+        page.set("Resources", font_resources(font_id));
+        let page_id = doc.add_object(Object::Dictionary(page));
+        let src = finish_doc(&mut doc, root_id, &[page_id], &[], "n6a-src");
+
+        let out = temp_path("n6a-out");
+        stamp_text_args(&src, &out).expect("stamp_text");
+        let out_doc = Document::load(&out).expect("reload stamped");
+        let out_page = *out_doc.get_pages().get(&1).expect("page 1");
+        let streams = ordered_page_contents(&out_doc, out_page);
+        assert!(
+            streams.iter().any(|c| c == "q\n") && streams.iter().any(|c| c == "Q\n"),
+            "N6a: original must be wrapped by SEPARATE q/Q streams, got {streams:?}"
+        );
+        // The original stream object survives untouched: still
+        // FlateDecode-compressed with its (indirect-valued)
+        // /DecodeParms, and it decodes (resolved) to the plain text.
+        let original = out_doc
+            .objects
+            .values()
+            .filter_map(|obj| match obj {
+                Object::Stream(s) => Some(s),
+                _ => None,
+            })
+            .find(|s| matches!(s.dict.get(b"DecodeParms"), Ok(Object::Dictionary(_))));
+        let original = original.expect("N6a: original stream with /DecodeParms must survive");
+        assert!(
+            matches!(original.dict.get(b"Filter"), Ok(Object::Name(n)) if n.as_slice() == b"FlateDecode"),
+            "N6a: original /Filter must not be dropped by an in-place rewrite"
+        );
+        assert!(
+            original.content.len() < plain.len(),
+            "N6a: rewritten stream must be compressed again ({} coded vs {} plain)",
+            original.content.len(),
+            plain.len()
+        );
+        assert_eq!(
+            original.content, coded,
+            "N6a: original coded bytes must be byte-identical (never rewritten)"
+        );
+        let _ = std::fs::remove_file(&src);
+        let _ = std::fs::remove_file(&out);
+    }
+
+    #[test]
+    fn stamp_wraps_repeated_first_last_stream_separately_n6b() {
+        // /Contents [E A E]: treating E as a single stream wraps it
+        // in place and leaves A outside the wrapper, losing E's
+        // state for A (N6b). Separate q/Q streams keep [E A E]
+        // intact between q ... Q.
+        let mut doc = Document::with_version("1.7");
+        let font_id = minimal_font(&mut doc);
+        let root_id = pages_root(&mut doc);
+        // E is padded so flate saves >19 bytes and `compress()` really
+        // emits a /Filter (lopdf skips filtering tiny streams).
+        let e_content = format!(
+            "1 0 0 1 10 20 cm\nBT /F1 11 Tf 72 700 Td (EStreamText) Tj ET\n%{}\n",
+            "e".repeat(2048)
+        )
+        .into_bytes();
+        let e_id = add_stream_object(&mut doc, Dictionary::new(), e_content);
+        // Non-vacuous: the fixture E stream really is compressed.
+        match doc.get_object(e_id) {
+            Ok(Object::Stream(s)) => assert!(
+                s.dict.get(b"Filter").is_ok(),
+                "N6b: fixture E stream must carry /Filter before stamping"
+            ),
+            other => panic!("N6b: fixture E must be a stream, got {other:?}"),
+        }
+        let a_id = add_stream_object(
+            &mut doc,
+            Dictionary::new(),
+            b"BT /F1 11 Tf 72 720 Td (AStreamText) Tj ET\n".to_vec(),
+        );
+        let page_id = make_page(
+            &mut doc,
+            root_id,
+            Object::Array(vec![
+                Object::Reference(e_id),
+                Object::Reference(a_id),
+                Object::Reference(e_id),
+            ]),
+        );
+        if let Ok(Object::Dictionary(page)) = doc.get_object_mut(page_id) {
+            page.set("Resources", font_resources(font_id));
+        }
+        let src = finish_doc(&mut doc, root_id, &[page_id], &[], "n6b-src");
+
+        let out = temp_path("n6b-out");
+        stamp_text_args(&src, &out).expect("stamp_text");
+        let out_doc = Document::load(&out).expect("reload stamped");
+        let out_page = *out_doc.get_pages().get(&1).expect("page 1");
+        let streams = ordered_page_contents(&out_doc, out_page);
+        assert_eq!(
+            streams.len(),
+            6,
+            "N6b: expected [q, E, A, E, Q, stamp], got {streams:?}"
+        );
+        assert_eq!(streams[0], "q\n", "N6b: first stream must be the lone q");
+        assert!(
+            streams[1].contains("EStreamText") && !streams[1].starts_with("q\n"),
+            "N6b: E must not be rewritten in place, got {:?}",
+            streams[1]
+        );
+        assert!(
+            streams[2].contains("AStreamText"),
+            "N6b: A must sit between the two E copies, got {:?}",
+            streams[2]
+        );
+        assert!(
+            streams[3].contains("EStreamText") && !streams[3].starts_with("q\n"),
+            "N6b: second E must not be rewritten in place, got {:?}",
+            streams[3]
+        );
+        assert!(
+            streams[4].starts_with("Q\n"),
+            "N6b: closing stream must start with Q, got {:?}",
+            streams[4]
+        );
+        // E came in FlateDecode-compressed (add_stream_object) and
+        // must not come back as an uncompressed rewritten stream.
+        let e_stream = out_doc
+            .objects
+            .values()
+            .filter_map(|obj| match obj {
+                Object::Stream(s) => Some(s),
+                _ => None,
+            })
+            .find(|s| {
+                s.decompressed_content()
+                    .is_ok_and(|c| c.windows(11).any(|w| w == b"EStreamText"))
+            })
+            .expect("N6b: E stream present");
+        assert!(
+            e_stream.dict.get(b"Filter").is_ok(),
+            "N6b: E must keep its /Filter (rewritten streams are compressed again)"
+        );
+        let _ = std::fs::remove_file(&src);
+        let _ = std::fs::remove_file(&out);
+    }
+
+    #[test]
+    fn stamp_never_rewrites_tiff_predictor_stream_n6c() {
+        // Direct /DecodeParms with Predictor 2 (TIFF): lopdf only
+        // applies PNG predictors (10-15) and passes predictor-2 data
+        // through still-encoded, so an in-place rewrite would save
+        // encoded bytes as plain content (N6). Must use separate
+        // q/Q streams and leave the original byte-identical.
+        let mut doc = Document::with_version("1.7");
+        let font_id = minimal_font(&mut doc);
+        let root_id = pages_root(&mut doc);
+        let mut plain = format!(
+            "BT /F1 11 Tf 72 700 Td (TiffParmsText) Tj ET\n%{}\n",
+            "t".repeat(300)
+        )
+        .into_bytes();
+        while plain.len() % 4 != 0 {
+            plain.push(b' ');
+        }
+        // TIFF predictor 2 encoding, Columns=4.
+        let mut encoded: Vec<u8> = Vec::new();
+        for row in plain.as_chunks::<4>().0 {
+            let mut prev = 0u8;
+            for &b in row {
+                encoded.push(b.wrapping_sub(prev));
+                prev = b;
+            }
+        }
+        let mut stream = lopdf::Stream::new(Dictionary::new(), encoded);
+        stream.compress().expect("compress fixture stream");
+        let coded = stream.content.clone();
+        assert!(
+            coded.len() < plain.len(),
+            "fixture stream must be compressed"
+        );
+        let mut parms = Dictionary::new();
+        parms.set("Predictor", Object::Integer(2));
+        parms.set("Columns", Object::Integer(4));
+        stream.dict.set("DecodeParms", Object::Dictionary(parms));
+        let content_id = doc.add_object(Object::Stream(stream));
+        let page_id = make_page(&mut doc, root_id, Object::Reference(content_id));
+        if let Ok(Object::Dictionary(page)) = doc.get_object_mut(page_id) {
+            page.set("Resources", font_resources(font_id));
+        }
+        let src = finish_doc(&mut doc, root_id, &[page_id], &[], "n6c-src");
+
+        let out = temp_path("n6c-out");
+        stamp_text_args(&src, &out).expect("stamp_text");
+        let out_doc = Document::load(&out).expect("reload stamped");
+        let out_page = *out_doc.get_pages().get(&1).expect("page 1");
+        let streams = ordered_page_contents(&out_doc, out_page);
+        assert!(
+            streams.iter().any(|c| c == "q\n") && streams.iter().any(|c| c.starts_with("Q\n")),
+            "N6c: TIFF-predictor stream must be wrapped by SEPARATE q/Q streams, got {streams:?}"
+        );
+        let original = out_doc
+            .objects
+            .values()
+            .filter_map(|obj| match obj {
+                Object::Stream(s) => Some(s),
+                _ => None,
+            })
+            .find(|s| {
+                matches!(s.dict.get(b"DecodeParms"), Ok(Object::Dictionary(d))
+                    if matches!(d.get(b"Predictor"), Ok(Object::Integer(2))))
+            })
+            .expect("N6c: original TIFF-predictor stream must survive");
+        assert_eq!(
+            original.content, coded,
+            "N6c: original coded bytes must be byte-identical"
+        );
+        let _ = std::fs::remove_file(&src);
+        let _ = std::fs::remove_file(&out);
+    }
+
+    #[test]
+    fn stamp_safe_stream_rewrite_is_recompressed_n6d() {
+        // The provably-safe in-place path (single direct-FlateDecode
+        // stream, no decode parms, solely owned): the wrap goes
+        // inside the original stream, and the rewritten stream is
+        // compressed again rather than left as plain bytes (N6).
+        let mut doc = Document::with_version("1.7");
+        let font_id = minimal_font(&mut doc);
+        let root_id = pages_root(&mut doc);
+        let plain = format!(
+            "BT /F1 11 Tf 72 700 Td (SafeRewriteText) Tj ET\n%{}\n",
+            "r".repeat(2000)
+        )
+        .into_bytes();
+        let content_id = add_stream_object(&mut doc, Dictionary::new(), plain.clone());
+        // Non-vacuous: fixture stream really is FlateDecode.
+        match doc.get_object(content_id) {
+            Ok(Object::Stream(s)) => assert!(
+                matches!(s.dict.get(b"Filter"), Ok(Object::Name(n)) if n.as_slice() == b"FlateDecode"),
+                "N6d: fixture stream must be FlateDecode-compressed"
+            ),
+            other => panic!("N6d: fixture content must be a stream, got {other:?}"),
+        }
+        let page_id = make_page(&mut doc, root_id, Object::Reference(content_id));
+        if let Ok(Object::Dictionary(page)) = doc.get_object_mut(page_id) {
+            page.set("Resources", font_resources(font_id));
+        }
+        let src = finish_doc(&mut doc, root_id, &[page_id], &[], "n6d-src");
+
+        let out = temp_path("n6d-out");
+        stamp_text_args(&src, &out).expect("stamp_text");
+        let out_doc = Document::load(&out).expect("reload stamped");
+        let out_page = *out_doc.get_pages().get(&1).expect("page 1");
+        let streams = ordered_page_contents(&out_doc, out_page);
+        assert_eq!(
+            streams.len(),
+            2,
+            "N6d: safe stream wraps in place ([wrapped-original, stamp]), got {streams:?}"
+        );
+        assert!(
+            streams[0].starts_with("q\n") && streams[0].contains("SafeRewriteText"),
+            "N6d: original must carry the q wrapper and its text, got {:?}",
+            &streams[0][..streams[0].len().min(80)]
+        );
+        let original = out_doc
+            .objects
+            .values()
+            .filter_map(|obj| match obj {
+                Object::Stream(s) => Some(s),
+                _ => None,
+            })
+            .find(|s| {
+                s.decompressed_content()
+                    .is_ok_and(|c| c.windows(15).any(|w| w == b"SafeRewriteText"))
+            })
+            .expect("N6d: rewritten original stream present");
+        assert!(
+            matches!(original.dict.get(b"Filter"), Ok(Object::Name(n)) if n.as_slice() == b"FlateDecode"),
+            "N6d: rewritten stream must be compressed again"
+        );
+        assert!(
+            original.content.len() < plain.len(),
+            "N6d: rewritten coded bytes ({} ) must stay below plain size ({})",
+            original.content.len(),
+            plain.len()
+        );
+        let _ = std::fs::remove_file(&src);
+        let _ = std::fs::remove_file(&out);
+    }
+
+    #[test]
+    fn stamp_cyclic_target_contents_returns_typed_error_n16() {
+        // Page /Contents is an array object that references itself:
+        // expansion must fail with the typed budget error at the
+        // cycle/depth limit, never stop silently after ~129 copies
+        // and report success (N16).
+        let mut doc = Document::with_version("1.7");
+        let font_id = minimal_font(&mut doc);
+        let root_id = pages_root(&mut doc);
+        let stream_id = add_stream_object(
+            &mut doc,
+            Dictionary::new(),
+            b"BT /F1 11 Tf 72 700 Td (CyclicText) Tj ET\n".to_vec(),
+        );
+        let array_id = doc.add_object(Object::Array(vec![
+            Object::Reference(stream_id),
+            Object::Reference(stream_id),
+        ]));
+        if let Ok(Object::Array(items)) = doc.get_object_mut(array_id) {
+            items[1] = Object::Reference(array_id);
+        }
+        let page_id = make_page(&mut doc, root_id, Object::Reference(array_id));
+        if let Ok(Object::Dictionary(page)) = doc.get_object_mut(page_id) {
+            page.set("Resources", font_resources(font_id));
+        }
+        let src = finish_doc(&mut doc, root_id, &[page_id], &[], "n16-src");
+
+        let out = temp_path("n16-out");
+        let _ = std::fs::remove_file(&out);
+        let err = stamp_text_args(&src, &out)
+            .expect_err("N16: cyclic target contents must be a typed error");
+        assert!(
+            matches!(err, EditError::ContentExpansionTooLarge { .. }),
+            "N16: expected ContentExpansionTooLarge, got {err:?}"
+        );
+        assert!(
+            !out.exists(),
+            "N16: no output may be written on the budget error"
+        );
+        let _ = std::fs::remove_file(&src);
+    }
+
+    /// The crafted inline image from N15: lopdf's parser unwraps a
+    /// missing /CS entry for it (`lopdf/parser/mod.rs:672`).
+    const INLINE_IMAGE_BYTES: &[u8] = b"q BI /W 1 /H 1 /BPC 8 ID x EI Q\n";
+
+    fn inline_image_pdf(tag: &str) -> PathBuf {
+        let mut doc = Document::with_version("1.7");
+        let font_id = minimal_font(&mut doc);
+        let root_id = pages_root(&mut doc);
+        let content_id =
+            add_stream_object(&mut doc, Dictionary::new(), INLINE_IMAGE_BYTES.to_vec());
+        let page_id = make_page(&mut doc, root_id, Object::Reference(content_id));
+        if let Ok(Object::Dictionary(page)) = doc.get_object_mut(page_id) {
+            page.set("Resources", font_resources(font_id));
+        }
+        let src = finish_doc(&mut doc, root_id, &[page_id], &[], tag);
+        // Non-vacuous: the fixture page really carries the crafted bytes.
+        let check = Document::load(&src).expect("load inline fixture");
+        let page = *check.get_pages().get(&1).expect("fixture page 1");
+        let streams = ordered_page_contents(&check, page);
+        assert!(
+            streams.iter().any(|c| c.contains("BI /W 1")),
+            "N15: fixture must contain the crafted inline image, got {streams:?}"
+        );
+        src
+    }
+
+    fn assert_n15_parse_error(err: &EditError, op: &str) {
+        assert!(
+            matches!(err, EditError::Parse { .. }),
+            "N15: {op} must return the typed Parse error, got {err:?}"
+        );
+        let msg = err.to_string();
+        assert!(
+            msg.to_lowercase().contains("panick"),
+            "N15: {op} error must name the panic cause, got: {msg}"
+        );
+    }
+
+    #[test]
+    fn stamp_inline_image_returns_typed_error_n15() {
+        let src = inline_image_pdf("n15-stamp-src");
+        let out = temp_path("n15-stamp-out");
+        let _ = std::fs::remove_file(&out);
+        let err = stamp_text_args(&src, &out)
+            .expect_err("N15: stamp over a crafted inline image must not panic");
+        assert_n15_parse_error(&err, "stamp");
+        assert!(!out.exists(), "N15: no output may be written");
+        let _ = std::fs::remove_file(&src);
+    }
+
+    #[test]
+    fn watermark_inline_image_returns_typed_error_n15() {
+        let src = inline_image_pdf("n15-wm-src");
+        let stamp_src = {
+            let mut doc = Document::with_version("1.7");
+            let font_id = minimal_font(&mut doc);
+            let root_id = pages_root(&mut doc);
+            let page_id = text_page(&mut doc, font_id, root_id, "WatermarkText");
+            finish_doc(&mut doc, root_id, &[page_id], &[], "n15-wm-stamp")
+        };
+        let out = temp_path("n15-wm-out");
+        let _ = std::fs::remove_file(&out);
+        let err = watermark(&src, &out, &stamp_src, false)
+            .expect_err("N15: watermark over a crafted inline image must not panic");
+        assert_n15_parse_error(&err, "watermark");
+        assert!(!out.exists(), "N15: no output may be written");
+        let _ = std::fs::remove_file(&src);
+        let _ = std::fs::remove_file(&stamp_src);
+    }
+
+    #[test]
+    fn flatten_inline_image_returns_typed_error_n15() {
+        let (form_src, _field_id) = single_field_form("n15-flat-src0");
+        // Swap the page content for the crafted inline image bytes.
+        let src = temp_path("n15-flat-src");
+        {
+            let mut doc = Document::load(&form_src).expect("load form fixture");
+            let page_id = *doc.get_pages().get(&1).expect("form page 1");
+            let content_id = doc
+                .get_dictionary(page_id)
+                .expect("page dict")
+                .get(b"Contents")
+                .and_then(Object::as_reference)
+                .expect("content ref");
+            if let Ok(Object::Stream(stream)) = doc.get_object_mut(content_id) {
+                stream.content = INLINE_IMAGE_BYTES.to_vec();
+                let _ = stream.dict.remove(b"Filter");
+                let _ = stream.dict.remove(b"DecodeParms");
+                stream
+                    .dict
+                    .set("Length", Object::Integer(INLINE_IMAGE_BYTES.len() as i64));
+            }
+            doc.save(&src).expect("write inline form fixture");
+        }
+        let out = temp_path("n15-flat-out");
+        let _ = std::fs::remove_file(&out);
+        let mut values = std::collections::BTreeMap::new();
+        values.insert("FullName".to_string(), FieldValue::Text("X".to_string()));
+        let err = fill_form_with_report(&src, &out, &values, true)
+            .expect_err("N15: flatten over a crafted inline image must not panic");
+        assert_n15_parse_error(&err, "flatten");
+        assert!(!out.exists(), "N15: no output may be written");
+        let _ = std::fs::remove_file(&form_src);
+        let _ = std::fs::remove_file(&src);
+    }
+
+    #[test]
+    fn split_inline_image_returns_typed_error_n15() {
+        // Two pages; keeping page 1 (the crafted one) while removing
+        // page 2 drives the XObject scan, which parses page content.
+        let mut doc = Document::with_version("1.7");
+        let font_id = minimal_font(&mut doc);
+        let root_id = pages_root(&mut doc);
+        let content_id =
+            add_stream_object(&mut doc, Dictionary::new(), INLINE_IMAGE_BYTES.to_vec());
+        let p1_id = make_page(&mut doc, root_id, Object::Reference(content_id));
+        if let Ok(Object::Dictionary(page)) = doc.get_object_mut(p1_id) {
+            page.set("Resources", font_resources(font_id));
+        }
+        let p2_id = text_page(&mut doc, font_id, root_id, "SecondPage");
+        let src = finish_doc(&mut doc, root_id, &[p1_id, p2_id], &[], "n15-split-src");
+
+        let out = temp_path("n15-split-out");
+        let _ = std::fs::remove_file(&out);
+        let err = split(&src, "1", &out, None)
+            .expect_err("N15: split over a crafted inline image must not panic");
+        assert_n15_parse_error(&err, "split");
+        assert!(!out.exists(), "N15: no output may be written");
+        let _ = std::fs::remove_file(&src);
+    }
+
+    #[test]
+    fn stamp_target_byte_budget_bounds_repeated_large_stream_n12() {
+        // The visit budget alone does not bound bytes on the TARGET
+        // page: 256 references to one ~1 MiB stream must fail with
+        // the typed budget error instead of being decoded/parsed
+        // 256 times (N12 overlay half). A single reference to the
+        // same stream still stamps fine.
+        let big = format!(
+            "%{}\nBT /F1 11 Tf 72 700 Td (BigStream) Tj ET\n",
+            "a".repeat(1024 * 1024)
+        )
+        .into_bytes();
+        let build = |refs: usize, tag: &str| -> PathBuf {
+            let mut doc = Document::with_version("1.7");
+            let font_id = minimal_font(&mut doc);
+            let root_id = pages_root(&mut doc);
+            let content_id = add_stream_object(&mut doc, Dictionary::new(), big.clone());
+            let page_id = make_page(
+                &mut doc,
+                root_id,
+                Object::Array(vec![Object::Reference(content_id); refs]),
+            );
+            if let Ok(Object::Dictionary(page)) = doc.get_object_mut(page_id) {
+                page.set("Resources", font_resources(font_id));
+            }
+            finish_doc(&mut doc, root_id, &[page_id], &[], tag)
+        };
+
+        // Normal path: one reference stamps successfully.
+        let src_ok = build(1, "n12f-ok-src");
+        let out_ok = temp_path("n12f-ok-out");
+        stamp_text_args(&src_ok, &out_ok).expect("N12: single-reference page must stamp");
+        assert!(out_ok.exists(), "N12: normal path must write output");
+
+        // Over-budget path: 256 references charge 256 MiB of
+        // decompressed bytes against the byte budget.
+        let src = build(256, "n12f-src");
+        let out = temp_path("n12f-out");
+        let _ = std::fs::remove_file(&out);
+        let err = stamp_text_args(&src, &out)
+            .expect_err("N12: repeated large stream must hit the byte budget");
+        assert!(
+            matches!(err, EditError::ContentExpansionTooLarge { .. }),
+            "N12: expected ContentExpansionTooLarge, got {err:?}"
+        );
+        assert!(
+            !out.exists(),
+            "N12: no output may be written on the budget error"
+        );
+        let _ = std::fs::remove_file(&src_ok);
+        let _ = std::fs::remove_file(&out_ok);
         let _ = std::fs::remove_file(&src);
     }
 }
