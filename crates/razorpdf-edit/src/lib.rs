@@ -17,10 +17,13 @@
 //!   `/XFA` (whose datasets carry values for removed pages too), and
 //!   fields/annotations that reference removed pages, and prunes
 //!   page-level `/XObject` entries (including in a shared `/Resources`)
-//!   that kept pages do not draw — walking page content, nested forms,
-//!   Type-3 glyphs, annotation appearances, tiling patterns and
-//!   soft-mask groups — so undrawn `/XObject`s in those contexts are
-//!   not reachable from the kept pages. Other resource categories
+//! that kept pages do not draw — walking page content, nested forms,
+//! Type-3 glyphs, annotation appearances, tiling patterns and
+//! soft-mask groups — so undrawn `/XObject`s in those contexts are
+//! not reachable from the kept pages, except in a keep-all context
+//! (content that could not be decoded or parsed), where every
+//! `/XObject` is deliberately kept and a removed page's entry may
+//! remain reachable. Other resource categories
 //!   reached through a shared `/Resources` (`/Pattern`, `/Shading`,
 //!   `/ExtGState`, fonts, ...) entries themselves are NOT pruned, so
 //!   content held only there can still be recovered from the output.
@@ -1017,8 +1020,11 @@ fn merge_dr_dict(target: &Document, entry: &mut Dictionary, dr_dict: &Dictionary
 /// Merge every input's AcroForm into the output catalog (D28, N9):
 /// `/Fields` entries are concatenated in input order, other keys keep the
 /// first input's value, and `/DR` default resources are merged one level
-/// deeper (the `/Font`, `/Encoding`, ... sub-dictionaries are unioned,
-/// first entry per key wins). `/XFA` and `/SigFlags` are dropped: they
+/// deeper (the `/Font`, `/Encoding`, ... sub-dictionaries are unioned;
+/// a later entry whose key already exists with a different value is
+/// kept under a fresh `key_2`-style name instead of being dropped —
+/// see [`merge_dr_dict`] — while an identical entry is kept once).
+/// `/XFA` and `/SigFlags` are dropped: they
 /// describe the original documents' hybrid/signature setup, not the
 /// merged one, so adopting a later input's would misdescribe every
 /// other input's fields. A later field whose root name duplicates an
@@ -2996,7 +3002,10 @@ fn rebuild_page_tree_in_order(
 /// `/Resources` of nested forms, Type-3 glyphs, annotation
 /// appearances, tiling patterns and soft-mask groups), so removed pages'
 /// annotations/form fields (including values) and undrawn `/XObject`s
-/// are not reachable from the kept pages. Other resource categories in
+/// are not reachable from the kept pages — except in a keep-all context
+/// (content that could not be decoded or parsed), where every
+/// `/XObject` is deliberately kept and a removed page's entry may
+/// remain reachable. Other resource categories in
 /// a shared `/Resources` (`/Pattern`, `/Shading`, `/ExtGState`, fonts,
 /// ...) are NOT pruned, so content held only there may still be
 /// recoverable from the output. Kept pages are
@@ -8860,6 +8869,220 @@ mod tests {
             "N12: no output may be written on budget error"
         );
         let _ = std::fs::remove_file(&src);
+    }
+
+    /// ASCII85-encode `data` (Adobe `~>`-terminated), with the `z`
+    /// shorthand for an all-zero group and a partial final group
+    /// emitted as `len + 1` chars — the shapes
+    /// [`decode_ascii85_limited`] must handle (N12 round 2).
+    fn ascii85_encode(data: &[u8]) -> Vec<u8> {
+        fn encode_group(val: u32, out: &mut Vec<u8>) {
+            let mut chars = [0u8; 5];
+            let mut v = val;
+            for slot in chars.iter_mut().rev() {
+                *slot = b'!' + (v % 85) as u8;
+                v /= 85;
+            }
+            out.extend_from_slice(&chars);
+        }
+        let mut out = Vec::new();
+        for chunk in data.chunks(4) {
+            if chunk.len() == 4 && chunk.iter().all(|&b| b == 0) {
+                out.push(b'z');
+                continue;
+            }
+            let mut padded = [0u8; 4];
+            padded[..chunk.len()].copy_from_slice(chunk);
+            let val = u32::from_be_bytes(padded);
+            if chunk.len() == 4 {
+                encode_group(val, &mut out);
+            } else {
+                let mut tmp = Vec::new();
+                encode_group(val, &mut tmp);
+                out.extend_from_slice(&tmp[..chunk.len() + 1]);
+            }
+        }
+        out.extend_from_slice(b"~>");
+        out
+    }
+
+    #[test]
+    fn n047a_split_flate_bomb_in_type3_glyph_returns_typed_error() {
+        // N12 round 2: `inflate_limited` itself must stop a
+        // FlateDecode bomb in a Type-3 glyph program (a context the
+        // pre-fix walk decoded with no byte cap, so split succeeded
+        // there). The budget test above uses plain streams and passes
+        // pre-fix via the joined-page cap; this fixture inflates past
+        // the whole shared walk budget from a tiny compressed stream.
+        use std::io::Write as _;
+        let inflated_len = MAX_SPLIT_WALK_BYTES + 1024 * 1024;
+        let mut inflated: Vec<u8> = Vec::with_capacity(inflated_len);
+        inflated.extend_from_slice(b"q /GlyphImg Do Q\n%");
+        inflated.resize(inflated_len - 1, b'A');
+        inflated.push(b'\n');
+        assert_eq!(inflated.len(), inflated_len);
+        let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::best());
+        encoder.write_all(&inflated).expect("compress fixture");
+        let compressed = encoder.finish().expect("finish fixture");
+        assert!(
+            compressed.len() * 10 < inflated_len,
+            "N12: fixture must be honest — {} compressed bytes inflating to {}",
+            compressed.len(),
+            inflated_len
+        );
+        drop(inflated);
+
+        let mut doc = Document::with_version("1.7");
+        let root_id = pages_root(&mut doc);
+        let glyph_scan = scan_image_stream(&mut doc, b"GLYPHSCAN-N12F");
+        let removed_scan = scan_image_stream(&mut doc, b"REMOVEDSCAN-N12F");
+        let mut glyph_dict = Dictionary::new();
+        glyph_dict.set("Filter", Object::Name(b"FlateDecode".to_vec()));
+        let proc_id = doc.add_object(Object::Stream(lopdf::Stream::new(glyph_dict, compressed)));
+        let mut charprocs = Dictionary::new();
+        charprocs.set("A", Object::Reference(proc_id));
+        let mut font = Dictionary::new();
+        font.set("Type", Object::Name(b"Font".to_vec()));
+        font.set("Subtype", Object::Name(b"Type3".to_vec()));
+        font.set("Name", Object::Name(b"T3".to_vec()));
+        font.set("FontBBox", mediabox(10, 10));
+        font.set(
+            "FontMatrix",
+            Object::Array(vec![
+                Object::Real(0.001),
+                Object::Integer(0),
+                Object::Integer(0),
+                Object::Real(0.001),
+                Object::Integer(0),
+                Object::Integer(0),
+            ]),
+        );
+        font.set("CharProcs", Object::Dictionary(charprocs));
+        font.set("Encoding", Object::Dictionary(Dictionary::new()));
+        font.set("FirstChar", Object::Integer(65));
+        font.set("LastChar", Object::Integer(65));
+        font.set("Widths", Object::Array(vec![Object::Integer(1000)]));
+        let type3_id = doc.add_object(Object::Dictionary(font));
+        let mut fonts = Dictionary::new();
+        fonts.set("T3", Object::Reference(type3_id));
+        let mut xobjects = Dictionary::new();
+        xobjects.set("GlyphImg", Object::Reference(glyph_scan));
+        xobjects.set("RemovedImg", Object::Reference(removed_scan));
+        let mut shared = Dictionary::new();
+        shared.set("Font", Object::Dictionary(fonts));
+        shared.set("XObject", Object::Dictionary(xobjects));
+        let shared_id = doc.add_object(Object::Dictionary(shared));
+        let make = |doc: &mut Document, content: &[u8]| -> ObjectId {
+            let content_id = add_stream_object(doc, Dictionary::new(), content.to_vec());
+            let mut page = Dictionary::new();
+            page.set("Type", Object::Name(b"Page".to_vec()));
+            page.set("Parent", Object::Reference(root_id));
+            page.set("MediaBox", mediabox(612, 792));
+            page.set("Contents", Object::Reference(content_id));
+            page.set("Resources", Object::Reference(shared_id));
+            doc.add_object(Object::Dictionary(page))
+        };
+        let p1 = make(&mut doc, b"BT /T3 24 Tf 72 700 Td (A) Tj ET\n");
+        let p2 = make(&mut doc, b"q /RemovedImg Do Q\n");
+        let src = finish_doc(&mut doc, root_id, &[p1, p2], &[], "n047a-flatebomb-src");
+        let out = temp_path("n047a-flatebomb-out");
+        let _ = std::fs::remove_file(&out);
+        let err = split(&src, "1", &out, None)
+            .expect_err("N12: FlateDecode bomb in a Type-3 glyph must fail typed");
+        assert!(
+            matches!(err, EditError::ContentExpansionTooLarge { .. }),
+            "N12: expected ContentExpansionTooLarge, got {err:?}"
+        );
+        assert!(
+            !out.exists(),
+            "N12: no output may be written on inflate-budget error"
+        );
+        let _ = std::fs::remove_file(&src);
+    }
+
+    #[test]
+    fn n047a_split_ascii85_form_survives_and_removed_pruned() {
+        // N12 round 2: `decode_ascii85_limited` must actually decode
+        // a kept form's ASCII85 content (including the `z` shorthand
+        // and a padded partial final group) so the walk sees its
+        // `/I1 Do`. Had decoding failed, the form's context would be
+        // keep-all and the removed page's scan would survive in the
+        // shared `/Resources` — so `/I2` pruned + `/I1` kept pins it.
+        let mut form_plain = b"q /I1 Do Q\n%".to_vec();
+        form_plain.extend_from_slice(&[0, 0, 0, 0]);
+        form_plain.push(b'\n');
+        assert_ne!(
+            form_plain.len() % 4,
+            0,
+            "N12: fixture must exercise the padded partial final group"
+        );
+        let encoded = ascii85_encode(&form_plain);
+        assert!(
+            encoded.contains(&b'z') && encoded.ends_with(b"~>"),
+            "N12: fixture must carry the z shorthand and ~> terminator: {:?}",
+            String::from_utf8_lossy(&encoded)
+        );
+        let decoded = decode_ascii85_limited(&encoded, MAX_SPLIT_WALK_BYTES)
+            .expect("N12: ASCII85 fixture must decode through the limited decoder");
+        assert_eq!(decoded, form_plain, "N12: ASCII85 fixture round-trip");
+
+        let mut doc = Document::with_version("1.7");
+        let font_id = minimal_font(&mut doc);
+        let root_id = pages_root(&mut doc);
+        let kept_scan = scan_image_stream(&mut doc, b"KEPTSCAN-N12A85");
+        let removed_scan = scan_image_stream(&mut doc, b"REMOVEDSCAN-N12A85");
+        let mut form_dict = Dictionary::new();
+        form_dict.set("Type", Object::Name(b"XObject".to_vec()));
+        form_dict.set("Subtype", Object::Name(b"Form".to_vec()));
+        form_dict.set("BBox", mediabox(100, 100));
+        form_dict.set("Filter", Object::Name(b"ASCII85Decode".to_vec()));
+        let form_id = doc.add_object(Object::Stream(lopdf::Stream::new(form_dict, encoded)));
+        let shared_id = shared_xobject_resources(
+            &mut doc,
+            font_id,
+            &[("Fm1", form_id), ("I1", kept_scan), ("I2", removed_scan)],
+        );
+        let make_page = |doc: &mut Document, contents: Object| -> ObjectId {
+            let mut page = Dictionary::new();
+            page.set("Type", Object::Name(b"Page".to_vec()));
+            page.set("Parent", Object::Reference(root_id));
+            page.set("MediaBox", mediabox(612, 792));
+            page.set("Contents", contents);
+            page.set("Resources", Object::Reference(shared_id));
+            doc.add_object(Object::Dictionary(page))
+        };
+        let kept_content =
+            add_stream_object(&mut doc, Dictionary::new(), b"q /Fm1 Do Q\n".to_vec());
+        let p1 = make_page(&mut doc, Object::Reference(kept_content));
+        // The removed page's content is ASCII85 too; its `/I2` draw
+        // must be pruned from the shared resources either way.
+        let mut removed_dict = Dictionary::new();
+        removed_dict.set("Filter", Object::Name(b"ASCII85Decode".to_vec()));
+        let removed_content_id = doc.add_object(Object::Stream(lopdf::Stream::new(
+            removed_dict,
+            ascii85_encode(b"q /I2 Do Q\n"),
+        )));
+        let p2 = make_page(&mut doc, Object::Reference(removed_content_id));
+        let src = finish_doc(&mut doc, root_id, &[p1, p2], &[], "n047a-a85-src");
+        let src_doc = Document::load(&src).expect("reload source");
+        assert!(
+            graph_contains_marker(&src_doc, b"KEPTSCAN-N12A85")
+                && graph_contains_marker(&src_doc, b"REMOVEDSCAN-N12A85"),
+            "N12: fixture source must carry both scans before split"
+        );
+        let out = temp_path("n047a-a85-out");
+        split(&src, "1", &out, None).expect("N12: split keeping the ASCII85 form page");
+        let out_doc = Document::load(&out).expect("reload split output");
+        assert!(
+            graph_contains_marker(&out_doc, b"KEPTSCAN-N12A85"),
+            "N12: scan drawn by the ASCII85-decoded form must survive"
+        );
+        assert!(
+            !graph_contains_marker(&out_doc, b"REMOVEDSCAN-N12A85"),
+            "N12: removed page's scan must be pruned (proves the ASCII85 form decoded, not keep-all)"
+        );
+        let _ = std::fs::remove_file(&src);
+        let _ = std::fs::remove_file(&out);
     }
 
     #[test]
