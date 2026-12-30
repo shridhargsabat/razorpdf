@@ -423,6 +423,17 @@ pub fn fields(input: &Path) -> Result<()> {
 
 /// Fill AcroForm fields from a JSON values file (one JSON report).
 pub fn fill_form(input: &Path, output: &Path, values_path: &Path, flatten: bool) -> Result<()> {
+    print_report(&fill_form_json(input, output, values_path, flatten)?)
+}
+
+/// The JSON report [`fill_form`] prints, including the names of
+/// hidden fields skipped by flattening (`hidden_skipped`, N14).
+fn fill_form_json(
+    input: &Path,
+    output: &Path,
+    values_path: &Path,
+    flatten: bool,
+) -> Result<serde_json::Value> {
     let text = std::fs::read_to_string(values_path)
         .with_context(|| format!("read values {}", values_path.display()))?;
     let raw: std::collections::BTreeMap<String, serde_json::Value> =
@@ -437,11 +448,12 @@ pub fn fill_form(input: &Path, output: &Path, values_path: &Path, flatten: bool)
         values.insert(name, converted);
     }
     let count = values.len();
-    razorpdf_edit::fill_form(input, output, &values, flatten)?;
-    print_report(&serde_json::json!({
+    let report = razorpdf_edit::fill_form_with_report(input, output, &values, flatten)?;
+    Ok(serde_json::json!({
         "output": output,
         "flatten": flatten,
         "filled": count,
+        "hidden_skipped": report.hidden_skipped,
     }))
 }
 
@@ -519,5 +531,97 @@ mod tests {
         assert_eq!(parse_color("#ff8000").expect("lowercase hex").len(), 3);
         assert!(parse_color("#GGGGGG").is_err());
         assert!(parse_color("#FFF").is_err());
+    }
+
+    /// Minimal one-page PDF whose only field is a text widget with
+    /// `/F 36` (Print|NoView — hidden for flatten purposes, N14).
+    /// Hand-assembled with a computed xref table: this crate has no
+    /// lopdf dependency to build fixtures with.
+    fn hidden_field_pdf() -> Vec<u8> {
+        fn stream_obj(dict: &str, body: &[u8]) -> Vec<u8> {
+            let mut obj = format!("<< {dict} /Length {} >>\nstream\n", body.len()).into_bytes();
+            obj.extend_from_slice(body);
+            obj.extend_from_slice(b"\nendstream");
+            obj
+        }
+        let objs: Vec<Vec<u8>> = vec![
+            b"<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [5 0 R] >> >>".to_vec(),
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Annots [5 0 R] /Resources << /Font << /F1 6 0 R >> >> >>".to_vec(),
+            stream_obj("", b"BT /F1 11 Tf 72 700 Td (Hidden page) Tj ET"),
+            b"<< /Type /Annot /Subtype /Widget /FT /Tx /T (SecretField) /V (shh-value) /Rect [72 620 272 640] /F 36 /DA (/Helv 12 Tf 0 g) /AP << /N 7 0 R >> >>".to_vec(),
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>".to_vec(),
+            stream_obj(
+                "/Type /XObject /Subtype /Form /BBox [0 0 200 20] /Resources << /Font << /F1 6 0 R >> >>",
+                b"BT /F1 11 Tf 2 5 Td (shh-value) Tj ET",
+            ),
+        ];
+        let mut out = b"%PDF-1.7\n".to_vec();
+        let mut offsets = Vec::new();
+        for (i, obj) in objs.iter().enumerate() {
+            offsets.push(out.len());
+            out.extend_from_slice(format!("{} 0 obj\n", i + 1).as_bytes());
+            out.extend_from_slice(obj);
+            out.extend_from_slice(b"\nendobj\n");
+        }
+        let xref = out.len();
+        out.extend_from_slice(
+            format!("xref\n0 {}\n0000000000 65535 f \n", objs.len() + 1).as_bytes(),
+        );
+        for offset in &offsets {
+            out.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
+        }
+        out.extend_from_slice(
+            format!(
+                "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n",
+                objs.len() + 1
+            )
+            .as_bytes(),
+        );
+        out
+    }
+
+    #[test]
+    fn fill_form_flatten_report_names_hidden_skipped_n14() {
+        // N14: the CLI report must name hidden fields skipped by
+        // flattening — pre-fix `fill_form` discarded the report and
+        // the value vanished with no mention.
+        let dir = std::env::temp_dir().join(format!("razorpdf-cmd-n14-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let src = dir.join("hidden.pdf");
+        std::fs::write(&src, hidden_field_pdf()).expect("write fixture");
+        // Non-vacuity: the fixture really carries the hidden field.
+        let before = razorpdf_edit::list_fields(&src).expect("list fixture fields");
+        assert_eq!(before.len(), 1, "{before:?}");
+        assert_eq!(before[0].name, "SecretField", "{before:?}");
+        let values_path = dir.join("values.json");
+        std::fs::write(&values_path, r#"{"SecretField": "new-value"}"#).expect("write values");
+
+        let out = dir.join("out.pdf");
+        let report = fill_form_json(&src, &out, &values_path, true).expect("fill flatten");
+        assert_eq!(
+            report["hidden_skipped"],
+            serde_json::json!(["SecretField"]),
+            "N14: hidden skip must reach the CLI report: {report}"
+        );
+        assert_eq!(report["filled"], 1, "{report}");
+        assert_eq!(report["flatten"], true, "{report}");
+        assert!(out.exists(), "flattened output must exist");
+        assert!(
+            razorpdf_edit::list_fields(&out)
+                .expect("list flattened")
+                .is_empty(),
+            "N14: flattened output keeps no fields"
+        );
+
+        // Without flatten nothing is skipped: key present, empty list.
+        let out2 = dir.join("out2.pdf");
+        let report2 = fill_form_json(&src, &out2, &values_path, false).expect("fill no flatten");
+        assert_eq!(
+            report2["hidden_skipped"],
+            serde_json::json!([]),
+            "{report2}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
