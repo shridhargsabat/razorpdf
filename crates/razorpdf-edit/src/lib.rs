@@ -658,6 +658,7 @@ pub(crate) fn save(doc: &mut Document, out: &Path) -> Result<(), EditError> {
 /// failure path leaves the original bytes intact and cleans up the temp
 /// file (root bypasses directory permissions, so an unwritable-target
 /// fixture cannot be relied on here).
+#[cfg(test)]
 fn save_with<F>(doc: &mut Document, out: &Path, write: F) -> Result<(), EditError>
 where
     F: FnOnce(&mut Document, &Path) -> Result<(), EditError>,
