@@ -25,11 +25,25 @@
 //! - Encrypted inputs cannot be edited unless they open with an empty user
 //!   password; otherwise `merge`/`split`/`rotate` fail with
 //!   [`EditError::Encrypted`] saying to decrypt first (see [`decrypt`]).
-//!   Encryption uses AES-256 with [`lopdf::Permissions::all`].
+//!   Encryption uses AES-256 with [`lopdf::Permissions::all`]. An empty
+//!   *user* password is rejected by [`encrypt`] (it would produce a file
+//!   anyone can open); an empty *owner* password is passed through to
+//!   lopdf.
+//! - `merge` combines the AcroForm `/Fields` of every input into the
+//!   output catalog's `/AcroForm` (other AcroForm keys: first input wins,
+//!   `/DR` font entries are merged without overriding earlier ones), so
+//!   fields from later inputs stay listed and fillable. If two inputs
+//!   carry a field with the same root name, the first occurrence is kept
+//!   and the later one is dropped with a warning in
+//!   [`MergeReport::warnings`] instead of silently.
+//! - Every save goes through a temp file in the output's directory,
+//!   renamed over the target only on success, so a failed write never
+//!   truncates the input even when output aliases input.
 //! - Passwords are never included in errors returned by this crate.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use lopdf::encryption::crypt_filters::{Aes256CryptFilter, CryptFilter};
@@ -185,6 +199,10 @@ pub struct MergeReport {
     pub input_page_counts: Vec<usize>,
     /// Whether one outline entry per input was added.
     pub bookmarks: bool,
+    /// Non-fatal merge deviations, e.g. a duplicate form-field name from
+    /// a later input that was dropped (first occurrence kept) instead of
+    /// silently. Empty for a clean merge.
+    pub warnings: Vec<String>,
 }
 
 /// Report returned by [`split`].
@@ -356,12 +374,67 @@ fn load_document(path: &Path) -> Result<Document, EditError> {
     })
 }
 
-/// Save `doc` to `out`.
+/// Monotonic counter making each atomic-save temp file name unique
+/// within this process (combined with the pid for across processes).
+static SAVE_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Temp path for an atomic save of `out`: a sibling of `out` (same
+/// directory, hence same filesystem, so the final rename is atomic).
+fn atomic_temp_path(out: &Path) -> PathBuf {
+    let dir = out
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let stem = out
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "output".to_string());
+    let n = SAVE_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    dir.join(format!(".{stem}.tmp-{}-{n}", std::process::id()))
+}
+
+/// Save `doc` to `out` atomically: serialize to a temp file in the same
+/// directory and rename it over `out` only after the write succeeds, so a
+/// failed write (or a failed rename, e.g. `out` is a directory) never
+/// truncates the previous file at `out` — which matters when `out`
+/// aliases the input. The temp file is removed on any failure.
 pub(crate) fn save(doc: &mut Document, out: &Path) -> Result<(), EditError> {
-    doc.save(out).map_err(|e| EditError::Write {
-        path: out.to_path_buf(),
-        source: e,
-    })?;
+    save_with(doc, out, |doc, tmp| match doc.save(tmp) {
+        Ok(_file) => Ok(()),
+        Err(e) => Err(EditError::Write {
+            path: tmp.to_path_buf(),
+            source: e,
+        }),
+    })
+}
+
+/// [`save`] with an injectable serializer; the seam lets tests prove the
+/// failure path leaves the original bytes intact and cleans up the temp
+/// file (root bypasses directory permissions, so an unwritable-target
+/// fixture cannot be relied on here).
+fn save_with<F>(doc: &mut Document, out: &Path, write: F) -> Result<(), EditError>
+where
+    F: FnOnce(&mut Document, &Path) -> Result<(), EditError>,
+{
+    let tmp = atomic_temp_path(out);
+    if let Err(e) = write(doc, &tmp) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(match e {
+            EditError::Write { source, .. } => EditError::Write {
+                path: out.to_path_buf(),
+                source,
+            },
+            other => other,
+        });
+    }
+    if let Err(e) = std::fs::rename(&tmp, out) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(EditError::Write {
+            path: out.to_path_buf(),
+            source: e,
+        });
+    }
     Ok(())
 }
 
@@ -422,8 +495,9 @@ fn bookmark_title(path: &Path, index: usize) -> String {
 /// Cross-document links are not rewritten (see the crate docs); each page's
 /// annotations travel with the page. The first input's catalog entries
 /// (other than `/Pages` and `/Outlines`) are preserved; later inputs'
-/// catalogs are dropped. Encrypted inputs must open with an empty user
-/// password.
+/// catalogs are dropped except their AcroForm `/Fields` (merged into the
+/// output `/AcroForm`, see the crate docs). Encrypted inputs must open
+/// with an empty user password.
 pub fn merge(inputs: &[PathBuf], out: &Path, bookmarks: bool) -> Result<MergeReport, EditError> {
     if inputs.is_empty() {
         return Err(EditError::NoInputs);
@@ -450,6 +524,10 @@ pub fn merge(inputs: &[PathBuf], out: &Path, bookmarks: bool) -> Result<MergeRep
     let mut all_pages: Vec<ObjectId> = Vec::new();
     let mut first_pages: Vec<(String, ObjectId)> = Vec::with_capacity(inputs.len());
     let mut first_catalog: Option<Dictionary> = None;
+    // Each input's AcroForm dictionary after reference remapping into the
+    // target id space, in input order — merged into the output catalog
+    // below so later inputs' fields do not stop being fields (D28).
+    let mut acroforms: Vec<(PathBuf, Dictionary)> = Vec::new();
 
     for (index, source) in sources.iter_mut().enumerate() {
         // Materialise page attributes inherited from the source page tree
@@ -485,6 +563,10 @@ pub fn merge(inputs: &[PathBuf], out: &Path, bookmarks: bool) -> Result<MergeRep
             first_pages.push((bookmark_title(&inputs[index], index), *first_page));
         }
         all_pages.extend(source_pages);
+
+        if let Some(acro) = source_acroform_dict(source, &target, &map) {
+            acroforms.push((inputs[index].clone(), acro));
+        }
 
         if index == 0 {
             if let Ok(root) = source.trailer.get(b"Root") {
@@ -530,6 +612,12 @@ pub fn merge(inputs: &[PathBuf], out: &Path, bookmarks: bool) -> Result<MergeRep
     let catalog_id = target.add_object(Object::Dictionary(catalog));
     target.trailer.set("Root", Object::Reference(catalog_id));
 
+    // Later inputs' catalogs are dropped above, so without this their
+    // AcroForm fields would be pruned as unreachable even though the
+    // field/widget objects were copied (D28).
+    let mut warnings: Vec<String> = Vec::new();
+    merge_acroforms(&mut target, catalog_id, &acroforms, &mut warnings);
+
     if bookmarks {
         for (title, page_id) in &first_pages {
             target.add_bookmark(
@@ -552,7 +640,167 @@ pub fn merge(inputs: &[PathBuf], out: &Path, bookmarks: bool) -> Result<MergeRep
         page_count: all_pages.len(),
         input_page_counts,
         bookmarks,
+        warnings,
     })
+}
+
+/// One input's AcroForm dictionary, expressed in the *target* object-id
+/// space after `merge`'s remapping: an indirect AcroForm is read back
+/// from the copied target object, a direct catalog entry is cloned and
+/// remapped. `None` when the input has no (resolvable) `/AcroForm`.
+fn source_acroform_dict(
+    source: &Document,
+    target: &Document,
+    map: &HashMap<ObjectId, ObjectId>,
+) -> Option<Dictionary> {
+    let catalog_id = source.trailer.get(b"Root").ok()?.as_reference().ok()?;
+    let catalog = match source.get_object(catalog_id).ok()? {
+        Object::Dictionary(dict) => dict.clone(),
+        _ => return None,
+    };
+    match catalog.get(b"AcroForm").ok()? {
+        Object::Reference(acro_id) => {
+            let new_id = map.get(acro_id)?;
+            match target.get_object(*new_id).ok()? {
+                Object::Dictionary(dict) => Some(dict.clone()),
+                _ => None,
+            }
+        }
+        Object::Dictionary(dict) => {
+            let mut cloned = Object::Dictionary(dict.clone());
+            remap_object(&mut cloned, map, 0).ok()?;
+            match cloned {
+                Object::Dictionary(dict) => Some(dict),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Root `/T` name of a `/Fields` entry in the target document, decoded
+/// as PDF text. `None` for entries without a readable name (kept
+/// unconditionally — duplicate detection needs a name to compare).
+fn field_root_name(target: &Document, field: &Object) -> Option<String> {
+    let dict = match field {
+        Object::Reference(id) => match target.get_object(*id).ok()? {
+            Object::Dictionary(dict) => dict.clone(),
+            _ => return None,
+        },
+        Object::Dictionary(dict) => dict.clone(),
+        _ => return None,
+    };
+    match dict.get(b"T").ok()? {
+        Object::String(bytes, _) => Some(decode_pdf_text(bytes)),
+        _ => None,
+    }
+}
+
+/// The `/Fields` entries of one AcroForm dictionary (direct array, or an
+/// indirect array resolved through `target`).
+fn acroform_fields(target: &Document, acro: &Dictionary) -> Vec<Object> {
+    match acro.get(b"Fields") {
+        Ok(Object::Array(items)) => items.clone(),
+        Ok(Object::Reference(id)) => match target.get_object(*id) {
+            Ok(Object::Array(items)) => items.clone(),
+            _ => Vec::new(),
+        },
+        _ => Vec::new(),
+    }
+}
+
+/// Merge every input's AcroForm into the output catalog (D28): `/Fields`
+/// entries are concatenated in input order, other keys keep the first
+/// input's value, and `/DR` default-resource entries are merged without
+/// overriding earlier ones. A later field whose root name duplicates an
+/// earlier field's is dropped with an entry in `warnings` (filling by
+/// name would otherwise be ambiguous) rather than silently. When no
+/// input carried an AcroForm the catalog is left untouched.
+fn merge_acroforms(
+    target: &mut Document,
+    catalog_id: ObjectId,
+    acroforms: &[(PathBuf, Dictionary)],
+    warnings: &mut Vec<String>,
+) {
+    if acroforms.is_empty() {
+        return;
+    }
+    let mut merged_fields: Vec<Object> = Vec::new();
+    let mut seen_names: HashSet<String> = HashSet::new();
+    for (src_path, acro) in acroforms {
+        for field in acroform_fields(target, acro) {
+            if let Some(name) = field_root_name(target, &field) {
+                if !seen_names.insert(name.clone()) {
+                    warnings.push(format!(
+                        "duplicate form field '{name}' from {} dropped; \
+                         the first occurrence is kept",
+                        src_path.display()
+                    ));
+                    continue;
+                }
+            }
+            merged_fields.push(field);
+        }
+    }
+
+    let mut merged = Dictionary::new();
+    let mut merged_dr: Option<Dictionary> = None;
+    for (_, acro) in acroforms {
+        for (key, value) in acro.iter() {
+            if key.as_slice() == b"Fields" {
+                continue;
+            }
+            if key.as_slice() == b"DR" {
+                let dr_dict = match value {
+                    Object::Dictionary(dict) => Some(dict.clone()),
+                    Object::Reference(id) => match target.get_object(*id) {
+                        Ok(Object::Dictionary(dict)) => Some(dict.clone()),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                if let Some(dr_dict) = dr_dict {
+                    let entry = merged_dr.get_or_insert_with(Dictionary::new);
+                    for (dr_key, dr_value) in dr_dict.iter() {
+                        if entry.get(dr_key.as_slice()).is_err() {
+                            entry.set(dr_key.clone(), dr_value.clone());
+                        }
+                    }
+                }
+                continue;
+            }
+            if merged.get(key.as_slice()).is_err() {
+                merged.set(key.clone(), value.clone());
+            }
+        }
+    }
+    if let Some(dr) = merged_dr {
+        merged.set("DR", Object::Dictionary(dr));
+    }
+    merged.set("Fields", Object::Array(merged_fields));
+
+    // Install: reuse the first input's indirect AcroForm object when the
+    // catalog already references one, else add a fresh object.
+    let existing_ref = match target.get_object(catalog_id) {
+        Ok(Object::Dictionary(catalog)) => catalog
+            .get(b"AcroForm")
+            .ok()
+            .and_then(|o| o.as_reference().ok()),
+        _ => None,
+    };
+    match existing_ref.filter(|id| target.get_object(*id).is_ok()) {
+        Some(acro_id) => {
+            if let Ok(obj) = target.get_object_mut(acro_id) {
+                *obj = Object::Dictionary(merged);
+            }
+        }
+        None => {
+            let acro_id = target.add_object(Object::Dictionary(merged));
+            if let Ok(Object::Dictionary(catalog)) = target.get_object_mut(catalog_id) {
+                catalog.set("AcroForm", Object::Reference(acro_id));
+            }
+        }
+    }
 }
 
 /// Remove `/Outlines` from the catalog (destinations may dangle after pages
@@ -2234,23 +2482,40 @@ pub(crate) fn rect_from_object(doc: &Document, obj: &Object) -> Option<[f64; 4]>
     ])
 }
 
-/// Fill `buf` with cryptographically random bytes from the OS RNG.
-///
-/// Uses the `getrandom` crate, which is backed by the platform CSPRNG on
-/// every supported OS (Linux/macOS via the kernel, Windows via BCrypt) —
-/// unlike a `/dev/urandom` read, this works on Windows too, so `encrypt`
-/// does not silently fail there.
-fn random_bytes(path: &Path, buf: &mut [u8]) -> Result<(), EditError> {
-    getrandom::fill(buf).map_err(|e| EditError::Encrypt {
-        path: path.to_path_buf(),
-        reason: format!("cannot generate a random encryption key: {e}"),
+/// A fresh random 32-byte AES-256 file key from the OS CSPRNG: the
+/// `getrandom` crate, backed by the platform CSPRNG on every supported
+/// OS (Linux/macOS via the kernel, Windows via BCrypt) — unlike a
+/// `/dev/urandom` read, this works on Windows too, so `encrypt` does not
+/// silently fail there.
+fn random_key(path: &Path) -> Result<[u8; 32], EditError> {
+    random_key_with(path, &mut |buf| {
+        getrandom::fill(buf).map_err(|e| e.to_string())
     })
 }
 
-/// A fresh random 32-byte AES-256 file key (see [`random_bytes`]).
-fn random_key(path: &Path) -> Result<[u8; 32], EditError> {
+/// [`random_key`] with an injectable byte source — the seam that makes
+/// the randomness contract testable on every platform (incl. Linux,
+/// where a `/dev/urandom` implementation would make the freshness
+/// assertions pass vacuously for the Windows path). An all-zero result
+/// is rejected: a broken/constant-zero RNG must never silently become
+/// the file key. Source failures surface as [`EditError::Encrypt`].
+fn random_key_with(
+    path: &Path,
+    fill: &mut dyn FnMut(&mut [u8]) -> Result<(), String>,
+) -> Result<[u8; 32], EditError> {
     let mut key = [0u8; 32];
-    random_bytes(path, &mut key)?;
+    fill(&mut key).map_err(|e| EditError::Encrypt {
+        path: path.to_path_buf(),
+        reason: format!("cannot generate a random encryption key: {e}"),
+    })?;
+    if key.iter().all(|&byte| byte == 0) {
+        return Err(EditError::Encrypt {
+            path: path.to_path_buf(),
+            reason: "random key generation returned an all-zero key; refusing \
+                     to encrypt with a zero key"
+                .to_string(),
+        });
+    }
     Ok(key)
 }
 
@@ -2266,13 +2531,25 @@ fn random_key(path: &Path) -> Result<[u8; 32], EditError> {
 /// must be at most 127 bytes (measured in UTF-8 bytes, not chars — the PDF
 /// V5 password limit, after lopdf's SASLprep normalisation); a longer user
 /// or owner password is rejected with [`EditError::Encrypt`] before any
-/// output is written, naming the limit but never the password.
+/// output is written, naming the limit but never the password. An empty
+/// *user* password is likewise rejected before any output is written: it
+/// would produce a PDF anyone can open without a password. (An empty
+/// owner password is passed through to lopdf.)
 pub fn encrypt(
     input: &Path,
     out: &Path,
     user_password: &str,
     owner_password: &str,
 ) -> Result<(), EditError> {
+    if user_password.is_empty() {
+        return Err(EditError::Encrypt {
+            path: input.to_path_buf(),
+            reason: "user password must not be empty (an empty user password \
+                     produces a PDF anyone can open); provide a non-empty \
+                     user password"
+                .to_string(),
+        });
+    }
     validate_password_length("user", user_password, input)?;
     validate_password_length("owner", owner_password, input)?;
     let mut doc = load_document(input)?;
@@ -3517,9 +3794,12 @@ mod tests {
     }
 
     #[test]
-    fn random_key_is_fresh_and_nonzero_d11() {
-        // Platform-independent (getrandom/OS CSPRNG, incl. Windows): two
-        // calls must differ and neither may be the all-zero weak key.
+    fn random_key_is_fresh_nonzero_and_rejects_simulated_zero_d11() {
+        // Real source (getrandom/OS CSPRNG, incl. Windows): two calls
+        // must differ and neither may be the all-zero weak key. If the
+        // real source were replaced by a constant/zero fill, the
+        // assert_ne / nonzero checks below fail — this is what the
+        // pre-seam Linux-only test could not prove for the Windows path.
         let path = temp_path("d11-key");
         let a = random_key(&path).expect("random_key a");
         let b = random_key(&path).expect("random_key b");
@@ -3527,6 +3807,49 @@ mod tests {
         assert_ne!(a, b, "D11: successive random keys must differ");
         assert!(b.iter().any(|&byte| byte != 0), "D11: key b all-zero");
         assert!(a.iter().any(|&byte| byte != 0), "D11: key a all-zero");
+
+        // Simulated zero RNG (injectable source): must be rejected with
+        // a typed error naming the cause — removing the all-zero guard
+        // in random_key_with makes this assertion fail.
+        let err = random_key_with(&path, &mut |buf| {
+            buf.fill(0);
+            Ok(())
+        })
+        .expect_err("D11: simulated zero RNG must be rejected");
+        assert!(
+            matches!(err, EditError::Encrypt { .. }),
+            "D11: expected Encrypt error, got {err:?}"
+        );
+        assert!(
+            err.to_string().contains("all-zero"),
+            "D11: error must name the all-zero cause: {err}"
+        );
+
+        // Simulated failing RNG: surfaces as a typed Encrypt error, and
+        // the simulated constant source below demonstrates the detector
+        // used above: a constant fill makes successive keys EQUAL, which
+        // is exactly what assert_ne rejects for the real source.
+        let err = random_key_with(&path, &mut |_buf| Err("simulated rng failure".to_string()))
+            .expect_err("D11: simulated RNG failure must surface");
+        assert!(
+            err.to_string().contains("simulated rng failure"),
+            "D11: source failure must be named: {err}"
+        );
+        let c1 = random_key_with(&path, &mut |buf| {
+            buf.fill(0xAB);
+            Ok(())
+        })
+        .expect("constant fill is nonzero");
+        let c2 = random_key_with(&path, &mut |buf| {
+            buf.fill(0xAB);
+            Ok(())
+        })
+        .expect("constant fill is nonzero");
+        assert_eq!(
+            c1, c2,
+            "D11: a constant RNG yields equal keys — the freshness \
+             assert_ne above is what catches this in the real source"
+        );
     }
 
     #[test]
@@ -4706,5 +5029,317 @@ mod tests {
         );
         let _ = std::fs::remove_file(&src);
         let _ = std::fs::remove_file(&out);
+    }
+
+    // ---- 0.4.4 fix B regression tests (D24, D26, D28, d11) ----
+
+    #[test]
+    fn encrypt_rejects_empty_user_password_d26() {
+        let src = write_pdf(
+            "d26-src",
+            &razorpdf_core::test_fixtures::single_col_clean_pdf(),
+        );
+        let out = temp_path("d26-out");
+        let _ = std::fs::remove_file(&out);
+        let err = encrypt(&src, &out, "", "ownerpassword")
+            .expect_err("D26: empty user password must be rejected");
+        assert!(
+            matches!(err, EditError::Encrypt { .. }),
+            "D26: expected Encrypt error, got {err:?}"
+        );
+        assert!(
+            err.to_string().contains("empty"),
+            "D26: error must name the empty password cause: {err}"
+        );
+        assert!(!out.exists(), "D26: no output may be written on rejection");
+        let _ = std::fs::remove_file(&src);
+    }
+
+    #[test]
+    fn merge_keeps_fields_from_all_inputs_d28() {
+        fn fillable_pdf(
+            tag: &str,
+            field: &str,
+            value: &str,
+            label: &str,
+            direct_acro: bool,
+        ) -> PathBuf {
+            let mut doc = Document::with_version("1.7");
+            let font_id = minimal_font(&mut doc);
+            let mut root = Dictionary::new();
+            root.set("Type", Object::Name(b"Pages".to_vec()));
+            let root_id = doc.add_object(Object::Dictionary(root));
+            let page_id = text_page(&mut doc, font_id, root_id, label);
+            // Merged field+widget: one object carries /T, /FT, /V and the
+            // widget annotation keys, and is listed in the page /Annots.
+            let mut fld = Dictionary::new();
+            fld.set("Type", Object::Name(b"Annot".to_vec()));
+            fld.set("Subtype", Object::Name(b"Widget".to_vec()));
+            fld.set("FT", Object::Name(b"Tx".to_vec()));
+            fld.set("T", Object::string_literal(field));
+            fld.set("V", Object::string_literal(value));
+            fld.set("P", Object::Reference(page_id));
+            fld.set(
+                "Rect",
+                Object::Array(vec![
+                    Object::Integer(72),
+                    Object::Integer(600),
+                    Object::Integer(300),
+                    Object::Integer(620),
+                ]),
+            );
+            let field_id = doc.add_object(Object::Dictionary(fld));
+            if let Ok(page_dict) = doc.get_dictionary_mut(page_id) {
+                page_dict.set("Annots", Object::Array(vec![Object::Reference(field_id)]));
+            }
+            let mut acro = Dictionary::new();
+            acro.set("Fields", Object::Array(vec![Object::Reference(field_id)]));
+            // Indirect AcroForm (the common shape) or a direct catalog
+            // dictionary — merge must handle both.
+            let acro_obj = if direct_acro {
+                Object::Dictionary(acro)
+            } else {
+                let acro_id = doc.add_object(Object::Dictionary(acro));
+                Object::Reference(acro_id)
+            };
+            finish_doc(
+                &mut doc,
+                root_id,
+                &[page_id],
+                &[("AcroForm", acro_obj)],
+                tag,
+            )
+        }
+
+        let a = fillable_pdf("d28-a", "FirstName", "FIRSTVAL", "PageA", false);
+        let b = fillable_pdf("d28-b", "SecondName", "SECONDVAL", "PageB", false);
+        // Sanity: each source alone lists its field (non-vacuous fixture).
+        let names_a: Vec<String> = list_fields(&a)
+            .expect("list a")
+            .iter()
+            .map(|f| f.name.clone())
+            .collect();
+        let names_b: Vec<String> = list_fields(&b)
+            .expect("list b")
+            .iter()
+            .map(|f| f.name.clone())
+            .collect();
+        assert_eq!(
+            names_a,
+            vec!["FirstName".to_string()],
+            "fixture a: {names_a:?}"
+        );
+        assert_eq!(
+            names_b,
+            vec!["SecondName".to_string()],
+            "fixture b: {names_b:?}"
+        );
+
+        let out = temp_path("d28-out");
+        let report = merge(&[a.clone(), b.clone()], &out, false).expect("merge");
+        assert_eq!(report.page_count, 2);
+        assert!(
+            report.warnings.is_empty(),
+            "D28: clean merge must not warn: {:?}",
+            report.warnings
+        );
+        let fields = list_fields(&out).expect("list merged fields");
+        let by_name: std::collections::BTreeMap<&str, Option<&str>> = fields
+            .iter()
+            .map(|f| (f.name.as_str(), f.value.as_deref()))
+            .collect();
+        assert_eq!(
+            by_name.get("FirstName").copied().flatten(),
+            Some("FIRSTVAL"),
+            "D28: first input field must survive merge: {fields:?}"
+        );
+        assert_eq!(
+            by_name.get("SecondName").copied().flatten(),
+            Some("SECONDVAL"),
+            "D28: second input field must survive merge (pre-fix dropped): {fields:?}"
+        );
+
+        // Both fields must be fillable in the merged output.
+        let mut values = std::collections::BTreeMap::new();
+        values.insert(
+            "FirstName".to_string(),
+            FieldValue::Text("FILLED1".to_string()),
+        );
+        values.insert(
+            "SecondName".to_string(),
+            FieldValue::Text("FILLED2".to_string()),
+        );
+        let filled = temp_path("d28-filled");
+        fill_form(&out, &filled, &values, false).expect("fill merged fields");
+        let after: std::collections::BTreeMap<String, Option<String>> = list_fields(&filled)
+            .expect("list filled")
+            .iter()
+            .map(|f| (f.name.clone(), f.value.clone()))
+            .collect();
+        assert_eq!(
+            after.get("SecondName").cloned().flatten(),
+            Some("FILLED2".to_string()),
+            "D28: second input field must be fillable after merge: {after:?}"
+        );
+        assert_eq!(
+            after.get("FirstName").cloned().flatten(),
+            Some("FILLED1".to_string()),
+            "D28: first input field must be fillable after merge: {after:?}"
+        );
+        // Duplicate root name across inputs: first occurrence kept, the
+        // later one dropped with a typed warning in the report (never
+        // silently, never ambiguous for fill-by-name).
+        let c = fillable_pdf("d28-c", "FirstName", "DUPVAL", "PageC", false);
+        let dup_out = temp_path("d28-dup-out");
+        let dup_report = merge(&[a.clone(), c.clone()], &dup_out, false).expect("merge dup");
+        assert_eq!(
+            dup_report.warnings.len(),
+            1,
+            "D28: duplicate field must warn exactly once: {:?}",
+            dup_report.warnings
+        );
+        assert!(
+            dup_report.warnings[0].contains("FirstName"),
+            "D28: warning must name the duplicate field: {:?}",
+            dup_report.warnings
+        );
+        let dup_fields = list_fields(&dup_out).expect("list dup merged fields");
+        let firsts: Vec<&FormField> = dup_fields
+            .iter()
+            .filter(|f| f.name == "FirstName")
+            .collect();
+        assert_eq!(firsts.len(), 1, "D28: one FirstName only: {dup_fields:?}");
+        assert_eq!(
+            firsts[0].value.as_deref(),
+            Some("FIRSTVAL"),
+            "D28: first occurrence kept: {dup_fields:?}"
+        );
+        let _ = std::fs::remove_file(&c);
+        let _ = std::fs::remove_file(&dup_out);
+
+        // First input has no AcroForm at all, second carries a direct
+        // (non-indirect) catalog AcroForm: the field must still land in
+        // the output /Fields.
+        let plain = write_pdf(
+            "d28-plain",
+            &razorpdf_core::test_fixtures::single_col_clean_pdf(),
+        );
+        let direct_b = fillable_pdf("d28-direct", "SecondName", "SECONDVAL", "PageB", true);
+        let var_out = temp_path("d28-variant-out");
+        let var_report = merge(&[plain.clone(), direct_b.clone()], &var_out, false)
+            .expect("merge plain + direct-acroform");
+        assert!(
+            var_report.warnings.is_empty(),
+            "D28 variant: no warnings expected: {:?}",
+            var_report.warnings
+        );
+        let var_fields = list_fields(&var_out).expect("list variant fields");
+        assert!(
+            var_fields
+                .iter()
+                .any(|f| f.name == "SecondName" && f.value.as_deref() == Some("SECONDVAL")),
+            "D28 variant: direct-AcroForm field from second input must survive: {var_fields:?}"
+        );
+        let _ = std::fs::remove_file(&plain);
+        let _ = std::fs::remove_file(&direct_b);
+        let _ = std::fs::remove_file(&var_out);
+
+        for p in [&a, &b, &out, &filled] {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+
+    #[test]
+    fn failed_save_leaves_original_bytes_intact_d24() {
+        fn leftovers(stem: &str) -> Vec<String> {
+            let mut found = Vec::new();
+            if let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) {
+                for entry in entries.flatten() {
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    if name.contains(stem) && name.contains(".tmp-") {
+                        found.push(name);
+                    }
+                }
+            }
+            found
+        }
+
+        let src = write_pdf(
+            "d24-src",
+            &razorpdf_core::test_fixtures::single_col_clean_pdf(),
+        );
+        let original = std::fs::read(&src).expect("read src");
+        assert!(!original.is_empty(), "D24: fixture must be non-empty");
+        let stem = src
+            .file_name()
+            .expect("src stem")
+            .to_string_lossy()
+            .into_owned();
+
+        // Write failure injected after partial bytes hit the temp file,
+        // with output aliasing the input: the original must survive
+        // byte-for-byte and no temp file may remain.
+        let mut doc = Document::load(&src).expect("load src");
+        let err = save_with(&mut doc, &src, |_doc, tmp| {
+            std::fs::write(tmp, b"PARTIALGARBAGE").map_err(|e| EditError::Write {
+                path: tmp.to_path_buf(),
+                source: e,
+            })?;
+            Err(EditError::Write {
+                path: tmp.to_path_buf(),
+                source: std::io::Error::other("injected write failure"),
+            })
+        })
+        .expect_err("D24: injected write failure must surface");
+        match &err {
+            EditError::Write { path, .. } => assert_eq!(path, &src, "D24: error names output"),
+            other => panic!("D24: expected Write error, got {other:?}"),
+        }
+        assert_eq!(
+            std::fs::read(&src).expect("re-read src"),
+            original,
+            "D24: failed save destroyed the original"
+        );
+        assert!(
+            leftovers(&stem).is_empty(),
+            "D24: temp file leaked: {:?}",
+            leftovers(&stem)
+        );
+
+        // Success path onto the same path replaces it with a parseable,
+        // text-bearing PDF.
+        let mut doc = Document::load(&src).expect("reload src");
+        save(&mut doc, &src).expect("D24: save onto same path");
+        let reloaded = Document::load(&src).expect("reload after save onto itself");
+        assert_eq!(reloaded.get_pages().len(), 1, "D24: page must survive");
+        assert!(
+            leftovers(&stem).is_empty(),
+            "D24: temp file leaked after success: {:?}",
+            leftovers(&stem)
+        );
+
+        // Rename failure: output path is an existing directory. The
+        // directory stays, the error is typed, no temp file remains.
+        let dir_out = temp_path("d24dir");
+        std::fs::create_dir(&dir_out).expect("create dir out");
+        let dir_stem = dir_out
+            .file_name()
+            .expect("dir stem")
+            .to_string_lossy()
+            .into_owned();
+        let mut doc = Document::load(&src).expect("reload src for dir save");
+        let err = save(&mut doc, &dir_out).expect_err("D24: rename onto a directory must fail");
+        assert!(
+            matches!(err, EditError::Write { .. }),
+            "D24: expected Write error, got {err:?}"
+        );
+        assert!(dir_out.is_dir(), "D24: directory target must be intact");
+        assert!(
+            leftovers(&dir_stem).is_empty(),
+            "D24: temp file leaked after rename failure: {:?}",
+            leftovers(&dir_stem)
+        );
+        let _ = std::fs::remove_dir(&dir_out);
+        let _ = std::fs::remove_file(&src);
     }
 }
