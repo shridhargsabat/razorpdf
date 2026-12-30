@@ -5,7 +5,7 @@
 //! never modified: every operation loads the document, edits in memory,
 //! and writes only to `out`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use lopdf::{Dictionary, Document, Object, ObjectId};
@@ -14,7 +14,8 @@ use serde::Serialize;
 use crate::{
     add_page_content, add_page_resource, add_stream_object, escape_pdf_literal, fmt_num, load,
     materialise_inherited_page_attrs, page_box, page_resources, parse_page_range, remap_object,
-    resolve_dict, save, validate_opacity, winansi_bytes, EditError, MAX_OBJECT_DEPTH,
+    resolve_dict, save, validate_opacity, winansi_bytes, EditError, MAX_EXPANDED_CONTENT_REFS,
+    MAX_OBJECT_DEPTH,
 };
 
 /// Report returned by [`stamp_text`] and [`stamp_image`].
@@ -72,6 +73,34 @@ const STAMP_GS_NAME: &[u8] = b"RZPDELStampGS";
 const STAMP_IMAGE_NAME: &[u8] = b"RZPDELStampImg";
 /// Base resource name for the watermark form XObject.
 const WATERMARK_NAME: &[u8] = b"RZPDELWatermark";
+
+/// Decoded-pixel budget for a stamped image (8k x 8k guard, mirroring
+/// the redraw/core embedded-image budget). Header dimensions are
+/// checked before any decode so a tiny file claiming a huge raster is
+/// rejected without allocating its pixels; the decoded dimensions are
+/// re-checked afterwards as a backstop.
+const MAX_IMAGE_PIXELS: u64 = 67_108_864;
+
+/// Reject zero or over-budget claimed dimensions with a typed error
+/// naming the dimensions and the budget.
+fn check_pixel_budget(image_path: &Path, pixel_w: u32, pixel_h: u32) -> Result<(), EditError> {
+    if pixel_w == 0 || pixel_h == 0 {
+        return Err(EditError::Image {
+            path: image_path.to_path_buf(),
+            reason: "image has zero pixel dimensions".to_string(),
+        });
+    }
+    if u64::from(pixel_w) * u64::from(pixel_h) > MAX_IMAGE_PIXELS {
+        return Err(EditError::Image {
+            path: image_path.to_path_buf(),
+            reason: format!(
+                "image dimensions {pixel_w}x{pixel_h} exceed the pixel budget of \
+                 {MAX_IMAGE_PIXELS} pixels"
+            ),
+        });
+    }
+    Ok(())
+}
 
 /// Allocate a resource name unused on `page_id` in `category`.
 ///
@@ -297,7 +326,9 @@ pub fn stamp_text(
 /// PNG/JPEG files are decoded with the `image` crate and re-encoded as a
 /// FlateDecode DeviceRGB XObject. Transparency is preserved: RGBA images
 /// get a separate grayscale SMask XObject carrying the alpha channel.
-/// 16-bit and CMYK JPEGs are converted to 8-bit RGB by the decoder. The
+/// Images claiming more than [`MAX_IMAGE_PIXELS`] pixels are rejected
+/// from their header before decoding. 16-bit and CMYK JPEGs are
+/// converted to 8-bit RGB by the decoder. The
 /// input PDF file is never modified.
 #[allow(clippy::too_many_arguments)]
 pub fn stamp_image(
@@ -324,17 +355,23 @@ pub fn stamp_image(
         });
     }
     let opacity = validate_opacity(opacity)?;
+    // Header-only dimensions first: a hostile header must be rejected
+    // by the pixel budget without decoding (or allocating) its pixels.
+    // When the header cannot be read, the decode below reports the
+    // decodability error as before.
+    let header_dimensions = image::ImageReader::open(image_path)
+        .ok()
+        .and_then(|reader| reader.with_guessed_format().ok())
+        .and_then(|reader| reader.into_dimensions().ok());
+    if let Some((header_w, header_h)) = header_dimensions {
+        check_pixel_budget(image_path, header_w, header_h)?;
+    }
     let image = image::open(image_path).map_err(|e| EditError::Image {
         path: image_path.to_path_buf(),
         reason: format!("cannot read/decode image: {e}"),
     })?;
     let (pixel_w, pixel_h) = (image.width(), image.height());
-    if pixel_w == 0 || pixel_h == 0 {
-        return Err(EditError::Image {
-            path: image_path.to_path_buf(),
-            reason: "image has zero pixel dimensions".to_string(),
-        });
-    }
+    check_pixel_budget(image_path, pixel_w, pixel_h)?;
     let has_alpha = image.color().has_alpha();
     let rgb = image.to_rgb8();
     let alpha = if has_alpha {
@@ -406,6 +443,17 @@ pub fn stamp_image(
 }
 
 /// Concatenated (decompressed) content bytes of a page in `doc`.
+///
+/// Bounded like `expand_content_refs` in `lib.rs`: a countable
+/// per-page visit budget (`MAX_EXPANDED_CONTENT_REFS`, decremented on
+/// every visit) plus an active-path set of indirect ids. A stamp
+/// `/Contents` array that references itself (directly or through a
+/// cycle) is therefore a typed
+/// [`EditError::ContentExpansionTooLarge`], never unbounded recursion,
+/// and a doubling DAG of shared arrays stops after at most `limit`
+/// visits instead of multiplying. A stream referenced twice by
+/// siblings still expands twice — only ids on the current path count
+/// as a cycle.
 fn page_content_bytes(doc: &Document, page_id: ObjectId) -> Result<Vec<u8>, EditError> {
     let dict = doc.get_dictionary(page_id).map_err(|e| EditError::Parse {
         path: Path::new("<stamp pdf>").to_path_buf(),
@@ -416,14 +464,36 @@ fn page_content_bytes(doc: &Document, page_id: ObjectId) -> Result<Vec<u8>, Edit
         Err(_) => return Ok(Vec::new()),
     };
     let mut out = Vec::new();
-    fn collect(doc: &Document, obj: &Object, out: &mut Vec<u8>) -> Result<(), EditError> {
+    fn collect(
+        doc: &Document,
+        obj: &Object,
+        out: &mut Vec<u8>,
+        depth: usize,
+        remaining: &mut usize,
+        active: &mut HashSet<ObjectId>,
+    ) -> Result<(), EditError> {
+        if depth > MAX_OBJECT_DEPTH || *remaining == 0 {
+            return Err(EditError::ContentExpansionTooLarge {
+                limit: MAX_EXPANDED_CONTENT_REFS,
+            });
+        }
+        *remaining -= 1;
         match obj {
             Object::Reference(id) => {
-                let target = doc.get_object(*id).map_err(|e| EditError::Parse {
-                    path: Path::new("<stamp pdf>").to_path_buf(),
-                    source: e,
-                })?;
-                collect(doc, target, out)
+                if !active.insert(*id) {
+                    return Err(EditError::ContentExpansionTooLarge {
+                        limit: MAX_EXPANDED_CONTENT_REFS,
+                    });
+                }
+                let result = doc
+                    .get_object(*id)
+                    .map_err(|e| EditError::Parse {
+                        path: Path::new("<stamp pdf>").to_path_buf(),
+                        source: e,
+                    })
+                    .and_then(|target| collect(doc, target, out, depth + 1, remaining, active));
+                active.remove(id);
+                result
             }
             Object::Stream(stream) => {
                 let bytes = stream
@@ -438,14 +508,16 @@ fn page_content_bytes(doc: &Document, page_id: ObjectId) -> Result<Vec<u8>, Edit
             }
             Object::Array(items) => {
                 for item in items {
-                    collect(doc, item, out)?;
+                    collect(doc, item, out, depth + 1, remaining, active)?;
                 }
                 Ok(())
             }
             _ => Ok(()),
         }
     }
-    collect(doc, &contents, &mut out)?;
+    let mut remaining = MAX_EXPANDED_CONTENT_REFS;
+    let mut active = HashSet::new();
+    collect(doc, &contents, &mut out, 0, &mut remaining, &mut active)?;
     Ok(out)
 }
 
@@ -1110,6 +1182,46 @@ mod tests {
         out
     }
 
+    fn named_font_basefonts(
+        doc: &Document,
+        page_id: ObjectId,
+    ) -> std::collections::BTreeMap<String, String> {
+        let fonts = resource_category(doc, page_id, "Font");
+        let mut out = std::collections::BTreeMap::new();
+        for (name, value) in fonts.iter() {
+            if let Some(dict) = resolve_dict(doc, value) {
+                if let Ok(Object::Name(base)) = dict.get(b"BaseFont") {
+                    out.insert(
+                        String::from_utf8_lossy(name).into_owned(),
+                        String::from_utf8_lossy(base).into_owned(),
+                    );
+                }
+            }
+        }
+        out
+    }
+
+    fn named_gstate_opacities(
+        doc: &Document,
+        page_id: ObjectId,
+    ) -> std::collections::BTreeMap<String, String> {
+        let states = resource_category(doc, page_id, "ExtGState");
+        let mut out = std::collections::BTreeMap::new();
+        for (name, value) in states.iter() {
+            if let Some(dict) = resolve_dict(doc, value) {
+                let rendered = match dict.get(b"ca") {
+                    Ok(Object::Real(v)) => Some(format!("{v}")),
+                    Ok(Object::Integer(v)) => Some(format!("{v}")),
+                    _ => None,
+                };
+                if let Some(rendered) = rendered {
+                    out.insert(String::from_utf8_lossy(name).into_owned(), rendered);
+                }
+            }
+        }
+        out
+    }
+
     fn image_xobject_dims(
         doc: &Document,
         page_id: ObjectId,
@@ -1206,6 +1318,64 @@ mod tests {
 
         let doc = Document::load(&out2).expect("reload");
         let page_id = *doc.get_pages().get(&1).expect("page 1");
+        // Non-vacuity baseline: the fixture page itself already carries
+        // Helvetica (F1), so a bare "contains Helvetica" check proves
+        // nothing — Times-Bold must be absent before the stamps.
+        let src_doc = Document::load(&src).expect("reload src");
+        let src_page_id = *src_doc.get_pages().get(&1).expect("src page 1");
+        let baseline_fonts = font_basefonts(&src_doc, src_page_id);
+        assert!(
+            baseline_fonts.contains("Helvetica"),
+            "fixture baseline is Helvetica (the old assertion was vacuous): {baseline_fonts:?}"
+        );
+        assert!(
+            !baseline_fonts.contains("Times-Bold"),
+            "fixture must not already carry Times-Bold: {baseline_fonts:?}"
+        );
+        // Observable behaviour: each stamp kept its OWN resource names.
+        // Reverting the unique-name allocation makes the second stamp
+        // overwrite RZPDELStampFont/RZPDELStampGS, so these exact
+        // name -> value mappings (and the content ops below) fail.
+        let named_fonts = named_font_basefonts(&doc, page_id);
+        assert_eq!(
+            named_fonts.get("RZPDELStampFont").map(String::as_str),
+            Some("Helvetica"),
+            "first stamp font stays under the base name: {named_fonts:?}"
+        );
+        assert_eq!(
+            named_fonts.get("RZPDELStampFont1").map(String::as_str),
+            Some("Times-Bold"),
+            "second stamp font gets a distinct suffixed name: {named_fonts:?}"
+        );
+        let named_gs = named_gstate_opacities(&doc, page_id);
+        assert_eq!(
+            named_gs.get("RZPDELStampGS").map(String::as_str),
+            Some("0.25"),
+            "first stamp keeps opacity 0.25 under its own name: {named_gs:?}"
+        );
+        assert_eq!(
+            named_gs.get("RZPDELStampGS1").map(String::as_str),
+            Some("0.75"),
+            "second stamp keeps opacity 0.75 under its own name: {named_gs:?}"
+        );
+        // Both stamp operations are present and reference their own
+        // font/GS resources (a shared overwritten name would restyle
+        // the first stamp).
+        let content = page_content(&out2, 1);
+        let content_text = String::from_utf8_lossy(&content).into_owned();
+        for needle in [
+            "/RZPDELStampGS gs",
+            "/RZPDELStampGS1 gs",
+            "/RZPDELStampFont 18 Tf",
+            "/RZPDELStampFont1 18 Tf",
+            "(FIRST11) Tj",
+            "(SECOND22) Tj",
+        ] {
+            assert!(
+                content_text.contains(needle),
+                "page content must contain {needle:?}: {content_text}"
+            );
+        }
         // Both fonts and both opacities survive, under distinct names.
         // (The fixture page already carries its own font, so assert on the
         // stamp fonts being present rather than an exact entry count.)
@@ -1356,6 +1526,210 @@ mod tests {
         for p in [
             &src, &img1, &img2, &o1, &o2, &o3, &o4, &o5, &stamp_a, &stamp_b,
         ] {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+
+    // --- D20: self-referential stamp /Contents must error, not abort ---
+
+    /// One-page stamp PDF whose `/Contents` is an array object that
+    /// references itself (the D20 hostile shape).
+    fn stamp_fixture_self_referential_contents(tag: &str) -> PathBuf {
+        let mut doc = Document::with_version("1.7");
+        let mut font = Dictionary::new();
+        font.set("Type", Object::Name(b"Font".to_vec()));
+        font.set("Subtype", Object::Name(b"Type1".to_vec()));
+        font.set("BaseFont", Object::Name(b"Helvetica".to_vec()));
+        let font_id = doc.add_object(Object::Dictionary(font));
+        let content_id =
+            crate::add_stream_object(&mut doc, Dictionary::new(), b"BT (WM) Tj ET\n".to_vec());
+        // Placeholder array object, then make it reference itself.
+        let arr_id = doc.add_object(Object::Array(vec![Object::Reference(content_id)]));
+        if let Ok(Object::Array(items)) = doc.get_object_mut(arr_id) {
+            items.push(Object::Reference(arr_id));
+        }
+        let mut pages = Dictionary::new();
+        pages.set("Type", Object::Name(b"Pages".to_vec()));
+        pages.set("Count", Object::Integer(1));
+        let pages_id = doc.add_object(Object::Dictionary(pages));
+        let mut fonts = Dictionary::new();
+        fonts.set("F1", Object::Reference(font_id));
+        let mut resources = Dictionary::new();
+        resources.set("Font", Object::Dictionary(fonts));
+        let mut page = Dictionary::new();
+        page.set("Type", Object::Name(b"Page".to_vec()));
+        page.set("Parent", Object::Reference(pages_id));
+        page.set(
+            "MediaBox",
+            Object::Array(vec![
+                Object::Integer(0),
+                Object::Integer(0),
+                Object::Integer(612),
+                Object::Integer(792),
+            ]),
+        );
+        page.set("Contents", Object::Reference(arr_id));
+        page.set("Resources", Object::Dictionary(resources));
+        let page_id = doc.add_object(Object::Dictionary(page));
+        if let Ok(Object::Dictionary(pages_dict)) = doc.get_object_mut(pages_id) {
+            pages_dict.set("Kids", Object::Array(vec![Object::Reference(page_id)]));
+        }
+        let mut catalog = Dictionary::new();
+        catalog.set("Type", Object::Name(b"Catalog".to_vec()));
+        catalog.set("Pages", Object::Reference(pages_id));
+        let catalog_id = doc.add_object(Object::Dictionary(catalog));
+        doc.trailer.set("Root", Object::Reference(catalog_id));
+        let path = temp_path(tag, "pdf");
+        doc.save(&path)
+            .expect("write self-referential stamp fixture");
+        path
+    }
+
+    #[test]
+    fn watermark_self_referential_stamp_contents_returns_budget_error() {
+        let src = write_pdf(
+            "d20-src",
+            &razorpdf_core::test_fixtures::single_col_clean_pdf(),
+        );
+        let stamp = stamp_fixture_self_referential_contents("d20-stamp");
+        // Non-vacuity: the fixture really loads and its page /Contents
+        // really is the self-referencing array.
+        let stamp_doc = Document::load(&stamp).expect("reload self-referential stamp");
+        let stamp_page_id = *stamp_doc.get_pages().get(&1).expect("stamp page 1");
+        let contents_ref = stamp_doc
+            .get_dictionary(stamp_page_id)
+            .expect("stamp page dict")
+            .get(b"Contents")
+            .expect("stamp Contents")
+            .as_reference()
+            .expect("Contents is an indirect array");
+        match stamp_doc.get_object(contents_ref).expect("contents array") {
+            Object::Array(items) => assert!(
+                items
+                    .iter()
+                    .any(|item| item.as_reference().ok() == Some(contents_ref)),
+                "fixture /Contents array must reference itself: {items:?}"
+            ),
+            other => panic!("fixture /Contents must be an array, got {other:?}"),
+        }
+
+        let out = temp_path("d20-out", "pdf");
+        let err = watermark(&src, &out, &stamp, false)
+            .expect_err("self-referential /Contents must return a typed error, not abort");
+        assert!(
+            matches!(err, EditError::ContentExpansionTooLarge { limit } if limit == crate::MAX_EXPANDED_CONTENT_REFS),
+            "expected the content-expansion budget error, got {err:?}"
+        );
+        assert!(!out.exists(), "no output on rejected watermark");
+        for p in [&src, &stamp] {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+
+    // --- D23: oversized image headers rejected before decode ---
+
+    fn crc32_ieee(bytes: &[u8]) -> u32 {
+        let mut crc: u32 = 0xFFFF_FFFF;
+        for &byte in bytes {
+            crc ^= u32::from(byte);
+            for _ in 0..8 {
+                let mask = (crc & 1).wrapping_neg();
+                crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+            }
+        }
+        !crc
+    }
+
+    /// A tiny real PNG whose IHDR is patched to claim `w`x`h`: the file
+    /// stays a few dozen bytes while the header advertises a huge image.
+    fn oversized_png(tag: &str, w: u32, h: u32) -> PathBuf {
+        let path = temp_path(tag, "png");
+        let mut rgba = image::RgbaImage::new(3, 2);
+        for p in rgba.pixels_mut() {
+            *p = image::Rgba([255, 0, 0, 255]);
+        }
+        image::DynamicImage::ImageRgba8(rgba)
+            .save(&path)
+            .expect("write base png");
+        let mut bytes = std::fs::read(&path).expect("read base png");
+        assert_eq!(&bytes[12..16], b"IHDR", "first chunk must be IHDR");
+        bytes[16..20].copy_from_slice(&w.to_be_bytes());
+        bytes[20..24].copy_from_slice(&h.to_be_bytes());
+        let crc = crc32_ieee(&bytes[12..29]);
+        bytes[29..33].copy_from_slice(&crc.to_be_bytes());
+        std::fs::write(&path, &bytes).expect("write patched png");
+        // Hostile property: claimed pixels dwarf the file size.
+        assert!(
+            bytes.len() < 1024,
+            "patched png stays tiny, got {} bytes",
+            bytes.len()
+        );
+        assert!(
+            u64::from(w) * u64::from(h) > 67_108_864,
+            "claimed {w}x{h} must exceed the pixel cap"
+        );
+        path
+    }
+
+    /// Minimal JPEG header (SOI + APP0 + SOF0 + EOI) claiming `w`x`h` —
+    /// no entropy data at all.
+    fn oversized_jpeg(tag: &str, w: u16, h: u16) -> PathBuf {
+        let mut bytes: Vec<u8> = vec![0xFF, 0xD8];
+        // APP0/JFIF segment, length 16 including the length field.
+        bytes.extend_from_slice(&[0xFF, 0xE0, 0x00, 0x10]);
+        bytes.extend_from_slice(b"JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00");
+        // SOF0 segment, length 17: precision, height, width, 3 components.
+        bytes.extend_from_slice(&[0xFF, 0xC0, 0x00, 0x11, 0x08]);
+        bytes.extend_from_slice(&h.to_be_bytes());
+        bytes.extend_from_slice(&w.to_be_bytes());
+        bytes.extend_from_slice(&[0x03, 0x01, 0x22, 0x00, 0x02, 0x11, 0x01, 0x03, 0x11, 0x01]);
+        // SOS segment (length 12 = 6 + 2*3 components) so the decoder
+        // stops header parsing at the scan start, then a few scan bytes.
+        bytes.extend_from_slice(&[0xFF, 0xDA, 0x00, 0x0C, 0x03]);
+        bytes.extend_from_slice(&[0x01, 0x00, 0x02, 0x11, 0x03, 0x11, 0x00, 0x3F, 0x00]);
+        bytes.extend_from_slice(&[0x00, 0x11, 0x22]);
+        bytes.extend_from_slice(&[0xFF, 0xD9]);
+        assert!(
+            u64::from(w) * u64::from(h) > 67_108_864,
+            "claimed {w}x{h} must exceed the pixel cap"
+        );
+        let path = temp_path(tag, "jpg");
+        std::fs::write(&path, &bytes).expect("write oversized jpeg header");
+        path
+    }
+
+    #[test]
+    fn stamp_image_rejects_oversized_header_before_decode() {
+        let src = write_pdf(
+            "d23-src",
+            &razorpdf_core::test_fixtures::single_col_clean_pdf(),
+        );
+        // PNG: 9000x9000 claimed (81M px > 67,108,864 cap), tiny file.
+        let img_path = oversized_png("d23-png", 9000, 9000);
+        let out = temp_path("d23-png-out", "pdf");
+        let err = stamp_image(&src, &out, None, &img_path, 10.0, 10.0, 50.0, 40.0, 1.0)
+            .expect_err("oversized PNG header must be rejected by the pixel budget");
+        assert!(matches!(err, EditError::Image { .. }), "{err:?}");
+        let reason = err.to_string();
+        assert!(
+            reason.contains("9000x9000") && reason.contains("pixel"),
+            "error must name the dimensions and the pixel budget: {reason}"
+        );
+        assert!(!out.exists(), "no output on rejected image stamp");
+
+        // JPEG: SOF0 claims 60000x60000 (3.6B px), header-only file.
+        let jpg_path = oversized_jpeg("d23-jpg", 60000, 60000);
+        let out_jpg = temp_path("d23-jpg-out", "pdf");
+        let err = stamp_image(&src, &out_jpg, None, &jpg_path, 10.0, 10.0, 50.0, 40.0, 1.0)
+            .expect_err("oversized JPEG header must be rejected by the pixel budget");
+        assert!(matches!(err, EditError::Image { .. }), "{err:?}");
+        let reason = err.to_string();
+        assert!(
+            reason.contains("60000x60000") && reason.contains("pixel"),
+            "error must name the dimensions and the pixel budget: {reason}"
+        );
+        assert!(!out_jpg.exists(), "no output on rejected image stamp");
+        for p in [&src, &img_path, &jpg_path] {
             let _ = std::fs::remove_file(p);
         }
     }
