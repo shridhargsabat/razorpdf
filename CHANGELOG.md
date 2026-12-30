@@ -3,6 +3,75 @@
 All notable changes to razorpdf are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
+## [0.4.5] - 2026-12-30
+
+### Fixed
+
+- `split` drops the document `/XFA` dataset when pages are removed,
+  so form values held only in `/XFA` are no longer left in the
+  output, and prunes unused `/XObject`s reachable through a kept
+  form's own shared `/Resources` dictionary, resolving names in the
+  resource context that draws them. (Other shared resource
+  categories, such as `/Pattern`, are still not pruned.)
+- `split` joins a page's multiple `/Contents` streams before parsing
+  them and resolves an indirect `/Filter`, so multi-stream pages
+  split into valid PDFs instead of failing to parse; Type-3 font
+  `/CharProcs` used by kept pages are kept as page-context resources.
+- `replace_text` measures base-14 fonts without `/Widths` from
+  per-face AFM width tables, honours horizontal scaling (`Tz`), and
+  restores `Tc`/`Tw` text state at `Q` so character/word spacing set
+  inside a `q … Q` pair no longer leaks into later text. Replacing
+  text on a content stream shared by several pages now clones and
+  rewires the stream for the edited page only, leaving the other
+  pages' text intact.
+- Page-content wrapping for overlays only rewrites a stream in place
+  when it is provably safe — a solely-owned single stream with a
+  direct filter or fully direct `/DecodeParms`, occurring exactly
+  once as first and last stream — and recompresses it afterwards.
+  Indirect `/DecodeParms` values, TIFF-predictor streams and a
+  repeated first/last stream such as `[E A E]` fall back to separate
+  `q`/`Q` streams around the untouched originals.
+- Content-expansion budgets now charge collected bytes as well as
+  visits: repeated `/Contents` references in `split` and cyclic or
+  over-budget target `/Contents` when stamping return the typed
+  `ContentExpansionTooLarge` error instead of expanding without
+  bound or silently succeeding.
+- Crafted inline-image bytes that make the underlying parser panic
+  during content decoding in `stamp`, `watermark`, `flatten` or
+  `split` now surface as a typed parse error instead of crashing.
+- Atomic saves resolve symlinks (the link survives and its target is
+  replaced), write non-regular-file targets (such as devices)
+  directly, use `create_new` temporary files, and preserve an
+  existing output file's permissions.
+- `merge` keeps form fields from inputs whose form roots collide by
+  renaming the later root (with a warning), unions `/DR` fonts, and
+  drops `/XFA` and `/SigFlags` from the merged AcroForm.
+- Duplicate-named radio groups fill by the exports of the whole
+  same-named group: the matching field switches on and
+  non-matching duplicates switch off; a boolean `true` on a
+  multi-option group is a typed error naming the group's exports.
+- Indirect `/MediaBox` array elements resolve in the edit crate, so
+  extraction and editing agree on page geometry for such pages.
+- Password source precedence is stdin > flag > environment, an empty
+  environment value counts as unset, and `encrypt` rejects user and
+  owner passwords that consist solely of characters stripped by
+  stringprep normalisation (i.e. empty after normalisation).
+- Hidden form fields skipped by `fill_form_with_report` are now
+  reported as `hidden_skipped` on the CLI, MCP and Python surfaces,
+  not only in the Rust API.
+- `redraw_page` drops the replaced page's `/Thumb` and `/PieceInfo`
+  entries, detaches structure-tree entries (including `/ActualText`)
+  for the redrawn page, and transforms annotation `/QuadPoints` on
+  rotated pages along with their rectangles.
+- CI requires poppler (`pdftoppm`) in both the CI and release
+  workflows, so the redraw wire test fails rather than skips when it
+  is missing; the Python binding tests cover the editing
+  `hidden_skipped` report.
+- Documentation corrections: overstated editing claims in the README
+  and earlier CHANGELOG entries are scoped to the shapes and
+  categories actually fixed, the password stdin/flag/env precedence
+  is documented, and the missing `[0.3.1]` CHANGELOG entry is added.
+
 ## [0.4.4] - 2026-12-30
 
 ### Fixed
@@ -369,6 +438,7 @@ a progressive-disclosure MCP server, and expanded Python bindings.
 - `tests/test_py_smoke_v02.py`: 6-test wheel smoke suite covering all
   four bindings plus concurrent-parse GIL release.
 
+[0.4.5]: https://github.com/shridhargsabat/razorpdf/releases/tag/v0.4.5
 [0.4.4]: https://github.com/shridhargsabat/razorpdf/releases/tag/v0.4.4
 [0.4.3]: https://github.com/shridhargsabat/razorpdf/releases/tag/v0.4.3
 [0.4.2]: https://github.com/shridhargsabat/razorpdf/releases/tag/v0.4.2
