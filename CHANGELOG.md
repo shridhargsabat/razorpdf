@@ -3,6 +3,23 @@
 All notable changes to razorpdf are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
+## [0.4.6] - 2026-12-30
+
+### Fixed
+
+- `flatten` no longer silently drops a valued field whose appearance
+  stream is empty: an empty `/AP` is treated as missing and
+  regenerated where safe (text/dropdown from `/V`, checked buttons
+  from `/AS`/`/V`), while an empty `/Off` stream stays untouched. A
+  valued visible widget that still cannot be drawn (degenerate rect,
+  no page/widget, or unregenerable state) is kept as a live field
+  with the AcroForm retained for survivors only, and reported in the
+  new `FillFormReport::unflattenable`. Widget-less value-only fields
+  keep the existing contract of being removed with the AcroForm on
+  flatten.
+- `unflattenable` is now exposed beside `hidden_skipped` in the CLI,
+  MCP and Python fill reports (additive).
+
 ## [0.4.5] - 2026-12-30
 
 ### Fixed
@@ -438,6 +455,7 @@ a progressive-disclosure MCP server, and expanded Python bindings.
 - `tests/test_py_smoke_v02.py`: 6-test wheel smoke suite covering all
   four bindings plus concurrent-parse GIL release.
 
+[0.4.6]: https://github.com/shridhargsabat/razorpdf/releases/tag/v0.4.6
 [0.4.5]: https://github.com/shridhargsabat/razorpdf/releases/tag/v0.4.5
 [0.4.4]: https://github.com/shridhargsabat/razorpdf/releases/tag/v0.4.4
 [0.4.3]: https://github.com/shridhargsabat/razorpdf/releases/tag/v0.4.3
