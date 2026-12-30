@@ -266,12 +266,24 @@ fn extract_selected_pages(
         razorpdf_core::extractor::extract_document(bytes, &source)
     }));
     match whole {
-        Ok(Ok(pages)) => Ok(pages
-            .into_iter()
-            .enumerate()
-            .filter(|(i, _)| selected.contains(&(i + 1)))
-            .map(|(_, page)| page)
-            .collect()),
+        Ok(Ok(pages)) => {
+            // Whole-document extraction is in DOCUMENT order, but
+            // `selected` preserves SPEC order (`parse_page_range`
+            // contract: "2,1" -> [2, 1]) and the caller zips the
+            // returned pages against it positionally. Reorder by
+            // page number so spec order survives; filtering in
+            // document order paired page 2's geometry with page 1
+            // (and vice versa), skipping every replacement.
+            let mut by_page_no: HashMap<usize, razorpdf_core::RawPageElements> = pages
+                .into_iter()
+                .enumerate()
+                .map(|(i, page)| (i + 1, page))
+                .collect();
+            Ok(selected
+                .iter()
+                .filter_map(|page_no| by_page_no.remove(page_no))
+                .collect())
+        }
         first => {
             if let Some(filtered_bytes) = selected_pages_bytes(doc, selected) {
                 let retry = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -5372,6 +5384,101 @@ mod tests {
         assert!(
             !text.contains("(Status: DRAFT)"),
             "page 1 blanked: {text:?}"
+        );
+        let _ = std::fs::remove_file(&src);
+        let _ = std::fs::remove_file(&out);
+    }
+
+    #[test]
+    fn spec_order_two_one_replaces_both_pages() {
+        // Round-2 regression: the whole-document extraction path
+        // returned pages in document order, but the caller zips
+        // them against `selected`, which preserves SPEC order
+        // (`parse_page_range("2,1") == [2, 1]`). With distinct
+        // baselines per page, the mismatched pairing made both
+        // pages skip ("could not locate matching text-showing
+        // operator"). Spec "2,1" must replace BOTH pages.
+        fn build_two_page_distinct_baselines_pdf() -> Vec<u8> {
+            let mut doc = lopdf::Document::with_version("1.7");
+            let mut font = lopdf::Dictionary::new();
+            font.set("Type", Object::Name(b"Font".to_vec()));
+            font.set("Subtype", Object::Name(b"Type1".to_vec()));
+            font.set("BaseFont", Object::Name(b"Helvetica".to_vec()));
+            let font_id = doc.add_object(Object::Dictionary(font));
+            let mut font_map = lopdf::Dictionary::new();
+            font_map.set("F1", Object::Reference(font_id));
+            let mut resources = lopdf::Dictionary::new();
+            resources.set("Font", Object::Dictionary(font_map));
+            let content1_id = doc.add_object(Object::Stream(lopdf::Stream::new(
+                lopdf::Dictionary::new(),
+                b"BT /F1 14 Tf 1 0 0 1 72 652 Tm (Status: DRAFT) Tj ET\n".to_vec(),
+            )));
+            let content2_id = doc.add_object(Object::Stream(lopdf::Stream::new(
+                lopdf::Dictionary::new(),
+                b"BT /F1 14 Tf 1 0 0 1 72 500 Tm (Status: DRAFT) Tj ET\n".to_vec(),
+            )));
+            let mut pages_node = lopdf::Dictionary::new();
+            pages_node.set("Type", Object::Name(b"Pages".to_vec()));
+            pages_node.set("Count", Object::Integer(2));
+            let pages_id = doc.add_object(Object::Dictionary(pages_node));
+            let mut kids = Vec::new();
+            for contents in [
+                Object::Reference(content1_id),
+                Object::Reference(content2_id),
+            ] {
+                let mut page = lopdf::Dictionary::new();
+                page.set("Type", Object::Name(b"Page".to_vec()));
+                page.set("Parent", Object::Reference(pages_id));
+                page.set("Contents", contents);
+                page.set("Resources", Object::Dictionary(resources.clone()));
+                page.set(
+                    "MediaBox",
+                    Object::Array(vec![
+                        Object::Integer(0),
+                        Object::Integer(0),
+                        Object::Integer(612),
+                        Object::Integer(792),
+                    ]),
+                );
+                kids.push(Object::Reference(doc.add_object(Object::Dictionary(page))));
+            }
+            if let Ok(Object::Dictionary(node)) = doc.get_object_mut(pages_id) {
+                node.set("Kids", Object::Array(kids));
+            }
+            let mut catalog = lopdf::Dictionary::new();
+            catalog.set("Type", Object::Name(b"Catalog".to_vec()));
+            catalog.set("Pages", Object::Reference(pages_id));
+            let catalog_id = doc.add_object(Object::Dictionary(catalog));
+            doc.trailer.set("Root", Object::Reference(catalog_id));
+            let mut buf = Vec::new();
+            doc.save_to(&mut buf).expect("build two-page pdf");
+            buf
+        }
+
+        let src = write_pdf("spec21-src", &build_two_page_distinct_baselines_pdf());
+        let before = extracted(&src);
+        assert_eq!(before.matches("DRAFT").count(), 2, "fixture: {before:?}");
+        let out = temp_path("spec21-out");
+        let report =
+            replace_text(&src, &out, &[rule("DRAFT", "FINAL")], Some("2,1")).expect("replace");
+        let mut replaced_pages: Vec<usize> = report.replaced.iter().map(|r| r.page).collect();
+        replaced_pages.sort_unstable();
+        assert_eq!(
+            replaced_pages,
+            vec![1, 2],
+            "spec \"2,1\" must replace both pages: {report:?}"
+        );
+        assert_eq!(
+            report.skipped.len(),
+            0,
+            "no page may skip on spec-order pairing: {report:?}"
+        );
+        let after = extracted(&out);
+        assert_eq!(after.matches("FINAL").count(), 2, "both retyped: {after:?}");
+        assert_eq!(
+            after.matches("DRAFT").count(),
+            0,
+            "no original left: {after:?}"
         );
         let _ = std::fs::remove_file(&src);
         let _ = std::fs::remove_file(&out);
