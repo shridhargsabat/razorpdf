@@ -6,8 +6,8 @@
 //! old string leaves the text layer) with a `TJ` adjustment equal to
 //! the removed advance width so trailing text keeps its position. The
 //! advance widths are the font's own `/Widths` when present, else the
-//! base-14 family table (Helvetica/Times/Courier by `/BaseFont`),
-//! honouring `Tc`/`Tw`; the replacement rectangle and drawn text are
+//! per-face base-14 AFM table (by `/BaseFont`), honouring
+//! `Tc`/`Tw`/`Tz`; the replacement rectangle and drawn text are
 //! placed from the matched operator's own origin plus its real prefix
 //! advance. Matches whose text lives inside a Form XObject (`Do`) are
 //! refused (reported skipped) rather than blanking a look-alike page
@@ -591,7 +591,7 @@ fn collect_page_candidates(
                 continue;
             }
             // Sub-bbox from the span font's real advances (its own
-            // `/Widths` when present, else the base-14 family table)
+            // `/Widths` when present, else the per-face base-14 AFM table)
             // for the text before/inside the match: the same widths
             // blanking builds the paint rect from, so the auto-fit /
             // explicit-size decision below agrees with the rect the
@@ -600,11 +600,11 @@ fn collect_page_candidates(
             // placement is recomputed at blanking time, and
             // `blank_candidates` re-checks the fit against it.)
             let span_len = span.text.len().max(1) as f64;
-            let family = base14_family_of(&span.font_name);
+            let face = base14_face_of(&span.font_name);
             let span_widths = widths_by_base_font.get(&span.font_name);
             let byte_width = |b: u8| match span_widths {
                 Some(widths) => widths[usize::from(b)],
-                None => family_width(family, b),
+                None => base14_face_width(face, b),
             };
             let prefix_width = span.text.get(..start).map(|prefix| {
                 winansi_bytes(prefix)
@@ -808,12 +808,16 @@ struct ShownText {
     in_form: bool,
     /// Per-byte advance widths (1000ths of an em) of the font in
     /// effect at this operator (`/Widths` when present, else the
-    /// base-14 family table).
+    /// per-face base-14 AFM table).
     widths: FontWidths,
     /// Character spacing (`Tc`) and word spacing (`Tw`) in effect,
     /// in text-space points.
     char_space: f64,
     word_space: f64,
+    /// Horizontal scaling (`Tz`) in effect, as a factor (1.0 = 100%).
+    /// Viewer advances multiply the whole per-glyph advance
+    /// (glyph width plus `Tc`/`Tw`, and `TJ` displacements) by it.
+    horiz_scale: f64,
     /// `TJ` number displacements in show order: (byte offset in
     /// `bytes`, text-space displacement in points). The offset is
     /// the position between bytes where the number occurs.
@@ -884,6 +888,50 @@ fn page_stream_ids(
         }
     }
     Ok(ids)
+}
+
+/// Whether any page other than `exclude_page` draws `stream_id`
+/// through its `/Contents` (directly, via a contents array, or via
+/// an indirect/shared contents array — [`page_stream_ids`] flattens
+/// all three).
+fn stream_shared_with_other_page(
+    doc: &mut lopdf::Document,
+    exclude_page: ObjectId,
+    stream_id: ObjectId,
+) -> Result<bool, EditError> {
+    let other_pages: Vec<ObjectId> = doc.get_pages().values().copied().collect();
+    for page_id in other_pages {
+        if page_id != exclude_page && page_stream_ids(doc, page_id)?.contains(&stream_id) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Point `page_id`'s `/Contents` at `new_id` in place of `old_id`
+/// (every position `old_id` occupies in the page's flattened
+/// stream list), leaving the original stream object untouched for
+/// any other page still referencing it.
+fn rewire_page_contents(
+    doc: &mut lopdf::Document,
+    page_id: ObjectId,
+    stream_ids: &[ObjectId],
+    old_id: ObjectId,
+    new_id: ObjectId,
+) {
+    let contents = if stream_ids.len() == 1 {
+        Object::Reference(new_id)
+    } else {
+        Object::Array(
+            stream_ids
+                .iter()
+                .map(|&id| Object::Reference(if id == old_id { new_id } else { id }))
+                .collect(),
+        )
+    };
+    if let Ok(dict) = doc.get_dictionary_mut(page_id) {
+        dict.set("Contents", contents);
+    }
 }
 
 /// Outcome of blanking one candidate against the content streams.
@@ -1112,7 +1160,22 @@ fn blank_candidates(
                 path: input.to_path_buf(),
                 source,
             })?;
-            if let Ok(Object::Stream(stream)) = doc.get_object_mut(stream_ids[stream_idx]) {
+            let stream_id = stream_ids[stream_idx];
+            // A stream another page also draws must never be
+            // rewritten in place: blanking it would delete text
+            // from that unselected page (and misreport a selected
+            // second page as untouched). Clone it, write the clone,
+            // and rewire only this page — the original stays intact
+            // for the other page, whose own turn (if selected)
+            // clones or rewrites it then.
+            if stream_shared_with_other_page(doc, page_id, stream_id)? {
+                if let Ok(Object::Stream(mut cloned)) = doc.get_object(stream_id).cloned() {
+                    cloned.set_plain_content(encoded);
+                    let _ = cloned.compress();
+                    let new_id = doc.add_object(Object::Stream(cloned));
+                    rewire_page_contents(doc, page_id, &stream_ids, stream_id, new_id);
+                }
+            } else if let Ok(Object::Stream(stream)) = doc.get_object_mut(stream_id) {
                 // set_plain_content drops Filter/DecodeParms AND sets
                 // Length from the new bytes. (Keeping the old Length
                 // was only safe while blanking preserved byte length;
@@ -1145,17 +1208,20 @@ const MAX_FORM_EXPANSIONS: usize = 200;
 const MAX_FORM_DEPTH: usize = 10;
 
 /// Text-space advance of one shown byte: glyph width at the font
-/// size, plus `Tc`, plus `Tw` for a space (single-byte codes only).
+/// size, plus `Tc`, plus `Tw` for a space (single-byte codes only),
+/// the whole bracket scaled by the `Tz` factor in effect.
 fn byte_advance_text_space(
     byte: u8,
     widths: &FontWidths,
     font_size: f64,
     char_space: f64,
     word_space: f64,
+    horiz_scale: f64,
 ) -> f64 {
-    widths[usize::from(byte)] * font_size / 1000.0
+    (widths[usize::from(byte)] * font_size / 1000.0
         + char_space
-        + if byte == b' ' { word_space } else { 0.0 }
+        + if byte == b' ' { word_space } else { 0.0 })
+        * horiz_scale
 }
 
 /// (prefix, match) advances in text space for `range` of a hit:
@@ -1174,6 +1240,7 @@ fn range_advances(hit: &ShownText, range: (usize, usize)) -> (f64, f64) {
             hit.font_size,
             hit.char_space,
             hit.word_space,
+            hit.horiz_scale,
         );
     }
     let mut matched = 0.0;
@@ -1184,6 +1251,7 @@ fn range_advances(hit: &ShownText, range: (usize, usize)) -> (f64, f64) {
             hit.font_size,
             hit.char_space,
             hit.word_space,
+            hit.horiz_scale,
         );
     }
     for &(offset, displacement) in &hit.tj {
@@ -1291,190 +1359,140 @@ fn locate_hits(
     hits
 }
 
-/// Helvetica (base-14) advance width of one WinAnsi byte, in
-/// thousandths of an em (AFM widths for printable ASCII; other bytes
-/// fall back to 556, the average digit width, as an estimate).
-fn helvetica_width(byte: u8) -> u32 {
-    match byte {
-        b' ' => 278,
-        b'!' => 278,
-        b'"' => 355,
-        b'#' | b'$' => 556,
-        b'%' => 889,
-        b'&' => 667,
-        b'\'' => 180,
-        b'(' | b')' => 333,
-        b'*' => 389,
-        b'+' => 584,
-        b',' | b'.' | b'/' => 278,
-        b'0'..=b'9' => 556,
-        b':' | b';' => 278,
-        b'<' | b'=' | b'>' => 584,
-        b'?' => 556,
-        b'@' => 1015,
-        b'A' | b'B' => 667,
-        b'C' | b'D' => 722,
-        b'E' => 667,
-        b'F' => 611,
-        b'G' => 778,
-        b'H' => 722,
-        b'I' => 278,
-        b'J' => 500,
-        b'K' => 667,
-        b'L' => 556,
-        b'M' => 833,
-        b'N' => 722,
-        b'O' => 778,
-        b'P' => 667,
-        b'Q' => 778,
-        b'R' => 722,
-        b'S' => 667,
-        b'T' => 611,
-        b'U' => 722,
-        b'V' => 667,
-        b'W' => 944,
-        b'X' | b'Y' => 667,
-        b'Z' => 611,
-        b'[' | b'\\' | b']' => 278,
-        b'^' => 469,
-        b'_' => 556,
-        b'`' => 333,
-        b'a' | b'b' => 556,
-        b'c' => 500,
-        b'd' | b'e' => 556,
-        b'f' => 278,
-        b'g' | b'h' => 556,
-        b'i' | b'j' => 222,
-        b'k' => 500,
-        b'l' => 222,
-        b'm' => 833,
-        b'n'..=b'q' => 556,
-        b'r' => 333,
-        b's' => 500,
-        b't' => 278,
-        b'u' => 556,
-        b'v' => 500,
-        b'w' => 722,
-        b'x'..=b'z' => 500,
-        b'{' | b'}' => 334,
-        b'|' => 260,
-        b'~' => 541,
-        _ => 556,
-    }
-}
+/// Per-face base-14 advance widths for printable ASCII (codes
+/// 32..=126, thousandths of an em), taken from the URW base-35 AFM
+/// CharMetrics (`C <code> ; WX <w> ;` rows, NimbusSans/NimbusRoman
+/// under /usr/share/fonts/type1/urw-base35/ — metric-compatible
+/// with the Adobe base-14 faces). Every face that can be reached
+/// without a `/Widths` array has its own table: Bold/Italic faces
+/// differ from the regulars (Helvetica-Bold for 44 printable
+/// codes), and hyphen is 333 in every face. Helvetica-Oblique is
+/// metrically identical to Helvetica for these codes in the AFM,
+/// and Helvetica-BoldOblique identical to Helvetica-Bold; both
+/// alias their regular tables below. Courier faces are 600 for
+/// every printable code (see [`base14_face_width`]).
+const HELVETICA_ASCII: [u16; 95] = [
+    278, 278, 355, 556, 556, 889, 667, 222, 333, 333, 389, 584, 278, 333, 278, 278, 556, 556, 556,
+    556, 556, 556, 556, 556, 556, 556, 278, 278, 584, 584, 584, 556, 1015, 667, 667, 722, 722, 667,
+    611, 778, 722, 278, 500, 667, 556, 833, 722, 778, 667, 778, 722, 667, 611, 722, 667, 944, 667,
+    667, 611, 278, 278, 278, 469, 556, 222, 556, 556, 500, 556, 556, 278, 556, 556, 222, 222, 500,
+    222, 833, 556, 556, 556, 556, 333, 500, 278, 556, 500, 722, 500, 500, 500, 334, 260, 334, 584,
+];
+const HELVETICA_BOLD_ASCII: [u16; 95] = [
+    278, 333, 474, 556, 556, 889, 722, 278, 333, 333, 389, 584, 278, 333, 278, 278, 556, 556, 556,
+    556, 556, 556, 556, 556, 556, 556, 333, 333, 584, 584, 584, 611, 975, 722, 722, 722, 722, 667,
+    611, 778, 722, 278, 556, 722, 611, 833, 722, 778, 667, 778, 722, 667, 611, 722, 667, 944, 667,
+    667, 611, 333, 278, 333, 584, 556, 278, 556, 611, 556, 611, 556, 333, 611, 611, 278, 278, 556,
+    278, 889, 611, 611, 611, 611, 389, 556, 333, 611, 556, 778, 556, 556, 500, 389, 280, 389, 584,
+];
+const TIMES_ASCII: [u16; 95] = [
+    250, 333, 408, 500, 500, 833, 778, 333, 333, 333, 500, 564, 250, 333, 250, 278, 500, 500, 500,
+    500, 500, 500, 500, 500, 500, 500, 278, 278, 564, 564, 564, 444, 921, 722, 667, 667, 722, 611,
+    556, 722, 722, 333, 389, 722, 611, 889, 722, 722, 556, 722, 667, 556, 611, 722, 722, 944, 722,
+    722, 611, 333, 278, 333, 469, 500, 333, 444, 500, 444, 500, 444, 333, 500, 500, 278, 278, 500,
+    278, 778, 500, 500, 500, 500, 333, 389, 278, 500, 500, 722, 500, 500, 444, 480, 200, 480, 541,
+];
+const TIMES_BOLD_ASCII: [u16; 95] = [
+    250, 333, 555, 500, 500, 1000, 833, 333, 333, 333, 500, 570, 250, 333, 250, 278, 500, 500, 500,
+    500, 500, 500, 500, 500, 500, 500, 333, 333, 570, 570, 570, 500, 930, 722, 667, 722, 722, 667,
+    611, 778, 778, 389, 500, 778, 667, 944, 722, 778, 611, 778, 722, 556, 667, 722, 722, 1000, 722,
+    722, 667, 333, 278, 333, 581, 500, 333, 500, 556, 444, 556, 444, 333, 500, 556, 278, 333, 556,
+    278, 833, 556, 500, 556, 556, 444, 389, 333, 556, 500, 722, 500, 500, 444, 394, 220, 394, 520,
+];
+const TIMES_ITALIC_ASCII: [u16; 95] = [
+    250, 333, 420, 500, 500, 833, 778, 333, 333, 333, 500, 675, 250, 333, 250, 278, 500, 500, 500,
+    500, 500, 500, 500, 500, 500, 500, 333, 333, 675, 675, 675, 500, 920, 611, 611, 667, 722, 611,
+    611, 722, 722, 333, 444, 667, 556, 833, 667, 722, 611, 722, 611, 500, 556, 722, 611, 833, 611,
+    556, 556, 389, 278, 389, 422, 500, 333, 500, 500, 444, 500, 444, 278, 500, 500, 278, 278, 444,
+    278, 722, 500, 500, 500, 500, 389, 389, 278, 500, 444, 667, 444, 444, 389, 400, 275, 400, 541,
+];
+const TIMES_BOLD_ITALIC_ASCII: [u16; 95] = [
+    250, 389, 555, 500, 500, 833, 778, 333, 333, 333, 500, 570, 250, 333, 250, 278, 500, 500, 500,
+    500, 500, 500, 500, 500, 500, 500, 333, 333, 570, 570, 570, 500, 832, 667, 667, 667, 722, 667,
+    667, 722, 778, 389, 500, 667, 611, 889, 722, 722, 611, 722, 667, 556, 611, 722, 667, 889, 667,
+    611, 611, 333, 278, 333, 570, 500, 333, 500, 500, 444, 500, 444, 333, 500, 556, 278, 278, 500,
+    278, 778, 556, 500, 500, 500, 389, 389, 278, 556, 444, 667, 500, 444, 389, 348, 220, 348, 570,
+];
 
-/// Base-14 family a font belongs to, by `/BaseFont` name.
+/// Base-14 face a font belongs to, by `/BaseFont` name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Base14Family {
+enum Base14Face {
     Helvetica,
-    Times,
+    HelveticaBold,
+    HelveticaOblique,
+    HelveticaBoldOblique,
+    TimesRoman,
+    TimesBold,
+    TimesItalic,
+    TimesBoldItalic,
     Courier,
 }
 
-fn base14_family_of(base_font: &str) -> Base14Family {
+fn base14_face_of(base_font: &str) -> Base14Face {
     let lower = base_font.to_lowercase();
+    let bold = lower.contains("bold");
+    let slanted = lower.contains("italic") || lower.contains("oblique");
     if lower.contains("courier") || lower.contains("mono") {
-        Base14Family::Courier
+        Base14Face::Courier
     } else if lower.contains("times") {
-        Base14Family::Times
+        match (bold, slanted) {
+            (true, true) => Base14Face::TimesBoldItalic,
+            (true, false) => Base14Face::TimesBold,
+            (false, true) => Base14Face::TimesItalic,
+            (false, false) => Base14Face::TimesRoman,
+        }
     } else {
-        Base14Family::Helvetica
+        match (bold, slanted) {
+            (true, true) => Base14Face::HelveticaBoldOblique,
+            (true, false) => Base14Face::HelveticaBold,
+            (false, true) => Base14Face::HelveticaOblique,
+            (false, false) => Base14Face::Helvetica,
+        }
     }
 }
 
-/// Times-Roman (base-14) advance width of one byte, thousandths of
-/// an em (AFM widths for printable ASCII; other bytes fall back to
-/// 500, the average digit width).
-fn times_width(byte: u8) -> u32 {
-    match byte {
-        b' ' => 250,
-        b'!' => 333,
-        b'"' => 408,
-        b'#' => 500,
-        b'$' => 500,
-        b'%' => 833,
-        b'&' => 778,
-        b'\'' => 180,
-        b'(' | b')' => 333,
-        b'*' => 389,
-        b'+' => 584,
-        b',' | b'.' => 250,
-        b'/' => 278,
-        b'0'..=b'9' => 500,
-        b':' => 278,
-        b';' => 278,
-        b'<' | b'=' | b'>' => 584,
-        b'?' => 444,
-        b'@' => 921,
-        b'A' => 722,
-        b'B' => 667,
-        b'C' => 667,
-        b'D' => 722,
-        b'E' => 611,
-        b'F' => 556,
-        b'G' => 722,
-        b'H' => 722,
-        b'I' => 333,
-        b'J' => 389,
-        b'K' => 722,
-        b'L' => 611,
-        b'M' => 889,
-        b'N' => 722,
-        b'O' => 778,
-        b'P' => 556,
-        b'Q' => 778,
-        b'R' => 667,
-        b'S' => 556,
-        b'T' => 611,
-        b'U' => 722,
-        b'V' => 667,
-        b'W' => 944,
-        b'X' | b'Y' => 667,
-        b'Z' => 611,
-        b'[' | b'\\' | b']' => 278,
-        b'^' => 469,
-        b'_' => 500,
-        b'`' => 333,
-        b'a' => 500,
-        b'b' => 500,
-        b'c' => 444,
-        b'd' => 556,
-        b'e' => 444,
-        b'f' => 333,
-        b'g' => 500,
-        b'h' => 556,
-        b'i' => 278,
-        b'j' => 278,
-        b'k' => 500,
-        b'l' => 278,
-        b'm' => 778,
-        b'n' => 556,
-        b'o' => 500,
-        b'p' => 556,
-        b'q' => 556,
-        b'r' => 333,
-        b's' => 389,
-        b't' => 278,
-        b'u' => 556,
-        b'v' => 500,
-        b'w' => 722,
-        b'x' => 500,
-        b'y' => 500,
-        b'z' => 444,
-        b'{' => 480,
-        b'|' => 200,
-        b'}' => 480,
-        b'~' => 541,
-        _ => 500,
+/// Printable-ASCII table for a face (`None` for Courier, whose
+/// every printable glyph is 600 wide in the AFM).
+fn base14_ascii_table(face: Base14Face) -> Option<&'static [u16; 95]> {
+    Some(match face {
+        Base14Face::Helvetica | Base14Face::HelveticaOblique => &HELVETICA_ASCII,
+        Base14Face::HelveticaBold | Base14Face::HelveticaBoldOblique => &HELVETICA_BOLD_ASCII,
+        Base14Face::TimesRoman => &TIMES_ASCII,
+        Base14Face::TimesBold => &TIMES_BOLD_ASCII,
+        Base14Face::TimesItalic => &TIMES_ITALIC_ASCII,
+        Base14Face::TimesBoldItalic => &TIMES_BOLD_ITALIC_ASCII,
+        Base14Face::Courier => return None,
+    })
+}
+
+/// Advance width of one byte for a base-14 face, in thousandths
+/// of an em. Printable ASCII uses the face's AFM table; other
+/// bytes keep the historical estimates (556 Helvetica faces, 500
+/// Times faces, 600 Courier).
+fn base14_face_width(face: Base14Face, byte: u8) -> f64 {
+    if let Some(table) = base14_ascii_table(face) {
+        if (32..=126).contains(&byte) {
+            return f64::from(table[usize::from(byte - 32)]);
+        }
+    }
+    match face {
+        Base14Face::Courier => 600.0,
+        Base14Face::TimesRoman
+        | Base14Face::TimesBold
+        | Base14Face::TimesItalic
+        | Base14Face::TimesBoldItalic => 500.0,
+        _ => 556.0,
     }
 }
 
-fn family_width(family: Base14Family, byte: u8) -> f64 {
-    match family {
-        Base14Family::Helvetica => f64::from(helvetica_width(byte)),
-        Base14Family::Times => f64::from(times_width(byte)),
-        // Courier is monospaced: every glyph is 600 wide.
-        Base14Family::Courier => 600.0,
+/// Helvetica (regular face) advance width of one byte — the face
+/// drawn replacement text is set in, so fitting and TJ-preservation
+/// math for the replacement itself always uses this table.
+fn helvetica_width(byte: u8) -> u32 {
+    if (32..=126).contains(&byte) {
+        u32::from(HELVETICA_ASCII[usize::from(byte - 32)])
+    } else {
+        556
     }
 }
 
@@ -1482,8 +1500,8 @@ fn helvetica_widths() -> FontWidths {
     std::array::from_fn(|i| f64::from(helvetica_width(i as u8)))
 }
 
-fn family_widths(family: Base14Family) -> FontWidths {
-    std::array::from_fn(|i| family_width(family, i as u8))
+fn face_widths(face: Base14Face) -> FontWidths {
+    std::array::from_fn(|i| base14_face_width(face, i as u8))
 }
 
 /// Resolve an indirect reference (one hop at a time is enough here;
@@ -1574,7 +1592,7 @@ fn font_widths_for_dict(doc: &lopdf::Document, dict: &Dictionary) -> FontWidths 
             }
         })
         .unwrap_or_default();
-    let mut widths = family_widths(base14_family_of(&base_font));
+    let mut widths = face_widths(base14_face_of(&base_font));
     let first_char = effective
         .get(b"FirstChar")
         .ok()
@@ -1679,7 +1697,11 @@ fn removed_width_thousandths(bytes: &[u8]) -> f64 {
 /// characters, on top of any original `TJ` adjustments that fell
 /// inside the removed range. Original `TJ`
 /// numbers inside kept regions are preserved verbatim. `'` expands
-/// to `T*` + `TJ`; `"` expands to `Tw`/`Tc` + `T*` + `TJ`.
+/// to `T*` + `TJ`; `"` expands to `Tw`/`Tc` + `T*` + `TJ`. The
+/// adjustment is expressed in thousandths of an em, so it is
+/// invariant under `Tz`: a viewer scales `TJ` numbers by the
+/// horizontal scaling in effect at replay just as it scales glyph
+/// advances, and the rewrite happens at the original operator.
 fn transform_showing_op(
     op: &Operation,
     ranges_in: &[(usize, usize)],
@@ -1829,7 +1851,7 @@ fn blank_operand_index(op: &Operation) -> usize {
 /// Mutable graphics/text state threaded through one content scan.
 struct ScanState {
     ctm: Matrix,
-    stack: Vec<Matrix>,
+    stack: Vec<SavedState>,
     tm: Matrix,
     tlm: Matrix,
     font_size: f64,
@@ -1837,6 +1859,27 @@ struct ScanState {
     font_name: Vec<u8>,
     char_space: f64,
     word_space: f64,
+    /// Horizontal scaling (`Tz`) as a percent (100 = unscaled).
+    horiz_scale_percent: f64,
+    /// Text rise (`Ts`); tracked so `q`/`Q` restore it with the
+    /// rest of the text state (it does not move `Tm` advances).
+    rise: f64,
+}
+
+/// Graphics/text state saved by `q` and restored by `Q`: the CTM
+/// plus the whole text state (`Tc`, `Tw`, `Tz`, `TL`, `Ts`, font
+/// and size). `Tm`/`Tlm` are text-object state, not graphics
+/// state, so they are deliberately not saved — `BT` resets them.
+#[derive(Clone)]
+struct SavedState {
+    ctm: Matrix,
+    font_size: f64,
+    leading: f64,
+    font_name: Vec<u8>,
+    char_space: f64,
+    word_space: f64,
+    horiz_scale_percent: f64,
+    rise: f64,
 }
 
 impl ScanState {
@@ -1851,7 +1894,38 @@ impl ScanState {
             font_name: Vec::new(),
             char_space: 0.0,
             word_space: 0.0,
+            horiz_scale_percent: 100.0,
+            rise: 0.0,
         }
+    }
+
+    fn save(&self) -> SavedState {
+        SavedState {
+            ctm: self.ctm,
+            font_size: self.font_size,
+            leading: self.leading,
+            font_name: self.font_name.clone(),
+            char_space: self.char_space,
+            word_space: self.word_space,
+            horiz_scale_percent: self.horiz_scale_percent,
+            rise: self.rise,
+        }
+    }
+
+    fn restore(&mut self, saved: SavedState) {
+        self.ctm = saved.ctm;
+        self.font_size = saved.font_size;
+        self.leading = saved.leading;
+        self.font_name = saved.font_name;
+        self.char_space = saved.char_space;
+        self.word_space = saved.word_space;
+        self.horiz_scale_percent = saved.horiz_scale_percent;
+        self.rise = saved.rise;
+    }
+
+    /// `Tz` in effect as a factor (1.0 = 100%).
+    fn horiz_scale(&self) -> f64 {
+        self.horiz_scale_percent / 100.0
     }
 
     fn widths(&self, fonts: &HashMap<Vec<u8>, FontWidths>) -> FontWidths {
@@ -1863,7 +1937,8 @@ impl ScanState {
 }
 
 /// Scan decoded page streams for text-showing ops, tracking
-/// CTM/Tm/Tlm, the current font (for `/Widths`), and `Tc`/`Tw`.
+/// CTM/Tm/Tlm, the current font (for `/Widths`), `Tc`/`Tw`/`Tz`,
+/// and the `q`/`Q` save/restore of the whole text state.
 /// `Do` invocations of Form XObjects are scanned recursively
 /// (depth- and budget-capped) with a fresh text state and the
 /// form's `/Matrix` composed onto the invoker CTM, so form-located
@@ -1913,10 +1988,16 @@ fn scan_ops(
 ) {
     for (op_index, op) in operations.iter().enumerate() {
         match op.operator.as_str() {
-            "q" => state.stack.push(state.ctm),
+            // `q`/`Q` save and restore the whole graphics state,
+            // which includes the text state: a Tc/Tw/Tz/font set
+            // inside the pair must not leak into later text.
+            "q" => {
+                let saved = state.save();
+                state.stack.push(saved);
+            }
             "Q" => {
                 if let Some(saved) = state.stack.pop() {
-                    state.ctm = saved;
+                    state.restore(saved);
                 }
             }
             "cm" if op.operands.len() >= 6 => {
@@ -1948,6 +2029,12 @@ fn scan_ops(
             }
             "TL" if !op.operands.is_empty() => {
                 state.leading = num(&op.operands[0]);
+            }
+            "Tz" if !op.operands.is_empty() => {
+                state.horiz_scale_percent = num(&op.operands[0]);
+            }
+            "Ts" if !op.operands.is_empty() => {
+                state.rise = num(&op.operands[0]);
             }
             "Tm" if op.operands.len() >= 6 => {
                 state.tm = [
@@ -2108,7 +2195,7 @@ fn shown_bytes(op: &Operation) -> Vec<u8> {
 
 /// `TJ` number displacements of an operator: (byte offset,
 /// text-space displacement in points) in show order.
-fn tj_displacements(op: &Operation, font_size: f64) -> Vec<(usize, f64)> {
+fn tj_displacements(op: &Operation, font_size: f64, horiz_scale: f64) -> Vec<(usize, f64)> {
     let mut out = Vec::new();
     if op.operator != "TJ" {
         return out;
@@ -2121,7 +2208,7 @@ fn tj_displacements(op: &Operation, font_size: f64) -> Vec<(usize, f64)> {
         match part {
             Object::String(bytes, _) => offset += bytes.len(),
             Object::Integer(_) | Object::Real(_) => {
-                out.push((offset, -num(part) / 1000.0 * font_size));
+                out.push((offset, -num(part) / 1000.0 * font_size * horiz_scale));
             }
             _ => {}
         }
@@ -2135,6 +2222,7 @@ fn shown_advance(
     widths: &FontWidths,
     char_space: f64,
     word_space: f64,
+    horiz_scale: f64,
 ) -> f64 {
     let mut advance = 0.0;
     if op.operator == "TJ" {
@@ -2144,12 +2232,17 @@ fn shown_advance(
                     Object::String(bytes, _) => {
                         for &b in bytes {
                             advance += byte_advance_text_space(
-                                b, widths, font_size, char_space, word_space,
+                                b,
+                                widths,
+                                font_size,
+                                char_space,
+                                word_space,
+                                horiz_scale,
                             );
                         }
                     }
                     Object::Integer(_) | Object::Real(_) => {
-                        advance -= num(part) / 1000.0 * font_size;
+                        advance -= num(part) / 1000.0 * font_size * horiz_scale;
                     }
                     _ => {}
                 }
@@ -2158,7 +2251,8 @@ fn shown_advance(
         }
     }
     for b in shown_bytes(op) {
-        advance += byte_advance_text_space(b, widths, font_size, char_space, word_space);
+        advance +=
+            byte_advance_text_space(b, widths, font_size, char_space, word_space, horiz_scale);
     }
     advance
 }
@@ -2198,7 +2292,8 @@ fn record_shown(
         widths: state.widths(fonts),
         char_space: state.char_space,
         word_space: state.word_space,
-        tj: tj_displacements(op, state.font_size),
+        horiz_scale: state.horiz_scale(),
+        tj: tj_displacements(op, state.font_size, state.horiz_scale()),
     });
 }
 
@@ -2210,6 +2305,7 @@ fn advance(state: &mut ScanState, op: &Operation, fonts: &HashMap<Vec<u8>, FontW
         &widths,
         state.char_space,
         state.word_space,
+        state.horiz_scale(),
     );
     state.tm = concat(&state.tm, &translate(adv, 0.0));
 }
@@ -3478,7 +3574,7 @@ mod tests {
     fn n13_courier_custom_widths_and_tw_drive_tj_adjustment() {
         // N13: the TJ adjustment must equal the REMOVED text's real
         // advance: the span font's /Widths when present, else its
-        // base-14 family table, plus Tc/Tw on the removed
+        // per-face base-14 AFM table, plus Tc/Tw on the removed
         // characters. Helvetica-only math inserts 3333 for Courier
         // "DRAFT" (real: 3000) and shifts following text.
         // Courier (no /Widths): 5 glyphs * 600 = 3000 at any size.
@@ -3569,6 +3665,377 @@ mod tests {
         let text = extracted(&out);
         assert!(text.contains("FINAL"), "{text}");
         assert!(!text.contains("DRAFT"), "{text}");
+        let _ = std::fs::remove_file(&src);
+        let _ = std::fs::remove_file(&out);
+    }
+
+    // ---- 0.4.5 fix B (N3/N4/N5) -------------------------------------
+    //
+    // AFM reference widths (thousandths of an em) for character codes
+    // 32..=126, transcribed from the URW base-35 AFM CharMetrics
+    // (`C <code> ; WX <w>`) shipped on the host under
+    // /usr/share/fonts/type1/urw-base35/: NimbusSans-Regular/-Bold/
+    // -Italic (metric-compatible with Helvetica/-Bold/-Oblique),
+    // NimbusRoman-Regular/-Bold/-Italic/-BoldItalic (Times-Roman/
+    // -Bold/-Italic/-BoldItalic) and NimbusMonoPS-* (Courier family,
+    // every printable glyph 600). These are the reviewer-published
+    // values the built-in tables claim to be; they are embedded here
+    // independently of the production tables.
+
+    const AFM_HELVETICA: [u32; 95] = [
+        278, 278, 355, 556, 556, 889, 667, 222, 333, 333, 389, 584, 278, 333, 278, 278, 556, 556,
+        556, 556, 556, 556, 556, 556, 556, 556, 278, 278, 584, 584, 584, 556, 1015, 667, 667, 722,
+        722, 667, 611, 778, 722, 278, 500, 667, 556, 833, 722, 778, 667, 778, 722, 667, 611, 722,
+        667, 944, 667, 667, 611, 278, 278, 278, 469, 556, 222, 556, 556, 500, 556, 556, 278, 556,
+        556, 222, 222, 500, 222, 833, 556, 556, 556, 556, 333, 500, 278, 556, 500, 722, 500, 500,
+        500, 334, 260, 334, 584,
+    ];
+    const AFM_HELVETICA_BOLD: [u32; 95] = [
+        278, 333, 474, 556, 556, 889, 722, 278, 333, 333, 389, 584, 278, 333, 278, 278, 556, 556,
+        556, 556, 556, 556, 556, 556, 556, 556, 333, 333, 584, 584, 584, 611, 975, 722, 722, 722,
+        722, 667, 611, 778, 722, 278, 556, 722, 611, 833, 722, 778, 667, 778, 722, 667, 611, 722,
+        667, 944, 667, 667, 611, 333, 278, 333, 584, 556, 278, 556, 611, 556, 611, 556, 333, 611,
+        611, 278, 278, 556, 278, 889, 611, 611, 611, 611, 389, 556, 333, 611, 556, 778, 556, 556,
+        500, 389, 280, 389, 584,
+    ];
+    // NimbusSans-BoldItalic (Helvetica-BoldOblique): printable
+    // metrics identical to Helvetica-Bold in the AFM; kept as its
+    // own pinned table so a future divergence is caught.
+    const AFM_HELVETICA_BOLD_OBLIQUE: [u32; 95] = [
+        278, 333, 474, 556, 556, 889, 722, 278, 333, 333, 389, 584, 278, 333, 278, 278, 556, 556,
+        556, 556, 556, 556, 556, 556, 556, 556, 333, 333, 584, 584, 584, 611, 975, 722, 722, 722,
+        722, 667, 611, 778, 722, 278, 556, 722, 611, 833, 722, 778, 667, 778, 722, 667, 611, 722,
+        667, 944, 667, 667, 611, 333, 278, 333, 584, 556, 278, 556, 611, 556, 611, 556, 333, 611,
+        611, 278, 278, 556, 278, 889, 611, 611, 611, 611, 389, 556, 333, 611, 556, 778, 556, 556,
+        500, 389, 280, 389, 584,
+    ];
+    const AFM_HELVETICA_OBLIQUE: [u32; 95] = [
+        278, 278, 355, 556, 556, 889, 667, 222, 333, 333, 389, 584, 278, 333, 278, 278, 556, 556,
+        556, 556, 556, 556, 556, 556, 556, 556, 278, 278, 584, 584, 584, 556, 1015, 667, 667, 722,
+        722, 667, 611, 778, 722, 278, 500, 667, 556, 833, 722, 778, 667, 778, 722, 667, 611, 722,
+        667, 944, 667, 667, 611, 278, 278, 278, 469, 556, 222, 556, 556, 500, 556, 556, 278, 556,
+        556, 222, 222, 500, 222, 833, 556, 556, 556, 556, 333, 500, 278, 556, 500, 722, 500, 500,
+        500, 334, 260, 334, 584,
+    ];
+    const AFM_TIMES: [u32; 95] = [
+        250, 333, 408, 500, 500, 833, 778, 333, 333, 333, 500, 564, 250, 333, 250, 278, 500, 500,
+        500, 500, 500, 500, 500, 500, 500, 500, 278, 278, 564, 564, 564, 444, 921, 722, 667, 667,
+        722, 611, 556, 722, 722, 333, 389, 722, 611, 889, 722, 722, 556, 722, 667, 556, 611, 722,
+        722, 944, 722, 722, 611, 333, 278, 333, 469, 500, 333, 444, 500, 444, 500, 444, 333, 500,
+        500, 278, 278, 500, 278, 778, 500, 500, 500, 500, 333, 389, 278, 500, 500, 722, 500, 500,
+        444, 480, 200, 480, 541,
+    ];
+    const AFM_TIMES_BOLD: [u32; 95] = [
+        250, 333, 555, 500, 500, 1000, 833, 333, 333, 333, 500, 570, 250, 333, 250, 278, 500, 500,
+        500, 500, 500, 500, 500, 500, 500, 500, 333, 333, 570, 570, 570, 500, 930, 722, 667, 722,
+        722, 667, 611, 778, 778, 389, 500, 778, 667, 944, 722, 778, 611, 778, 722, 556, 667, 722,
+        722, 1000, 722, 722, 667, 333, 278, 333, 581, 500, 333, 500, 556, 444, 556, 444, 333, 500,
+        556, 278, 333, 556, 278, 833, 556, 500, 556, 556, 444, 389, 333, 556, 500, 722, 500, 500,
+        444, 394, 220, 394, 520,
+    ];
+    const AFM_TIMES_ITALIC: [u32; 95] = [
+        250, 333, 420, 500, 500, 833, 778, 333, 333, 333, 500, 675, 250, 333, 250, 278, 500, 500,
+        500, 500, 500, 500, 500, 500, 500, 500, 333, 333, 675, 675, 675, 500, 920, 611, 611, 667,
+        722, 611, 611, 722, 722, 333, 444, 667, 556, 833, 667, 722, 611, 722, 611, 500, 556, 722,
+        611, 833, 611, 556, 556, 389, 278, 389, 422, 500, 333, 500, 500, 444, 500, 444, 278, 500,
+        500, 278, 278, 444, 278, 722, 500, 500, 500, 500, 389, 389, 278, 500, 444, 667, 444, 444,
+        389, 400, 275, 400, 541,
+    ];
+    const AFM_TIMES_BOLD_ITALIC: [u32; 95] = [
+        250, 389, 555, 500, 500, 833, 778, 333, 333, 333, 500, 570, 250, 333, 250, 278, 500, 500,
+        500, 500, 500, 500, 500, 500, 500, 500, 333, 333, 570, 570, 570, 500, 832, 667, 667, 667,
+        722, 667, 667, 722, 778, 389, 500, 667, 611, 889, 722, 722, 611, 722, 667, 556, 611, 722,
+        667, 889, 667, 611, 611, 333, 278, 333, 570, 500, 333, 500, 500, 444, 500, 444, 333, 500,
+        556, 278, 278, 500, 278, 778, 556, 500, 500, 500, 389, 389, 278, 556, 444, 667, 500, 444,
+        389, 348, 220, 348, 570,
+    ];
+
+    #[test]
+    fn afm_printable_ascii_widths_match_urw_base35_per_face() {
+        // N3: every base-14 face reachable without /Widths must use
+        // its own AFM table (hyphen included: 333 in Helvetica
+        // faces, not the 556 fallback; apostrophe and tilde per
+        // AFM). Pre-fix Bold/Italic reuse the regular tables and
+        // Times has ~20 wrong widths.
+        let cases: [(&str, &[u32; 95]); 8] = [
+            ("Helvetica", &AFM_HELVETICA),
+            ("Helvetica-Bold", &AFM_HELVETICA_BOLD),
+            ("Helvetica-BoldOblique", &AFM_HELVETICA_BOLD_OBLIQUE),
+            ("Helvetica-Oblique", &AFM_HELVETICA_OBLIQUE),
+            ("Times-Roman", &AFM_TIMES),
+            ("Times-Bold", &AFM_TIMES_BOLD),
+            ("Times-Italic", &AFM_TIMES_ITALIC),
+            ("Times-BoldItalic", &AFM_TIMES_BOLD_ITALIC),
+        ];
+        for (face, expected) in cases {
+            let doc = lopdf::Document::with_version("1.7");
+            let mut dict = lopdf::Dictionary::new();
+            dict.set("Subtype", Object::Name(b"Type1".to_vec()));
+            dict.set("BaseFont", Object::Name(face.as_bytes().to_vec()));
+            let widths = font_widths_for_dict(&doc, &dict);
+            for code in 32u8..=126 {
+                assert_eq!(
+                    widths[usize::from(code)],
+                    f64::from(expected[usize::from(code - 32)]),
+                    "{face} width of {:?} (code {code})",
+                    code as char
+                );
+            }
+        }
+        // Courier family: the whole AFM is 600 for printable ASCII.
+        for face in [
+            "Courier",
+            "Courier-Bold",
+            "Courier-Oblique",
+            "Courier-BoldOblique",
+        ] {
+            let doc = lopdf::Document::with_version("1.7");
+            let mut dict = lopdf::Dictionary::new();
+            dict.set("Subtype", Object::Name(b"Type1".to_vec()));
+            dict.set("BaseFont", Object::Name(face.as_bytes().to_vec()));
+            let widths = font_widths_for_dict(&doc, &dict);
+            for code in 32u8..=126 {
+                assert_eq!(
+                    widths[usize::from(code)],
+                    600.0,
+                    "{face} width of {:?} must be 600",
+                    code as char
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn n3_review_example_prefixes_paint_at_real_afm_positions() {
+        // N3 review examples (origin x=72, hand-derived from the
+        // AFM tables above): pre-fix painted rects were
+        // 214.8/369.4/329.5 (hyphen fallback, wrong Times widths,
+        // regular table for Helvetica-Bold).
+        type ExampleCase = (&'static str, &'static [u8], i64, &'static str, f64, f64);
+        let cases: [ExampleCase; 3] = [
+            (
+                "helv-hyphen",
+                b"Helvetica",
+                12,
+                "Date: 2026-12-30 Status: DRAFT rest",
+                209.412,
+                39.996,
+            ),
+            (
+                "times",
+                b"Times-Roman",
+                12,
+                "Please find the attached invoice and supporting documents DRAFT here",
+                356.628,
+                39.336,
+            ),
+            (
+                "helv-bold",
+                b"Helvetica-Bold",
+                14,
+                "Quarterly Business Review and Planning DRAFT here",
+                348.206,
+                47.432,
+            ),
+        ];
+        for (tag, base_font, size, line, exp_x, exp_w) in cases {
+            let content = format!("BT /F1 {size} Tf 1 0 0 1 72 652 Tm ({line}) Tj ET\n");
+            let src = write_pdf(
+                &format!("n3ex-{tag}-src"),
+                &build_pdf_with_font(content.as_bytes(), base_font, None),
+            );
+            assert!(extracted(&src).contains("DRAFT"), "{tag} fixture");
+            let out = temp_path(&format!("n3ex-{tag}-out"));
+            let report =
+                replace_text(&src, &out, &[rule("DRAFT", "FINAL")], None).expect("replace");
+            assert_eq!(report.replaced.len(), 1, "{tag}: {report:?}");
+            let rects = paint_rects(&out);
+            assert_eq!(rects.len(), 1, "{tag}: rects {rects:?}");
+            assert!(
+                (rects[0][0] - exp_x).abs() < 0.6 && (rects[0][2] - exp_w).abs() < 0.6,
+                "{tag}: rect must be ({exp_x}, {exp_w}), got {:?}",
+                rects[0]
+            );
+            let (tx, ty) = tm_before_text(&out, b"FINAL");
+            assert!(
+                (tx - exp_x).abs() < 0.6 && (ty - 652.0).abs() < 0.6,
+                "{tag}: FINAL Tm must be ({exp_x}, 652), got ({tx}, {ty})"
+            );
+            let _ = std::fs::remove_file(&src);
+            let _ = std::fs::remove_file(&out);
+        }
+    }
+
+    #[test]
+    fn n4_q_restore_stops_tc_tw_leaking_into_later_text() {
+        // N4 leak repro: Tc/Tw set inside `q ... Q` must be
+        // restored by Q. Correct rect (119.474, 46.662) and TJ
+        // adjustment -3333; the leaked-spacing values are
+        // 135.5/192.1 and -4047.
+        let content = b"q BT /F1 14 Tf 2 Tc 3 Tw 1 0 0 1 72 666 Tm (Other line here) Tj ET Q\nBT /F1 14 Tf 1 0 0 1 72 652 Tm (Status: DRAFT version 2) Tj ET\n".to_vec();
+        let src = write_pdf("n4leak-src", &build_custom_pdf(&content, None, false));
+        assert!(extracted(&src).contains("DRAFT"), "fixture");
+        let out = temp_path("n4leak-out");
+        let report = replace_text(&src, &out, &[rule("DRAFT", "FINAL")], None).expect("replace");
+        assert_eq!(report.replaced.len(), 1, "{report:?}");
+        let rects = paint_rects(&out);
+        assert_eq!(rects.len(), 1, "rects {rects:?}");
+        assert!(
+            (rects[0][0] - 119.474).abs() < 0.6 && (rects[0][2] - 46.662).abs() < 0.6,
+            "Q must restore Tc/Tw: rect (119.474, 46.662), got {:?}",
+            rects[0]
+        );
+        let adjs = tj_adjustments(&out, b"version");
+        assert!(
+            adjs.contains(&-3333),
+            "TJ adjustment must not carry leaked Tc (-3333), got {adjs:?}"
+        );
+        let _ = std::fs::remove_file(&src);
+        let _ = std::fs::remove_file(&out);
+    }
+
+    #[test]
+    fn n4_tz_horizontal_scaling_shrinks_real_gap_and_paint() {
+        // N4 Tz repro: 80 Tz scales every advance by 0.8, so the
+        // real gap is 110.0-147.3 (prefix 37.979, DRAFT 37.330 at
+        // 14pt from x=72), not the unscaled 119.5-166.1.
+        let content =
+            b"BT /F1 14 Tf 80 Tz 1 0 0 1 72 652 Tm (Status: DRAFT version 2) Tj ET\n".to_vec();
+        let src = write_pdf("n4tz-src", &build_custom_pdf(&content, None, false));
+        assert!(extracted(&src).contains("DRAFT"), "fixture");
+        let out = temp_path("n4tz-out");
+        let report = replace_text(&src, &out, &[rule("DRAFT", "FINAL")], None).expect("replace");
+        assert_eq!(report.replaced.len(), 1, "{report:?}");
+        let rects = paint_rects(&out);
+        assert_eq!(rects.len(), 1, "rects {rects:?}");
+        assert!(
+            (rects[0][0] - 109.979).abs() < 0.6 && (rects[0][2] - 37.330).abs() < 0.6,
+            "80 Tz rect must be (109.979, 37.330), got {:?}",
+            rects[0]
+        );
+        let (tx, ty) = tm_before_text(&out, b"FINAL");
+        assert!(
+            (tx - 109.979).abs() < 0.6 && (ty - 652.0).abs() < 0.6,
+            "FINAL Tm must sit at the Tz-scaled origin (109.979, 652), got ({tx}, {ty})"
+        );
+        let _ = std::fs::remove_file(&src);
+        let _ = std::fs::remove_file(&out);
+    }
+
+    #[test]
+    fn n5_shared_content_stream_is_cloned_for_the_edited_page() {
+        // N5: pages 1 and 2 share one content stream holding
+        // (Status: DRAFT). Replacing on page 1 only must leave
+        // page 2 untouched; replacing on both must report both.
+        fn build_shared_stream_pdf() -> Vec<u8> {
+            let mut doc = lopdf::Document::with_version("1.7");
+            let mut font = lopdf::Dictionary::new();
+            font.set("Type", Object::Name(b"Font".to_vec()));
+            font.set("Subtype", Object::Name(b"Type1".to_vec()));
+            font.set("BaseFont", Object::Name(b"Helvetica".to_vec()));
+            let font_id = doc.add_object(Object::Dictionary(font));
+            let mut font_map = lopdf::Dictionary::new();
+            font_map.set("F1", Object::Reference(font_id));
+            let mut resources = lopdf::Dictionary::new();
+            resources.set("Font", Object::Dictionary(font_map));
+            let content_id = doc.add_object(Object::Stream(lopdf::Stream::new(
+                lopdf::Dictionary::new(),
+                b"BT /F1 14 Tf 1 0 0 1 72 652 Tm (Status: DRAFT) Tj ET\n".to_vec(),
+            )));
+            let mut pages_node = lopdf::Dictionary::new();
+            pages_node.set("Type", Object::Name(b"Pages".to_vec()));
+            pages_node.set("Count", Object::Integer(2));
+            let pages_id = doc.add_object(Object::Dictionary(pages_node));
+            let mut kids = Vec::new();
+            for _ in 0..2 {
+                let mut page = lopdf::Dictionary::new();
+                page.set("Type", Object::Name(b"Page".to_vec()));
+                page.set("Parent", Object::Reference(pages_id));
+                page.set("Contents", Object::Reference(content_id));
+                page.set("Resources", Object::Dictionary(resources.clone()));
+                page.set(
+                    "MediaBox",
+                    Object::Array(vec![
+                        Object::Integer(0),
+                        Object::Integer(0),
+                        Object::Integer(612),
+                        Object::Integer(792),
+                    ]),
+                );
+                kids.push(Object::Reference(doc.add_object(Object::Dictionary(page))));
+            }
+            if let Ok(Object::Dictionary(node)) = doc.get_object_mut(pages_id) {
+                node.set("Kids", Object::Array(kids));
+            }
+            let mut catalog = lopdf::Dictionary::new();
+            catalog.set("Type", Object::Name(b"Catalog".to_vec()));
+            catalog.set("Pages", Object::Reference(pages_id));
+            let catalog_id = doc.add_object(Object::Dictionary(catalog));
+            doc.trailer.set("Root", Object::Reference(catalog_id));
+            let mut buf = Vec::new();
+            doc.save_to(&mut buf).expect("build shared-stream pdf");
+            buf
+        }
+
+        fn page_texts(path: &Path) -> Vec<String> {
+            let bytes = std::fs::read(path).expect("read output");
+            let pages = razorpdf_core::extractor::extract_document(&bytes, &path.to_string_lossy())
+                .expect("extract output");
+            pages
+                .iter()
+                .map(|p| {
+                    p.spans
+                        .iter()
+                        .map(|s| s.text.as_str())
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                })
+                .collect()
+        }
+
+        let src = write_pdf("n5-src", &build_shared_stream_pdf());
+        let before = page_texts(&src);
+        assert_eq!(before.len(), 2, "fixture pages: {before:?}");
+        assert!(
+            before.iter().all(|t| t.contains("DRAFT")),
+            "both pages must start with DRAFT: {before:?}"
+        );
+
+        // Page 1 only: page 2 keeps DRAFT and gains no FINAL.
+        let out = temp_path("n5-one-out");
+        let report =
+            replace_text(&src, &out, &[rule("DRAFT", "FINAL")], Some("1")).expect("replace p1");
+        assert_eq!(report.replaced.len(), 1, "{report:?}");
+        assert_eq!(report.replaced[0].page, 1, "{report:?}");
+        let after = page_texts(&out);
+        assert!(
+            after[0].contains("FINAL") && !after[0].contains("DRAFT"),
+            "page 1 replaced: {:?}",
+            after[0]
+        );
+        assert!(
+            after[1].contains("DRAFT") && !after[1].contains("FINAL"),
+            "page 2 must keep DRAFT untouched: {:?}",
+            after[1]
+        );
+        let _ = std::fs::remove_file(&out);
+
+        // Both pages: both reported replaced, both carry FINAL.
+        let out = temp_path("n5-both-out");
+        let report =
+            replace_text(&src, &out, &[rule("DRAFT", "FINAL")], None).expect("replace both");
+        assert_eq!(report.replaced.len(), 2, "{report:?}");
+        assert!(
+            report.skipped.is_empty() && report.overflowed.is_empty(),
+            "{report:?}"
+        );
+        let after = page_texts(&out);
+        assert!(
+            after
+                .iter()
+                .all(|t| t.contains("FINAL") && !t.contains("DRAFT")),
+            "both pages replaced: {after:?}"
+        );
         let _ = std::fs::remove_file(&src);
         let _ = std::fs::remove_file(&out);
     }
