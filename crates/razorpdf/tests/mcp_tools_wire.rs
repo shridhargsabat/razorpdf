@@ -548,6 +548,96 @@ fn wire_stamp_watermark_and_form_tools_over_stdio() {
     );
 }
 
+/// Minimal one-page PDF whose only field is a valued, visible text
+/// widget with a degenerate zero-width `/Rect` — flatten cannot draw
+/// it, so it is kept as a live field (D8 residual). Hand-assembled
+/// with a computed xref table; mirrors the `one_widget_pdf` builders
+/// in the `commands.rs` / `mcp_server.rs` unit tests.
+fn stuck_field_pdf() -> Vec<u8> {
+    fn stream_obj(dict: &str, body: &[u8]) -> Vec<u8> {
+        let mut obj = format!("<< {dict} /Length {} >>\nstream\n", body.len()).into_bytes();
+        obj.extend_from_slice(body);
+        obj.extend_from_slice(b"\nendstream");
+        obj
+    }
+    let objs: Vec<Vec<u8>> = vec![
+        b"<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [5 0 R] >> >>".to_vec(),
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Annots [5 0 R] /Resources << /Font << /F1 6 0 R >> >> >>".to_vec(),
+        stream_obj("", b"BT /F1 11 Tf 72 700 Td (Stuck page) Tj ET"),
+        b"<< /Type /Annot /Subtype /Widget /FT /Tx /T (StuckField) /V (KeepMe99) /Rect [72 620 72 640] /DA (/Helv 12 Tf 0 g) /AP << /N 7 0 R >> >>".to_vec(),
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>".to_vec(),
+        stream_obj(
+            "/Type /XObject /Subtype /Form /BBox [0 0 200 20] /Resources << /Font << /F1 6 0 R >> >>",
+            b"BT /F1 11 Tf 2 5 Td (KeepMe99) Tj ET",
+        ),
+    ];
+    let mut out = b"%PDF-1.7\n".to_vec();
+    let mut offsets = Vec::new();
+    for (i, obj) in objs.iter().enumerate() {
+        offsets.push(out.len());
+        out.extend_from_slice(format!("{} 0 obj\n", i + 1).as_bytes());
+        out.extend_from_slice(obj);
+        out.extend_from_slice(b"\nendobj\n");
+    }
+    let xref = out.len();
+    out.extend_from_slice(format!("xref\n0 {}\n0000000000 65535 f \n", objs.len() + 1).as_bytes());
+    for offset in &offsets {
+        out.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());
+    }
+    out.extend_from_slice(
+        format!(
+            "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n",
+            objs.len() + 1
+        )
+        .as_bytes(),
+    );
+    out
+}
+
+#[test]
+fn wire_fill_pdf_form_flatten_reports_unflattenable() {
+    // D8 residual surface over real stdio: flatten keeps the
+    // undrawable valued widget live and the MCP result must name it
+    // in `unflattenable` (mirrors the in-process MCP unit test).
+    let src = fixture_pdf("wire-unflattenable-src", stuck_field_pdf());
+    let mut mcp = McpClient::spawn();
+    // Non-vacuity: the fixture really carries the valued field.
+    let listed = mcp.call_tool(
+        "list_pdf_form_fields",
+        serde_json::json!({"path": src.clone()}),
+    );
+    assert!(!is_tool_error(&listed), "{}", tool_text(&listed));
+    let parsed: serde_json::Value = serde_json::from_str(tool_text(&listed)).expect("json");
+    let fields = parsed["fields"].as_array().expect("fields array");
+    assert_eq!(fields.len(), 1, "{parsed}");
+    assert_eq!(fields[0]["name"], "StuckField", "{parsed}");
+    assert_eq!(fields[0]["value"], "KeepMe99", "{parsed}");
+
+    let filled = output_pdf("wire-unflattenable-filled");
+    let out = mcp.call_tool(
+        "fill_pdf_form",
+        serde_json::json!({"path": src, "output": filled.clone(), "values": {"StuckField": "KeepMe99"}, "flatten": true}),
+    );
+    assert!(!is_tool_error(&out), "{}", tool_text(&out));
+    let parsed: serde_json::Value = serde_json::from_str(tool_text(&out)).expect("json");
+    assert_eq!(
+        parsed["unflattenable"],
+        serde_json::json!(["StuckField"]),
+        "kept valued field must reach the MCP wire result: {parsed}"
+    );
+    assert_eq!(parsed["hidden_skipped"], serde_json::json!([]), "{parsed}");
+    assert!(std::path::Path::new(&filled).exists());
+    // The kept field survives as a live field with its value.
+    let listed = mcp.call_tool("list_pdf_form_fields", serde_json::json!({"path": filled}));
+    assert!(!is_tool_error(&listed), "{}", tool_text(&listed));
+    let parsed: serde_json::Value = serde_json::from_str(tool_text(&listed)).expect("json");
+    let fields = parsed["fields"].as_array().expect("fields array");
+    assert_eq!(fields.len(), 1, "{parsed}");
+    assert_eq!(fields[0]["name"], "StuckField", "{parsed}");
+    assert_eq!(fields[0]["value"], "KeepMe99", "{parsed}");
+}
+
 #[test]
 fn wire_stamp_pdf_multibyte_colour_errors_and_server_survives() {
     let src = fixture_pdf(

@@ -1477,6 +1477,7 @@ async fn tool_fill_pdf_form(args: &Value) -> Result<String, String> {
         "flatten": flatten,
         "filled": count,
         "hidden_skipped": report.hidden_skipped,
+        "unflattenable": report.unflattenable,
     }))
     .map_err(|e| e.to_string())
 }
@@ -1666,18 +1667,30 @@ mod tests {
     /// lopdf dependency to build fixtures with. (Same builder as the
     /// `commands.rs` test.)
     fn hidden_field_pdf() -> Vec<u8> {
+        one_widget_pdf("SecretField", "shh-value", "[72 620 272 640]", Some(36))
+    }
+
+    /// Same hand-assembled shape with a caller-chosen widget: `flags`
+    /// is the `/F` bitfield (None = visible widget).
+    fn one_widget_pdf(name: &str, value: &str, rect: &str, flags: Option<u32>) -> Vec<u8> {
         fn stream_obj(dict: &str, body: &[u8]) -> Vec<u8> {
             let mut obj = format!("<< {dict} /Length {} >>\nstream\n", body.len()).into_bytes();
             obj.extend_from_slice(body);
             obj.extend_from_slice(b"\nendstream");
             obj
         }
+        let fields = flags.map_or_else(String::new, |f| format!("/F {f} "));
+        let widget = format!(
+            "<< /Type /Annot /Subtype /Widget /FT /Tx /T ({name}) /V ({value}) \
+             /Rect {rect} {fields}/DA (/Helv 12 Tf 0 g) /AP << /N 7 0 R >> >>"
+        )
+        .into_bytes();
         let objs: Vec<Vec<u8>> = vec![
             b"<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [5 0 R] >> >>".to_vec(),
             b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(),
             b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Annots [5 0 R] /Resources << /Font << /F1 6 0 R >> >> >>".to_vec(),
             stream_obj("", b"BT /F1 11 Tf 72 700 Td (Hidden page) Tj ET"),
-            b"<< /Type /Annot /Subtype /Widget /FT /Tx /T (SecretField) /V (shh-value) /Rect [72 620 272 640] /F 36 /DA (/Helv 12 Tf 0 g) /AP << /N 7 0 R >> >>".to_vec(),
+            widget,
             b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>".to_vec(),
             stream_obj(
                 "/Type /XObject /Subtype /Form /BBox [0 0 200 20] /Resources << /Font << /F1 6 0 R >> >>",
@@ -1735,7 +1748,53 @@ mod tests {
         );
         assert_eq!(parsed["filled"], 1, "{parsed}");
         assert_eq!(parsed["flatten"], true, "{parsed}");
+        assert_eq!(
+            parsed["unflattenable"],
+            json!([]),
+            "hidden fixture must not report unflattenable: {parsed}"
+        );
         let _ = std::fs::remove_file(format!("{src}-filled.pdf"));
+        let _ = std::fs::remove_file(&src);
+    }
+
+    #[tokio::test]
+    async fn fill_pdf_form_flatten_reports_unflattenable() {
+        // D8 residual surface: a valued, visible widget that cannot
+        // be drawn (degenerate zero-width /Rect) is KEPT as a live
+        // field by flatten and must be named in the MCP result's
+        // `unflattenable` — pre-fix the tool discarded it.
+        let src = fixture_file(
+            "unflat",
+            one_widget_pdf("StuckField", "KeepMe99", "[72 620 72 640]", None),
+        );
+        // Non-vacuity: the fixture really carries the valued field.
+        let before =
+            razorpdf_edit::list_fields(std::path::Path::new(&src)).expect("list fixture fields");
+        assert_eq!(before.len(), 1, "{before:?}");
+        assert_eq!(before[0].name, "StuckField", "{before:?}");
+        assert_eq!(before[0].value.as_deref(), Some("KeepMe99"), "{before:?}");
+
+        let output = format!("{src}-filled.pdf");
+        let out = call_tool(
+            "fill_pdf_form",
+            json!({"path": src, "output": output, "values": {"StuckField": "KeepMe99"}, "flatten": true}),
+        )
+        .await;
+        assert!(!is_error(&out), "{}", result_text(&out));
+        let parsed: Value = serde_json::from_str(result_text(&out)).expect("result json");
+        assert_eq!(
+            parsed["unflattenable"],
+            json!(["StuckField"]),
+            "kept valued field must reach the MCP result: {parsed}"
+        );
+        assert_eq!(parsed["hidden_skipped"], json!([]), "{parsed}");
+        // The kept field survives as a live field with its value.
+        let kept =
+            razorpdf_edit::list_fields(std::path::Path::new(&output)).expect("list flattened");
+        assert_eq!(kept.len(), 1, "{kept:?}");
+        assert_eq!(kept[0].name, "StuckField", "{kept:?}");
+        assert_eq!(kept[0].value.as_deref(), Some("KeepMe99"), "{kept:?}");
+        let _ = std::fs::remove_file(&output);
         let _ = std::fs::remove_file(&src);
     }
 

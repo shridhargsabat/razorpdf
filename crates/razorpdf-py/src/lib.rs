@@ -592,8 +592,10 @@ fn form_fields(py: Python<'_>, path: &str) -> PyResult<Py<PyAny>> {
 /// `values` maps field names to strings or booleans. Unknown names
 /// raise rather than being ignored. With `flatten=True`, appearances
 /// are baked into page content and all widgets are removed; hidden
-/// widgets are skipped and their field names reported. Returns
-/// `{output, flatten, filled, hidden_skipped}`.
+/// widgets are skipped and their field names reported. Valued
+/// widgets that cannot be drawn are kept as live fields and named
+/// in `unflattenable`. Returns
+/// `{output, flatten, filled, hidden_skipped, unflattenable}`.
 #[pyfunction]
 #[pyo3(signature = (path, output, values, flatten=false))]
 fn fill_form(
@@ -636,6 +638,7 @@ fn fill_form(
         "flatten": flatten,
         "filled": count,
         "hidden_skipped": report.hidden_skipped,
+        "unflattenable": report.unflattenable,
     });
     Ok(pythonize::pythonize(py, &value)?.unbind())
 }
