@@ -29,7 +29,7 @@ doc = razorpdf.parse_file("paper.pdf")   # -> {"markdown": ..., "chunks": [...]}
 Prefer a binary? Grab one from [Releases](https://github.com/shridhargsabat/razorpdf/releases) (Linux shown):
 
 ```bash
-curl -L -o razorpdf.tar.gz https://github.com/shridhargsabat/razorpdf/releases/download/v0.4.3/razorpdf-v0.4.3-x86_64-unknown-linux-gnu.tar.gz
+curl -L -o razorpdf.tar.gz https://github.com/shridhargsabat/razorpdf/releases/download/v0.4.4/razorpdf-v0.4.4-x86_64-unknown-linux-gnu.tar.gz
 tar xzf razorpdf.tar.gz && ./razorpdf parse paper.pdf -o paper.md --json paper.json
 ```
 
@@ -549,6 +549,7 @@ razorpdf/
 * **Completed (v0.4.1):** Editing-correctness fixes — `merge` inherits page attributes, `split` drops removed-page references and undrawn shared `/XObject`s (other shared resource categories such as `/Pattern` are not pruned), form value escaping and radio export matching, `flatten` appearance resources, Windows encryption, unique stamp resources, `replace_text` occurrence/width/MediaBox handling, `redraw_page` real-raster + returned-image OCR, MCP numeric args + panic isolation, and invalid `RAZORPDF_OCR` now errors everywhere.
 * **Completed (v0.4.2):** Editing-correctness fixes — `split` drops removed-page form fields even when a widget lacks `/P` and prunes undrawn `/XObject`s through shared `/Resources` (with the guarantee scoped in the docs), `replace_text` paints with real glyph widths and same-baseline matching, and `stamp`/`flatten` page-content wrapping avoids rewriting the original content streams when they cannot be safely rewritten (indirect `/Filter`, array `/DecodeParms`, a stream shared by two pages), falling back to separate `q`/`Q` streams instead.
 * **Completed (v0.4.3):** Editing-correctness fixes — `stamp`/`flatten` report the page-content expansion-budget error instead of silently succeeding, `flatten` writes one overlay stream per page and accepts reversed widget `/Rect` corners, Invisible (`/F 1`) widgets flatten as visible while genuinely hidden fields are reported, non-breaking spaces survive form filling and unbalanced page content no longer affects stamping, indirect `/MediaBox` references resolve, MCP `rotate_pdf_pages` accepts the singular `page` key, `redraw_page` replaces the page's `/Resources` and remaps annotations on rotated pages, and an empty `RAZORPDF_OCR` counts as unset.
+* **Completed (v0.4.4):** Editing-hardening fixes — `stamp`/`watermark` return a typed error for cyclic or over-budget source `/Contents`, over-large stamp image headers are refused before allocation, saves are atomic, empty user/owner passwords are rejected and passwords can be given via stdin/env, `merge` keeps fillable fields from every input, AcroForm classification honours pushbutton/radio-flag/duplicate-name rules, and CI runs the Python binding tests.
 * **Planned:**
   * `pdfium` render backend (`--features pdfium`)
   * Exact token counting via vendored `tiktoken` ranks (currently opt-in download + heuristic fallback)
