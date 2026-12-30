@@ -718,13 +718,19 @@ fn wire_redraw_pdf_page_against_mock_endpoint() {
     // fallback. With poppler present the redraw succeeds; without it
     // the tool must surface the typed raster error instead. Probe
     // like the tesseract test below so the suite stays green on
-    // hosts (and CI runners) without poppler.
+    // hosts without poppler — UNLESS RAZORPDF_REQUIRE_POPPLER is set
+    // (both GitHub workflows set it to "1" and install poppler-utils):
+    // then a missing pdftoppm FAILS the test instead of silently
+    // exercising only the error branch, so CI can never regress to
+    // zero success-path coverage unnoticed.
     let pdftoppm_present = std::process::Command::new("pdftoppm")
         .arg("-v")
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .status()
         .is_ok_and(|s| s.success());
+    let poppler_required =
+        std::env::var_os("RAZORPDF_REQUIRE_POPPLER").is_some_and(|v| !v.is_empty() && v != "0");
     if pdftoppm_present {
         assert!(!is_tool_error(&out), "{}", tool_text(&out));
         let parsed: serde_json::Value = serde_json::from_str(tool_text(&out)).expect("json");
@@ -739,8 +745,9 @@ fn wire_redraw_pdf_page_against_mock_endpoint() {
         // have received exactly one image-edit request carrying the
         // configured model and a raster. A redraw that never dialled
         // (or dialled the wrong thing) cannot pass on the tool result
-        // alone. CI installs poppler-utils (see ci.yml) so this branch
-        // — not the error branch — is what CI exercises.
+        // alone. CI installs poppler-utils (see ci.yml) and sets
+        // RAZORPDF_REQUIRE_POPPLER=1, so this branch — not the error
+        // branch — is what CI exercises.
         let seen = received.lock().expect("received lock");
         assert_eq!(seen.len(), 1, "mock endpoint requests: {seen:?}");
         assert!(
@@ -751,6 +758,13 @@ fn wire_redraw_pdf_page_against_mock_endpoint() {
         assert!(
             seen[0].contains("image_url"),
             "request must carry a page raster as image_url"
+        );
+    } else if poppler_required {
+        panic!(
+            "pdftoppm is missing but RAZORPDF_REQUIRE_POPPLER is set: \
+             install poppler-utils (both GitHub workflows do) so the \
+             redraw success path is exercised; tool output was: {}",
+            tool_text(&out)
         );
     } else {
         assert!(is_tool_error(&out), "{out}");
