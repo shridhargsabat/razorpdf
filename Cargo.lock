@@ -2311,6 +2311,7 @@ name = "razorpdf-edit"
 version = "0.4.6"
 dependencies = [
  "base64 0.22.1",
+ "flate2",
  "getrandom 0.3.4",
  "image",
  "lopdf",
