@@ -17,13 +17,13 @@
 //!   `/XFA` (whose datasets carry values for removed pages too), and
 //!   fields/annotations that reference removed pages, and prunes
 //!   page-level `/XObject` entries (including in a shared `/Resources`)
-//! that kept pages do not draw — walking page content, nested forms,
-//! Type-3 glyphs, annotation appearances, tiling patterns and
-//! soft-mask groups — so undrawn `/XObject`s in those contexts are
-//! not reachable from the kept pages, except in a keep-all context
-//! (content that could not be decoded or parsed), where every
-//! `/XObject` is deliberately kept and a removed page's entry may
-//! remain reachable. Other resource categories
+//!   that kept pages do not draw — walking page content, nested forms,
+//!   Type-3 glyphs, annotation appearances, tiling patterns and
+//!   soft-mask groups — so undrawn `/XObject`s in those contexts are
+//!   not reachable from the kept pages, except in a keep-all context
+//!   (content that could not be decoded or parsed), where every
+//!   `/XObject` is deliberately kept and a removed page's entry may
+//!   remain reachable. Other resource categories
 //!   reached through a shared `/Resources` (`/Pattern`, `/Shading`,
 //!   `/ExtGState`, fonts, ...) entries themselves are NOT pruned, so
 //!   content held only there can still be recovered from the output.
