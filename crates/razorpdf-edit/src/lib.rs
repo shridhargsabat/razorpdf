@@ -92,6 +92,22 @@ pub(crate) const MAX_OBJECT_DEPTH: usize = 128;
 /// still completes in milliseconds.
 const MAX_EXPANDED_CONTENT_REFS: usize = 100_000;
 
+/// Budgets for the `/DR` canonical-key walk ([`canonical_object_key`]).
+/// Counts every object visit, so a doubling DAG of shared references
+/// (each level referencing the previous object twice) is cut off after
+/// a bounded, countable amount of work instead of re-expanding
+/// exponentially; stream coded bytes are charged against the byte
+/// budget BEFORE they are copied into the key, so a DAG whose visits
+/// stay under the visit cap but whose repeated stream content would
+/// multiply the key bytes is cut off too. Both caps sit far above a
+/// real font/resource dictionary (a handful of entries plus, for an
+/// embedded font, one font-program stream). On exhaustion the caller
+/// treats the entries as NOT equal and takes the conflict (rename)
+/// path, so both resources survive — only the identical-content dedup
+/// is missed for pathological inputs, never correctness.
+const MAX_CANONICAL_KEY_VISITS: usize = 100_000;
+const MAX_CANONICAL_KEY_BYTES: usize = 16 * 1024 * 1024;
+
 /// Total decompressed bytes charged per target page in
 /// `add_page_content`'s graphics-state scan ([`open_q_depth`]). The
 /// visit budget alone does not bound bytes there: a page whose
@@ -961,6 +977,141 @@ fn rename_field_root(target: &mut Document, field: Object, new_name: &str) -> Ob
     }
 }
 
+/// Canonical byte key for an object graph in `doc`, with every
+/// reference replaced by the canonical key of its target's content
+/// (P3 /DR dedup): two objects copied from different inputs have
+/// different object ids but identical content iff their keys match.
+/// Dictionary entries are sorted by key; streams contribute their
+/// dictionary and coded content; reference cycles contribute a
+/// fixed marker. Depth is capped like other object walks here.
+///
+/// The walk is BUDGETED (see [`MAX_CANONICAL_KEY_VISITS`] /
+/// [`MAX_CANONICAL_KEY_BYTES`]): every visit is charged, and every
+/// stream's coded bytes are charged before being copied into the
+/// key, so a doubling DAG of shared references cannot re-expand
+/// exponentially or multiply stream bytes without bound. On
+/// exhaustion this returns `None`; the caller must then treat the
+/// entries as not equal (conflict/rename path), never as equal.
+fn canonical_object_key(doc: &Document, obj: &Object) -> Option<Vec<u8>> {
+    /// Returns `false` once either budget is exhausted; callers abort
+    /// the whole walk immediately so the remaining work is never done.
+    fn write_key(
+        doc: &Document,
+        obj: &Object,
+        out: &mut Vec<u8>,
+        active: &mut HashSet<ObjectId>,
+        depth: usize,
+        visits_left: &mut usize,
+    ) -> bool {
+        if *visits_left == 0 {
+            return false;
+        }
+        *visits_left -= 1;
+        if depth > MAX_OBJECT_DEPTH {
+            out.extend_from_slice(b"<deep>");
+            return true;
+        }
+        // Keys, markers and debug renderings grow `out` too: a walk
+        // that appends a lot through many small objects is still
+        // bounded by the byte budget, checked on every visit.
+        if out.len() > MAX_CANONICAL_KEY_BYTES {
+            return false;
+        }
+        match obj {
+            Object::Reference(id) => {
+                if !active.insert(*id) {
+                    out.extend_from_slice(b"<cycle>");
+                    return true;
+                }
+                let ok = match doc.get_object(*id) {
+                    Ok(inner) => {
+                        let inner = inner.clone();
+                        write_key(doc, &inner, out, active, depth + 1, visits_left)
+                    }
+                    Err(_) => {
+                        out.extend_from_slice(b"<dangling>");
+                        true
+                    }
+                };
+                active.remove(id);
+                ok
+            }
+            Object::Dictionary(dict) => {
+                let mut entries: Vec<(&Vec<u8>, &Object)> = dict.iter().collect();
+                entries.sort_by(|a, b| a.0.cmp(b.0));
+                out.extend_from_slice(b"<<");
+                for (key, value) in entries {
+                    out.extend_from_slice(format!("{}:", key.len()).as_bytes());
+                    out.extend_from_slice(key);
+                    if !write_key(doc, value, out, active, depth + 1, visits_left) {
+                        return false;
+                    }
+                }
+                out.extend_from_slice(b">>");
+                true
+            }
+            Object::Stream(stream) => {
+                if !write_key(
+                    doc,
+                    &Object::Dictionary(stream.dict.clone()),
+                    out,
+                    active,
+                    depth + 1,
+                    visits_left,
+                ) {
+                    return false;
+                }
+                // Charge the coded bytes BEFORE copying them in: a
+                // DAG-shared stream visited repeatedly must count
+                // once per visit against the byte budget, not just
+                // once per distinct object.
+                if stream.content.len() > MAX_CANONICAL_KEY_BYTES.saturating_sub(out.len()) {
+                    return false;
+                }
+                out.extend_from_slice(format!("stream{}:", stream.content.len()).as_bytes());
+                out.extend_from_slice(&stream.content);
+                true
+            }
+            Object::Array(items) => {
+                out.push(b'[');
+                for item in items {
+                    if !write_key(doc, item, out, active, depth + 1, visits_left) {
+                        return false;
+                    }
+                }
+                out.push(b']');
+                true
+            }
+            other => {
+                let rendered = format!("{other:?}");
+                if rendered.len() > MAX_CANONICAL_KEY_BYTES.saturating_sub(out.len()) {
+                    return false;
+                }
+                out.extend_from_slice(rendered.as_bytes());
+                true
+            }
+        }
+    }
+    let mut out = Vec::new();
+    let mut visits_left = MAX_CANONICAL_KEY_VISITS;
+    if write_key(doc, obj, &mut out, &mut HashSet::new(), 0, &mut visits_left) {
+        Some(out)
+    } else {
+        None
+    }
+}
+
+/// Whether two `/DR` entries have identical canonical content.
+/// Budget exhaustion on either side is NOT equality: the entries
+/// fall through to the conflict (rename) path so neither resource
+/// is dropped, at the cost of one duplicate entry.
+fn canonical_objects_equal(doc: &Document, a: &Object, b: &Object) -> bool {
+    match (canonical_object_key(doc, a), canonical_object_key(doc, b)) {
+        (Some(key_a), Some(key_b)) => key_a == key_b,
+        _ => false,
+    }
+}
+
 /// Union one input's `/DR` dictionary into the accumulated merge (N9):
 /// entries absent so far are taken whole; when both sides hold a
 /// dictionary for a category (`/Font`, `/Encoding`, ...), the
@@ -993,6 +1144,12 @@ fn merge_dr_dict(target: &Document, entry: &mut Dictionary, dr_dict: &Dictionary
                         }
                         Ok(current) if &current == sub_value => {
                             // Identical entry already present.
+                        }
+                        Ok(current) if canonical_objects_equal(target, &current, sub_value) => {
+                            // Identical CONTENT under a different
+                            // renumbered reference (P3): reuse the
+                            // existing key instead of duplicating the
+                            // entry as `key_2`, `key_3`, ...
                         }
                         Ok(_) => {
                             // Conflicting later entry: keep it under
@@ -1851,7 +2008,29 @@ fn apply_predictor_limited(
         .and_then(Object::as_i64)
         .unwrap_or(8)
         .max(8) as usize;
-    lopdf::filters::png::decode_frame(data.as_slice(), colors * bits / 8, columns)
+    // P3: `decode_frame` sizes two row buffers from
+    // `colors * bits / 8 * columns` BEFORE reading any data, outside
+    // the caller's byte budget. Reject a predicted row larger than
+    // the data actually available (each PNG row also carries a
+    // filter byte), with checked arithmetic so hostile /Columns
+    // values cannot overflow usize into a small allocation.
+    let bytes_per_pixel = (colors.checked_mul(bits).ok_or_else(|| {
+        LimitedDecodeFailure::Error(lopdf::Error::Syntax(
+            "predictor row size overflow in stream decode parameters".to_string(),
+        ))
+    })?) / 8;
+    let row_bytes = bytes_per_pixel.checked_mul(columns).ok_or_else(|| {
+        LimitedDecodeFailure::Error(lopdf::Error::Syntax(
+            "predictor row size overflow in stream decode parameters".to_string(),
+        ))
+    })?;
+    if row_bytes > data.len() {
+        return Err(LimitedDecodeFailure::Error(lopdf::Error::Syntax(format!(
+            "predictor row size ({row_bytes} bytes) exceeds available stream data ({} bytes)",
+            data.len()
+        ))));
+    }
+    lopdf::filters::png::decode_frame(data.as_slice(), bytes_per_pixel, columns)
         .map_err(|e| LimitedDecodeFailure::Error(lopdf::Error::from(e)))
 }
 
@@ -2003,19 +2182,26 @@ fn decoded_stream_bytes_limited(
 /// Decoded bytes of an indirect stream, cached per object id so a
 /// stream referenced many times is decoded once (N12). A first-time
 /// decode is charged against `remaining` (the shared split-walk byte
-/// budget) and never decodes past it; cache hits are free.
+/// budget) and never decodes past it; cache hits are free. Page
+/// `/Contents` streams pass `charge = false`: their bytes are
+/// charged exactly once, when the joined copy appends them (N12
+/// 0.4.8 — charging both the decode and the join capped real page
+/// content at ~32 MiB of the 64 MiB budget).
 fn cached_decoded_bytes_limited(
     doc: &Document,
     id: ObjectId,
     stream: &lopdf::Stream,
     cache: &mut HashMap<ObjectId, std::sync::Arc<Vec<u8>>>,
     remaining: &mut usize,
+    charge: bool,
 ) -> Result<std::sync::Arc<Vec<u8>>, LimitedDecodeFailure> {
     if let Some(bytes) = cache.get(&id) {
         return Ok(bytes.clone());
     }
     let bytes = decoded_stream_bytes_limited(doc, stream, *remaining)?;
-    *remaining -= bytes.len();
+    if charge {
+        *remaining -= bytes.len();
+    }
     let bytes = std::sync::Arc::new(bytes);
     cache.insert(id, bytes.clone());
     Ok(bytes)
@@ -2194,7 +2380,8 @@ fn enqueue_type3_charprocs(
     font_name: &[u8],
     worklist: &mut Vec<XObjectWork>,
     inline_contexts: &mut u64,
-    queued_fonts: &mut HashSet<(ResourceContextId, ObjectId)>,
+    queued_fonts: &mut HashSet<(ResourceContextId, Vec<u8>)>,
+    visited: &HashSet<(ObjectId, ResourceContextId)>,
 ) {
     let Some(fonts) = context
         .dict
@@ -2219,14 +2406,17 @@ fn enqueue_type3_charprocs(
     if !subtype_is_type3 {
         return;
     }
-    // N12: queue each Type-3 font once per context. Every `Tf`
+    // N12/N13: queue each Type-3 font once per context. Every `Tf`
     // re-resolving the font and re-cloning its CharProcs dict (and one
     // resource dict per glyph) let many `Tf`s × many glyphs grow the
     // worklist without bound before the visited check ever ran.
-    if let Some(fid) = font_id {
-        if !queued_fonts.insert((context.id, fid)) {
-            return;
-        }
+    // Keyed on (context, font NAME): within one context a name
+    // always resolves to the same font object, whether that object
+    // is indirect or a direct dictionary (the 0.4.7 check keyed on
+    // the object id only, so direct Type-3 fonts were never deduped
+    // and every `Tf` queued all glyphs with cloned contexts).
+    if !queued_fonts.insert((context.id, font_name.to_vec())) {
+        return;
     }
     let Ok(charprocs_obj) = font_dict.get(b"CharProcs") else {
         return;
@@ -2266,7 +2456,12 @@ fn enqueue_type3_charprocs(
             Object::Reference(id) => {
                 if let Ok(Object::Stream(stream)) = doc.get_object(*id) {
                     let ctx = child_context(doc, stream, Some(*id), &font_context, inline_contexts);
-                    worklist.push(XObjectWork::Indirect(*id, ctx));
+                    // N13: check visited BEFORE pushing, so a glyph
+                    // already processed in this context is not queued
+                    // (with a cloned context) again.
+                    if !visited.contains(&(*id, ctx.id)) {
+                        worklist.push(XObjectWork::Indirect(*id, ctx));
+                    }
                 }
             }
             Object::Stream(stream) => {
@@ -2278,111 +2473,308 @@ fn enqueue_type3_charprocs(
     }
 }
 
-/// Enqueue the contents of a context's tiling patterns and soft-mask
-/// groups (N5): streams the walk previously never visited, so an
-/// `/XObject` only a removed page draws stayed reachable through a
-/// kept page's pattern (whose own `/Resources` is the shared dict) or
-/// mask group — and, conversely, a pattern with no `/Resources` of
-/// its own that draws a page XObject could have it pruned. Tiling
-/// patterns (PatternType 1 streams) and ExtGState `/SMask` `/G`
-/// group forms execute in their own `/Resources` when present, else
-/// inherit `context` — exactly like nested forms, via
+/// Whether a stream is a tiling pattern (PatternType 1; a missing
+/// `/PatternType` with a `/BBox` is treated as tiling, as before).
+fn stream_is_tiling_pattern(doc: &Document, stream: &lopdf::Stream) -> bool {
+    match stream.dict.get(b"PatternType") {
+        Ok(obj) => matches!(resolve_entry(doc, obj), Object::Integer(1)),
+        Err(_) => stream.dict.get(b"BBox").is_ok(),
+    }
+}
+
+/// Enqueue the tiling pattern `name` of `context` (N5/N11): only a
+/// pattern the content stream actually PAINTS (an `scn`/`SCN`
+/// operand) is walked. The 0.4.7 walk enqueued every listed pattern,
+/// so a resource-less pattern referenced only by a removed page
+/// kept its `/XObject`s alive in the kept page, and an unused
+/// pattern could fail the split (parser panic, byte budget, stream
+/// cap). The pattern executes in its own `/Resources` when present,
+/// else inherits `context` — exactly like nested forms, via
 /// [`child_context`]. Shading patterns carry no content stream and
-/// are not enqueued. Each context is scanned once (`scanned`).
-fn enqueue_pattern_and_smask_contexts(
+/// are not enqueued. Each (context, name) is queued once.
+fn enqueue_named_pattern(
     doc: &Document,
     context: &ResourceContext,
+    name: &[u8],
     worklist: &mut Vec<XObjectWork>,
     inline_contexts: &mut u64,
-    scanned: &mut HashSet<ResourceContextId>,
+    queued: &mut HashSet<(ResourceContextId, Vec<u8>)>,
 ) {
-    if !scanned.insert(context.id) {
+    if !queued.insert((context.id, name.to_vec())) {
         return;
     }
-    // Tiling-pattern streams in /Pattern.
-    if let Some(patterns) = context
+    let Some(patterns) = context
         .dict
         .get(b"Pattern")
         .ok()
         .and_then(|obj| resolve_dict(doc, obj))
-    {
-        for (_, entry) in patterns.iter() {
-            match entry {
-                Object::Reference(id) => {
-                    let Ok(Object::Stream(stream)) = doc.get_object(*id) else {
-                        continue;
-                    };
-                    let tiling = match stream.dict.get(b"PatternType") {
-                        Ok(obj) => {
-                            matches!(resolve_entry(doc, obj), Object::Integer(1))
-                        }
-                        Err(_) => stream.dict.get(b"BBox").is_ok(),
-                    };
-                    if !tiling {
-                        continue;
-                    }
-                    let ctx = child_context(doc, stream, Some(*id), context, inline_contexts);
-                    worklist.push(XObjectWork::Indirect(*id, ctx));
-                }
-                Object::Stream(stream) => {
-                    let tiling = match stream.dict.get(b"PatternType") {
-                        Ok(obj) => {
-                            matches!(resolve_entry(doc, obj), Object::Integer(1))
-                        }
-                        Err(_) => stream.dict.get(b"BBox").is_ok(),
-                    };
-                    if !tiling {
-                        continue;
-                    }
-                    let ctx = child_context(doc, stream, None, context, inline_contexts);
-                    worklist.push(XObjectWork::Inline(stream.clone(), ctx));
-                }
-                _ => {}
+    else {
+        return;
+    };
+    let Ok(entry) = patterns.get(name) else {
+        return;
+    };
+    match entry {
+        Object::Reference(id) => {
+            let Ok(Object::Stream(stream)) = doc.get_object(*id) else {
+                return;
+            };
+            if !stream_is_tiling_pattern(doc, stream) {
+                return;
             }
+            let ctx = child_context(doc, stream, Some(*id), context, inline_contexts);
+            worklist.push(XObjectWork::Indirect(*id, ctx));
         }
+        Object::Stream(stream) => {
+            if !stream_is_tiling_pattern(doc, stream) {
+                return;
+            }
+            let ctx = child_context(doc, stream, None, context, inline_contexts);
+            worklist.push(XObjectWork::Inline(stream.clone(), ctx));
+        }
+        _ => {}
     }
-    // Soft-mask group forms in /ExtGState /SMask /G.
-    if let Some(states) = context
+}
+
+/// Enqueue the soft-mask group of the ExtGState `name` of `context`
+/// (N5/N11): only when a `gs` operator actually SELECTS that state.
+/// Same rationale as [`enqueue_named_pattern`]. The `/SMask` `/G`
+/// group form executes in its own `/Resources` when present, else
+/// inherits `context`. Each (context, name) is queued once.
+fn enqueue_named_smask(
+    doc: &Document,
+    context: &ResourceContext,
+    name: &[u8],
+    worklist: &mut Vec<XObjectWork>,
+    inline_contexts: &mut u64,
+    queued: &mut HashSet<(ResourceContextId, Vec<u8>)>,
+) {
+    if !queued.insert((context.id, name.to_vec())) {
+        return;
+    }
+    let Some(states) = context
         .dict
         .get(b"ExtGState")
         .ok()
         .and_then(|obj| resolve_dict(doc, obj))
-    {
-        for (_, entry) in states.iter() {
-            let Some(gs_dict) = resolve_dict(doc, entry) else {
-                continue;
+    else {
+        return;
+    };
+    let Ok(entry) = states.get(name) else {
+        return;
+    };
+    let Some(gs_dict) = resolve_dict(doc, entry) else {
+        return;
+    };
+    let Ok(smask_obj) = gs_dict.get(b"SMask") else {
+        return;
+    };
+    let smask_obj = smask_obj.clone();
+    if matches!(
+        resolve_entry(doc, &smask_obj),
+        Object::Name(n) if n.as_slice() == b"None"
+    ) {
+        return;
+    }
+    let Some(smask) = resolve_dict(doc, &smask_obj) else {
+        return;
+    };
+    let Ok(group_obj) = smask.get(b"G") else {
+        return;
+    };
+    match group_obj {
+        Object::Reference(id) => {
+            let Ok(Object::Stream(stream)) = doc.get_object(*id) else {
+                return;
             };
-            let Ok(smask_obj) = gs_dict.get(b"SMask") else {
-                continue;
-            };
-            let smask_obj = smask_obj.clone();
-            if matches!(resolve_entry(doc, &smask_obj), Object::Name(n) if n.as_slice() == b"None")
-            {
-                continue;
+            let ctx = child_context(doc, stream, Some(*id), context, inline_contexts);
+            worklist.push(XObjectWork::Indirect(*id, ctx));
+        }
+        Object::Stream(stream) => {
+            let ctx = child_context(doc, stream, None, context, inline_contexts);
+            worklist.push(XObjectWork::Inline(stream.clone(), ctx));
+        }
+        _ => {}
+    }
+}
+
+/// Whether any resource context statically reachable from this page
+/// (the page `/Resources`, annotation appearance streams' own
+/// `/Resources`, pattern streams', soft-mask groups', and Type-3
+/// fonts'/glyphs' own `/Resources`) holds a non-empty `/XObject`
+/// dictionary (N12 skip). Purely a dictionary-graph scan — no
+/// content stream is decoded — so a page with nothing to prune
+/// skips the walk entirely and the walk's typed errors (budget,
+/// parser panic) cannot block its split. Conservative: any
+/// unexpected shape or an exhausted step budget answers `true`
+/// (walk anyway). A non-empty `/XObject` in any reached context
+/// answers `true` immediately, so form streams listed under a
+/// non-empty `/XObject` never need following.
+fn any_reachable_xobjects(doc: &Document, page_id: ObjectId, page_resources: &Dictionary) -> bool {
+    fn push_stream_context(
+        doc: &Document,
+        stream: &lopdf::Stream,
+        stream_id: Option<ObjectId>,
+        work: &mut Vec<(Dictionary, Option<ObjectId>)>,
+    ) {
+        if let Some((dict, _)) = stream_own_resources(doc, stream) {
+            work.push((dict, stream_id));
+        }
+    }
+    fn push_entry_context(
+        doc: &Document,
+        entry: &Object,
+        work: &mut Vec<(Dictionary, Option<ObjectId>)>,
+    ) {
+        match entry {
+            Object::Reference(id) => {
+                if let Ok(Object::Stream(stream)) = doc.get_object(*id) {
+                    let stream = stream.clone();
+                    push_stream_context(doc, &stream, Some(*id), work);
+                }
             }
-            let Some(smask) = resolve_dict(doc, &smask_obj) else {
-                continue;
-            };
-            let Ok(group_obj) = smask.get(b"G") else {
-                continue;
-            };
-            let group_obj = group_obj.clone();
-            match &group_obj {
-                Object::Reference(id) => {
-                    let Ok(Object::Stream(stream)) = doc.get_object(*id) else {
-                        continue;
-                    };
-                    let ctx = child_context(doc, stream, Some(*id), context, inline_contexts);
-                    worklist.push(XObjectWork::Indirect(*id, ctx));
+            Object::Stream(stream) => push_stream_context(doc, stream, None, work),
+            _ => {}
+        }
+    }
+
+    let mut work: Vec<(Dictionary, Option<ObjectId>)> = vec![(page_resources.clone(), None)];
+    // Annotation appearance roots: their own /Resources contexts.
+    let annot_items: Vec<Object> = match doc
+        .get_dictionary(page_id)
+        .and_then(|dict| dict.get(b"Annots"))
+        .ok()
+        .cloned()
+    {
+        Some(Object::Array(items)) => items,
+        Some(Object::Reference(id)) => match doc.get_object(id).cloned() {
+            Ok(Object::Array(items)) => items,
+            Ok(other) => vec![other],
+            Err(_) => Vec::new(),
+        },
+        Some(other) => vec![other],
+        None => Vec::new(),
+    };
+    for item in &annot_items {
+        if let Some(annot) = resolve_dict(doc, item) {
+            if let Ok(ap) = annot.get(b"AP") {
+                let ap = ap.clone();
+                let mut streams: Vec<(Option<ObjectId>, Option<lopdf::Stream>)> = Vec::new();
+                let mut remaining = MAX_XOBJECT_STREAM_VISITS;
+                if collect_ap_streams(doc, &ap, &mut streams, 0, &mut remaining).is_err() {
+                    return true;
                 }
-                Object::Stream(stream) => {
-                    let ctx = child_context(doc, stream, None, context, inline_contexts);
-                    worklist.push(XObjectWork::Inline(stream.clone(), ctx));
+                for (id, inline) in streams {
+                    if let Some(id) = id {
+                        if let Ok(Object::Stream(stream)) = doc.get_object(id) {
+                            let stream = stream.clone();
+                            push_stream_context(doc, &stream, Some(id), &mut work);
+                        }
+                    } else if let Some(stream) = inline {
+                        push_stream_context(doc, &stream, None, &mut work);
+                    }
                 }
-                _ => {}
             }
         }
     }
+
+    let mut seen: HashSet<ObjectId> = HashSet::new();
+    let mut steps = 0usize;
+    while let Some((dict, identity)) = work.pop() {
+        if let Some(id) = identity {
+            if !seen.insert(id) {
+                continue;
+            }
+        }
+        steps += 1;
+        if steps > MAX_XOBJECT_STREAM_VISITS {
+            return true;
+        }
+        if let Some(xobjects) = dict
+            .get(b"XObject")
+            .ok()
+            .and_then(|obj| resolve_dict(doc, obj))
+        {
+            if xobjects.iter().count() > 0 {
+                return true;
+            }
+        }
+        // Tiling-pattern streams: their own /Resources (when present)
+        // is a further reachable context.
+        if let Some(patterns) = dict
+            .get(b"Pattern")
+            .ok()
+            .and_then(|obj| resolve_dict(doc, obj))
+        {
+            for (_, entry) in patterns.iter() {
+                push_entry_context(doc, entry, &mut work);
+            }
+        }
+        // Soft-mask group forms.
+        if let Some(states) = dict
+            .get(b"ExtGState")
+            .ok()
+            .and_then(|obj| resolve_dict(doc, obj))
+        {
+            for (_, entry) in states.iter() {
+                let Some(gs_dict) = resolve_dict(doc, entry) else {
+                    continue;
+                };
+                let Ok(smask_obj) = gs_dict.get(b"SMask") else {
+                    continue;
+                };
+                if matches!(
+                    resolve_entry(doc, smask_obj),
+                    Object::Name(n) if n.as_slice() == b"None"
+                ) {
+                    continue;
+                }
+                let Some(smask) = resolve_dict(doc, smask_obj) else {
+                    continue;
+                };
+                if let Ok(group_obj) = smask.get(b"G") {
+                    let group_obj = group_obj.clone();
+                    push_entry_context(doc, &group_obj, &mut work);
+                }
+            }
+        }
+        // Type-3 fonts: the font's own /Resources and each glyph
+        // procedure's own /Resources.
+        if let Some(fonts) = dict
+            .get(b"Font")
+            .ok()
+            .and_then(|obj| resolve_dict(doc, obj))
+        {
+            for (_, entry) in fonts.iter() {
+                let Some(font_dict) = resolve_dict(doc, entry) else {
+                    continue;
+                };
+                let is_type3 = match font_dict.get(b"Subtype") {
+                    Ok(obj) => {
+                        matches!(resolve_entry(doc, obj), Object::Name(n) if n.as_slice() == b"Type3")
+                    }
+                    Err(_) => false,
+                };
+                if !is_type3 {
+                    continue;
+                }
+                let font_id = entry.as_reference().ok();
+                if let Ok(raw) = font_dict.get(b"Resources") {
+                    if let Some(res_dict) = resolve_dict(doc, raw) {
+                        work.push((res_dict, font_id));
+                    }
+                }
+                if let Ok(charprocs_obj) = font_dict.get(b"CharProcs") {
+                    if let Some(charprocs) = resolve_dict(doc, charprocs_obj) {
+                        for (_, proc_obj) in charprocs.iter() {
+                            push_entry_context(doc, proc_obj, &mut work);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
 }
 
 /// Page `/XObject` names actually drawn by one page **in the page's own
@@ -2407,8 +2799,8 @@ fn enqueue_pattern_and_smask_contexts(
 /// (N15), and budget exhaustion stays a typed budget error (N12).
 /// Page `/Contents` streams are joined with newlines and
 /// parsed once (a token may split across the boundary, N8); tiling
-/// patterns and soft-mask groups in each context's `/Resources` are
-/// visited as contexts too (N5). Indirect
+/// patterns and soft-mask groups are visited only when a
+/// `scn`/`SCN`/`gs` operator paints/selects them (N11). Indirect
 /// streams are queued by id and decoded once via a per-id cache
 /// (N12), Type-3 glyph procedures selected by `Tf` are visited as
 /// streams in the font/page context (N18), and names used in each
@@ -2432,14 +2824,26 @@ fn used_xobject_names(
         owner: None,
         resources_obj: None,
     };
+    // N12 skip: no reachable context has /XObjects to prune, so the
+    // walk (and its typed budget/panic errors) must not run at all.
+    if !any_reachable_xobjects(doc, page_id, page_resources) {
+        return Ok(UsedXObjects {
+            page_names: HashSet::new(),
+            by_context: HashMap::new(),
+            contexts: HashMap::new(),
+            keep_all: HashSet::new(),
+        });
+    }
     let mut inline_contexts: u64 = 0;
     let mut decoded_cache: HashMap<ObjectId, std::sync::Arc<Vec<u8>>> = HashMap::new();
     let mut worklist: Vec<XObjectWork> = Vec::new();
     // One shared byte budget for the whole walk (N12).
     let mut byte_remaining: usize = MAX_SPLIT_WALK_BYTES;
     let mut keep_all: HashSet<ResourceContextId> = HashSet::new();
-    let mut queued_fonts: HashSet<(ResourceContextId, ObjectId)> = HashSet::new();
-    let mut scanned_subcontexts: HashSet<ResourceContextId> = HashSet::new();
+    let mut queued_fonts: HashSet<(ResourceContextId, Vec<u8>)> = HashSet::new();
+    let mut queued_patterns: HashSet<(ResourceContextId, Vec<u8>)> = HashSet::new();
+    let mut queued_smasks: HashSet<(ResourceContextId, Vec<u8>)> = HashSet::new();
+    let mut queued_forms: HashSet<(ObjectId, ResourceContextId)> = HashSet::new();
     // Page content streams (indirect arrays spliced by the bounded
     // expander; an over-budget page reports the typed budget error).
     // The streams are JOINED with newlines and parsed once (N8): a
@@ -2487,6 +2891,9 @@ fn used_xobject_names(
                         &stream,
                         &mut decoded_cache,
                         &mut byte_remaining,
+                        // N12 (0.4.8): page content is charged once,
+                        // at the join below — not again here.
+                        false,
                     ) {
                         Ok(bytes) => bytes,
                         Err(failure @ LimitedDecodeFailure::TooLarge) => {
@@ -2570,15 +2977,10 @@ fn used_xobject_names(
         }
     }
 
-    // Seed pattern/soft-mask contexts from the page resources (N5)
-    // even if the page content itself never processes as work.
-    enqueue_pattern_and_smask_contexts(
-        doc,
-        &page_context,
-        &mut worklist,
-        &mut inline_contexts,
-        &mut scanned_subcontexts,
-    );
+    // Patterns/soft masks are enqueued from `scn`/`SCN`/`gs`
+    // operators as streams are processed (N11) — never by listing
+    // the resource dictionaries, so unpainted entries cannot keep
+    // XObjects alive or fail the split.
 
     let mut used: HashSet<Vec<u8>> = HashSet::new();
     let mut by_context: HashMap<ResourceContextId, HashSet<Vec<u8>>> = HashMap::new();
@@ -2607,6 +3009,7 @@ fn used_xobject_names(
                     &stream,
                     &mut decoded_cache,
                     &mut byte_remaining,
+                    true,
                 ) {
                     Ok(bytes) => bytes,
                     Err(failure @ LimitedDecodeFailure::TooLarge) => {
@@ -2658,16 +3061,6 @@ fn used_xobject_names(
         contexts
             .entry(context.id)
             .or_insert_with(|| context.clone());
-        // Tiling patterns / soft-mask groups of this context (N5):
-        // scanned once per context, including the page context
-        // (seeded before the loop below).
-        enqueue_pattern_and_smask_contexts(
-            doc,
-            &context,
-            &mut worklist,
-            &mut inline_contexts,
-            &mut scanned_subcontexts,
-        );
         let content = match decode_content_guarded(raw.as_slice(), true) {
             Ok(content) => content,
             Err(ContentDecodeFailure::Panic(message)) => {
@@ -2722,6 +3115,46 @@ fn used_xobject_names(
                         &mut worklist,
                         &mut inline_contexts,
                         &mut queued_fonts,
+                        &visited,
+                    );
+                }
+                continue;
+            }
+            // N11: a tiling pattern is painted only when `scn`/`SCN`
+            // names it (any name operand — for uncolored patterns the
+            // name follows the color components).
+            if operation.operator == "scn" || operation.operator == "SCN" {
+                for operand in &operation.operands {
+                    if let Ok(name) = operand.as_name() {
+                        let name = name.to_vec();
+                        enqueue_named_pattern(
+                            doc,
+                            &context,
+                            &name,
+                            &mut worklist,
+                            &mut inline_contexts,
+                            &mut queued_patterns,
+                        );
+                    }
+                }
+                continue;
+            }
+            // N11: a soft mask applies only when `gs` selects the
+            // ExtGState that carries it.
+            if operation.operator == "gs" {
+                if let Some(name) = operation
+                    .operands
+                    .first()
+                    .and_then(|obj| obj.as_name().ok())
+                {
+                    let name = name.to_vec();
+                    enqueue_named_smask(
+                        doc,
+                        &context,
+                        &name,
+                        &mut worklist,
+                        &mut inline_contexts,
+                        &mut queued_smasks,
                     );
                 }
                 continue;
@@ -2779,6 +3212,15 @@ fn used_xobject_names(
                     };
                     let form_context =
                         child_context(doc, &stream, Some(*id), &context, &mut inline_contexts);
+                    // N13: queue each (form, context) once and check
+                    // visited BEFORE pushing — repeated `Do`s of the
+                    // same form previously queued one cloned context
+                    // per operator.
+                    if visited.contains(&(*id, form_context.id))
+                        || !queued_forms.insert((*id, form_context.id))
+                    {
+                        continue;
+                    }
                     worklist.push(XObjectWork::Indirect(*id, form_context));
                 }
                 Object::Stream(form) => {
@@ -7383,8 +7825,10 @@ mod tests {
             leftovers(&stem)
         );
 
-        // Rename failure: output path is an existing directory. The
-        // directory stays, the error is typed, no temp file remains.
+        // Directory target: `resolve_save_target` marks a directory
+        // `direct`, so this fails in `File::create` on the direct
+        // path (it never reaches a rename). Kept for that pinned
+        // behaviour; the rename-failure case below reaches `rename`.
         let dir_out = temp_path("d24dir");
         std::fs::create_dir(&dir_out).expect("create dir out");
         let dir_stem = dir_out
@@ -7405,6 +7849,45 @@ mod tests {
             leftovers(&dir_stem)
         );
         let _ = std::fs::remove_dir(&dir_out);
+
+        // Rename failure that actually reaches `std::fs::rename`:
+        // a trailing slash on a regular-file target makes
+        // `resolve_save_target` take the non-direct path
+        // (`metadata` errors ENOTDIR, so `direct` stays false), the
+        // temp file is fully written, and the rename onto
+        // `target/` then fails ENOTDIR. The original file bytes
+        // must be intact and no temp file may remain.
+        {
+            let target_file = temp_path("d24-ren-target");
+            std::fs::write(&target_file, b"ORIGINAL-RENAME-TARGET").expect("write target");
+            let mut slashed = target_file.as_os_str().to_os_string();
+            slashed.push("/");
+            let slashed_path = PathBuf::from(slashed);
+            let mut doc = Document::load(&src).expect("reload src for rename-failure save");
+            let err = save(&mut doc, &slashed_path)
+                .expect_err("D24: rename onto a trailing-slash file path must fail");
+            assert!(
+                matches!(err, EditError::Write { .. }),
+                "D24: expected Write error from rename, got {err:?}"
+            );
+            assert_eq!(
+                std::fs::read(&target_file).expect("re-read rename target"),
+                b"ORIGINAL-RENAME-TARGET",
+                "D24: failed rename must leave original bytes intact"
+            );
+            let parent = target_file.parent().expect("target parent");
+            let leaked: Vec<String> = std::fs::read_dir(parent)
+                .expect("read target dir")
+                .flatten()
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .filter(|n| n.contains(".tmp-") && n.contains("d24-ren-target"))
+                .collect();
+            assert!(
+                leaked.is_empty(),
+                "D24: temp file leaked after rename failure: {leaked:?}"
+            );
+            let _ = std::fs::remove_file(&target_file);
+        }
         let _ = std::fs::remove_file(&src);
     }
 
@@ -7932,14 +8415,31 @@ mod tests {
     fn split_inline_image_returns_typed_error_n15() {
         // Two pages; keeping page 1 (the crafted one) while removing
         // page 2 drives the XObject scan, which parses page content.
+        // The page carries an /XObject so the walk runs: since the
+        // 0.4.8 N12 skip, a page with no /XObjects anywhere no longer
+        // drives the scan at all (pinned by
+        // `n12_split_page_without_any_xobject_skips_walk`).
         let mut doc = Document::with_version("1.7");
         let font_id = minimal_font(&mut doc);
         let root_id = pages_root(&mut doc);
+        let scan_id = scan_image_stream(&mut doc, b"N15SPLITSCAN");
         let content_id =
             add_stream_object(&mut doc, Dictionary::new(), INLINE_IMAGE_BYTES.to_vec());
         let p1_id = make_page(&mut doc, root_id, Object::Reference(content_id));
         if let Ok(Object::Dictionary(page)) = doc.get_object_mut(p1_id) {
-            page.set("Resources", font_resources(font_id));
+            page.set(
+                "Resources",
+                Object::Dictionary({
+                    let mut fonts = Dictionary::new();
+                    fonts.set("F1", Object::Reference(font_id));
+                    let mut xobjects = Dictionary::new();
+                    xobjects.set("I1", Object::Reference(scan_id));
+                    let mut resources = Dictionary::new();
+                    resources.set("Font", Object::Dictionary(fonts));
+                    resources.set("XObject", Object::Dictionary(xobjects));
+                    resources
+                }),
+            );
         }
         let p2_id = text_page(&mut doc, font_id, root_id, "SecondPage");
         let src = finish_doc(&mut doc, root_id, &[p1_id, p2_id], &[], "n15-split-src");
@@ -8483,11 +8983,14 @@ mod tests {
 
     #[test]
     fn n047a_split_asciihex_page_without_xobject_succeeds() {
-        // N1 repro A: text-only page, no /XObject, content filtered
-        // with /ASCIIHexDecode (lopdf cannot decode it).
+        // N1 repro A: page content filtered with /ASCIIHexDecode
+        // (lopdf cannot decode it). The split must succeed AND keep
+        // the page's /XObjects (§4: assert the kept side, not just
+        // success): the context is keep-all, so /I1 must survive.
         let mut doc = Document::with_version("1.7");
         let font_id = minimal_font(&mut doc);
         let root_id = pages_root(&mut doc);
+        let kept_scan = scan_image_stream(&mut doc, b"KEPTSCAN-N1HEX");
         let plain = b"BT /F1 11 Tf 72 700 Td (HexText) Tj ET\n";
         let mut hex: Vec<u8> = plain
             .iter()
@@ -8499,34 +9002,81 @@ mod tests {
         let content_id = doc.add_object(Object::Stream(lopdf::Stream::new(dict, hex)));
         let p1_id = make_page(&mut doc, root_id, Object::Reference(content_id));
         if let Ok(Object::Dictionary(page)) = doc.get_object_mut(p1_id) {
-            page.set("Resources", font_resources(font_id));
+            page.set(
+                "Resources",
+                Object::Dictionary({
+                    let mut fonts = Dictionary::new();
+                    fonts.set("F1", Object::Reference(font_id));
+                    let mut xobjects = Dictionary::new();
+                    xobjects.set("I1", Object::Reference(kept_scan));
+                    let mut resources = Dictionary::new();
+                    resources.set("Font", Object::Dictionary(fonts));
+                    resources.set("XObject", Object::Dictionary(xobjects));
+                    resources
+                }),
+            );
         }
         let p2_id = text_page(&mut doc, font_id, root_id, "Second");
         let src = finish_doc(&mut doc, root_id, &[p1_id, p2_id], &[], "n047a-hex-src");
+        let src_doc = Document::load(&src).expect("reload source");
+        assert!(
+            graph_contains_marker(&src_doc, b"KEPTSCAN-N1HEX"),
+            "N1A: fixture source must carry the kept scan before split"
+        );
         let out = temp_path("n047a-hex-out");
         let report = split(&src, "1", &out, None)
-            .expect("N1A: split of ASCIIHex page with no XObjects must succeed");
+            .expect("N1A: split of ASCIIHex page must succeed (keep-all context)");
         assert_eq!(report.page_count, 1);
+        let out_doc = Document::load(&out).expect("reload split output");
+        assert!(
+            graph_contains_marker(&out_doc, b"KEPTSCAN-N1HEX"),
+            "N1A: undecodable page context must KEEP its /XObjects, not prune them"
+        );
         let _ = std::fs::remove_file(&src);
         let _ = std::fs::remove_file(&out);
     }
 
     #[test]
     fn n047a_split_dangling_contents_without_xobject_succeeds() {
-        // N1 repro B: dangling /Contents reference, no /XObject.
+        // N1 repro B: dangling /Contents reference. The split must
+        // succeed AND keep the page's /XObjects (§4 kept-side pin):
+        // the dangling reference makes the page context keep-all.
         let mut doc = Document::with_version("1.7");
         let font_id = minimal_font(&mut doc);
         let root_id = pages_root(&mut doc);
+        let kept_scan = scan_image_stream(&mut doc, b"KEPTSCAN-N1DANGLE");
         let p1_id = make_page(&mut doc, root_id, Object::Reference((9999, 0)));
         if let Ok(Object::Dictionary(page)) = doc.get_object_mut(p1_id) {
-            page.set("Resources", font_resources(font_id));
+            page.set(
+                "Resources",
+                Object::Dictionary({
+                    let mut fonts = Dictionary::new();
+                    fonts.set("F1", Object::Reference(font_id));
+                    let mut xobjects = Dictionary::new();
+                    xobjects.set("I1", Object::Reference(kept_scan));
+                    let mut resources = Dictionary::new();
+                    resources.set("Font", Object::Dictionary(fonts));
+                    resources.set("XObject", Object::Dictionary(xobjects));
+                    resources
+                }),
+            );
         }
         let p2_id = text_page(&mut doc, font_id, root_id, "Second");
         let src = finish_doc(&mut doc, root_id, &[p1_id, p2_id], &[], "n047a-dangle-src");
+        let src_doc = Document::load(&src).expect("reload source");
+        assert!(
+            graph_contains_marker(&src_doc, b"KEPTSCAN-N1DANGLE"),
+            "N1B: fixture source must carry the kept scan before split"
+        );
         let out = temp_path("n047a-dangle-out");
         let report = split(&src, "1", &out, None)
-            .expect("N1B: split with dangling /Contents and no XObjects must succeed");
+            .expect("N1B: split with dangling /Contents must succeed (keep-all page)");
         assert_eq!(report.page_count, 1);
+        let out_doc = Document::load(&out).expect("reload split output");
+        assert!(
+            graph_contains_marker(&out_doc, b"KEPTSCAN-N1DANGLE"),
+            "N1B: dangling-/Contents page must KEEP its /XObjects, not prune them"
+        );
         let _ = std::fs::remove_file(&src);
         let _ = std::fs::remove_file(&out);
     }
@@ -8590,16 +9140,41 @@ mod tests {
 
     #[test]
     fn n047a_split_glyph_ei_at_eof_succeeds_and_keeps_glyph_xobject() {
-        // N1 repro C: glyph stream ends in EI with no trailing
-        // whitespace. Split must not fail; the glyph's XObject kept.
-        let glyph = b"q /GlyphImg Do Q BI /W 1 /H 1 /CS /G /BPC 8 ID x EI";
+        // N1 repro C (repaired per 0.4.8 review §4): the reported
+        // bug needs a FILTERED inline image. lopdf's skip-to-EI
+        // recovery requires whitespace after `EI`, so a filtered
+        // glyph stream ending exactly at `EI` (EOF, no trailing
+        // whitespace) only parses through the newline-retry path in
+        // `used_xobject_names`. The unfiltered `/CS /G` fixture this
+        // replaces was vacuous (lopdf accepts it without the retry).
+        // Non-vacuity: if the retry is removed the glyph context
+        // becomes keep-all and the REMOVED page's scan survives in
+        // the shared resources — asserting it is pruned distinguishes
+        // a real retry parse from the keep-all fallback.
+        let glyph =
+            b"q /GlyphImg Do Q BI /W 1 /H 1 /CS /DeviceGray /BPC 8 /F /FlateDecode ID zz EI";
+        assert!(
+            glyph.ends_with(b"EI") && !glyph.ends_with(b"EI\n"),
+            "N1C: fixture must end exactly at EI with no trailing whitespace"
+        );
         let src = n047a_type3_doc(glyph, "n047a-glyphc-src");
+        let src_doc = Document::load(&src).expect("reload source");
+        assert!(
+            graph_contains_marker(&src_doc, b"GLYPHSCAN-047A")
+                && graph_contains_marker(&src_doc, b"REMOVEDSCAN-047A"),
+            "N1C: fixture source must carry both scans before split"
+        );
         let out = temp_path("n047a-glyphc-out");
         split(&src, "1", &out, None).expect("N1C: split must succeed despite EI-at-EOF glyph");
         let out_doc = Document::load(&out).expect("reload");
         assert!(
             graph_contains_marker(&out_doc, b"GLYPHSCAN-047A"),
             "N1C: glyph-drawn XObject must survive"
+        );
+        assert!(
+            !graph_contains_marker(&out_doc, b"REMOVEDSCAN-047A"),
+            "N1C: removed page's scan must be pruned — proves the newline-retry \
+             parse succeeded (keep-all would have kept it)"
         );
         let _ = std::fs::remove_file(&src);
         let _ = std::fs::remove_file(&out);
@@ -8820,7 +9395,11 @@ mod tests {
     fn n047a_split_byte_budget_returns_typed_error() {
         // N12: joined page content over the shared byte budget must
         // return the typed ContentExpansionTooLarge (non-consecutive
-        // repeats of an incompressible 1 MiB stream).
+        // repeats of an incompressible 1 MiB stream). Path exercised
+        // since the 0.4.8 fix: page-content decodes are admitted from
+        // the per-id cache WITHOUT a decode charge, and each joined
+        // copy is charged once — this fixture exceeds the budget on
+        // the JOINED charge (~70 MiB appended), not on a decode.
         let mut doc = Document::with_version("1.7");
         let font_id = minimal_font(&mut doc);
         let root_id = pages_root(&mut doc);
@@ -9157,15 +9736,9 @@ mod tests {
         }
     }
 
-    #[test]
-    fn n047a_merge_dr_conflicting_font_renamed_not_dropped() {
-        // N14 /DR: a later input's different /Helv font must not be
-        // silently dropped — it is kept under a fresh key.
-        let a = n9_form_pdf("n047a-dra", "formA", "Alpha", "VA", &["Helv"], &[], false);
-        let b = n9_form_pdf("n047a-drb", "formB", "Beta", "VB", &["Helv"], &[], false);
-        let out = temp_path("n047a-dr-out");
-        merge(&[a.clone(), b.clone()], &out, false).expect("N14: merge DR");
-        let doc = Document::load(&out).expect("reload merged");
+    /// (key, /BaseFont) pairs of the merged `/DR /Font`, sorted by key.
+    fn merged_dr_fonts(out: &Path) -> Vec<(String, String)> {
+        let doc = Document::load(out).expect("reload merged");
         let catalog = doc.catalog().expect("catalog");
         let acro_id = catalog
             .get(b"AcroForm")
@@ -9177,24 +9750,552 @@ mod tests {
         let dr = match acro.get(b"DR").expect("DR") {
             Object::Dictionary(d) => d.clone(),
             Object::Reference(id) => doc.get_dictionary(*id).expect("DR dict").clone(),
-            other => panic!("N14: DR must be a dict, got {other:?}"),
+            other => panic!("DR must be a dict, got {other:?}"),
         };
         let fonts = match dr.get(b"Font").expect("DR /Font") {
             Object::Dictionary(d) => d.clone(),
             Object::Reference(id) => doc.get_dictionary(*id).expect("Font dict").clone(),
-            other => panic!("N14: DR /Font must be a dict, got {other:?}"),
+            other => panic!("DR /Font must be a dict, got {other:?}"),
         };
-        assert!(fonts.get(b"Helv").is_ok(), "N14: first Helv stays");
-        assert!(
-            fonts.get(b"Helv_2").is_ok(),
-            "N14: later conflicting Helv must be kept renamed, keys: {:?}",
-            fonts
-                .iter()
-                .map(|(k, _)| String::from_utf8_lossy(k).into_owned())
-                .collect::<Vec<_>>()
+        let mut pairs: Vec<(String, String)> = fonts
+            .iter()
+            .map(|(k, v)| {
+                let font_dict = match v {
+                    Object::Dictionary(d) => d.clone(),
+                    Object::Reference(id) => doc.get_dictionary(*id).expect("font dict").clone(),
+                    other => panic!("DR font must be a dict, got {other:?}"),
+                };
+                let base = match font_dict.get(b"BaseFont") {
+                    Ok(Object::Name(n)) => String::from_utf8_lossy(n).into_owned(),
+                    other => panic!("DR font must carry /BaseFont, got {other:?}"),
+                };
+                (String::from_utf8_lossy(k).into_owned(), base)
+            })
+            .collect();
+        pairs.sort();
+        pairs
+    }
+
+    /// An `n9_form_pdf` whose /DR /Helv font is rewritten to `base_font`
+    /// (a genuinely different font under the same /DR key).
+    fn n9_form_pdf_with_dr_font(tag: &str, base_font: &str) -> PathBuf {
+        let src = n9_form_pdf(
+            tag,
+            &format!("form-{tag}"),
+            "Child",
+            "V",
+            &["Helv"],
+            &[],
+            false,
+        );
+        let mut doc = Document::load(&src).expect("load DR variant source");
+        let catalog_id = doc
+            .trailer
+            .get(b"Root")
+            .expect("Root")
+            .as_reference()
+            .expect("catalog ref");
+        let acro_id = doc
+            .get_dictionary(catalog_id)
+            .expect("catalog")
+            .get(b"AcroForm")
+            .expect("AcroForm")
+            .clone()
+            .as_reference()
+            .expect("acro ref");
+        let dr_dict = resolve_dict(
+            &doc,
+            doc.get_dictionary(acro_id)
+                .expect("acro")
+                .get(b"DR")
+                .expect("DR"),
+        )
+        .expect("DR dict");
+        let helv_obj = resolve_dict(&doc, dr_dict.get(b"Font").expect("DR /Font"))
+            .expect("DR fonts")
+            .get(b"Helv")
+            .expect("Helv")
+            .clone();
+        let helv_id = helv_obj.as_reference().expect("Helv ref");
+        doc.get_dictionary_mut(helv_id)
+            .expect("Helv dict")
+            .set("BaseFont", Object::Name(base_font.as_bytes().to_vec()));
+        save(&mut doc, &src).expect("save DR variant source");
+        src
+    }
+
+    #[test]
+    fn n047a_merge_dr_conflicting_font_renamed_not_dropped() {
+        // N14 /DR: a later input's DIFFERENT /Helv font (Times-Roman,
+        // not the same fixture helper output) must not be silently
+        // dropped — it is kept under a fresh key, and the two entries
+        // must genuinely differ.
+        let a = n9_form_pdf_with_dr_font("n047a-dra", "Helvetica");
+        let b = n9_form_pdf_with_dr_font("n047a-drbx", "Times-Roman");
+        let out = temp_path("n047a-dr-out");
+        merge(&[a.clone(), b.clone()], &out, false).expect("N14: merge DR conflict");
+        let fonts = merged_dr_fonts(&out);
+        assert_eq!(
+            fonts,
+            vec![
+                ("Helv".to_string(), "Helvetica".to_string()),
+                ("Helv_2".to_string(), "Times-Roman".to_string()),
+            ],
+            "N14: conflicting later Helv must be kept renamed with its own font"
         );
         for p in [&a, &b, &out] {
             let _ = std::fs::remove_file(p);
+        }
+    }
+
+    #[test]
+    fn n048a_merge_dr_identical_font_reused_not_duplicated() {
+        // 0.4.8 /DR dedup: two inputs whose /Helv fonts are identical
+        // (same pre-renumbering content) must reuse ONE key — the
+        // post-renumbering reference comparison made them look
+        // different and produced Helv_2/Helv_3 duplicates.
+        let a = n9_form_pdf_with_dr_font("n048a-dra", "Helvetica");
+        let b = n9_form_pdf_with_dr_font("n048a-drb", "Helvetica");
+        let out = temp_path("n048a-dr-out");
+        merge(&[a.clone(), b.clone()], &out, false).expect("merge identical DR fonts");
+        let fonts = merged_dr_fonts(&out);
+        assert_eq!(
+            fonts,
+            vec![("Helv".to_string(), "Helvetica".to_string())],
+            "identical /DR fonts must be reused under one key, got {fonts:?}"
+        );
+        for p in [&a, &b, &out] {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+
+    /// The object id of the `/DR /Font /Helv` entry in `doc`.
+    fn loaded_dr_helv_ref(doc: &Document) -> ObjectId {
+        let catalog_id = doc
+            .trailer
+            .get(b"Root")
+            .expect("Root")
+            .as_reference()
+            .expect("catalog ref");
+        let acro_id = doc
+            .get_dictionary(catalog_id)
+            .expect("catalog")
+            .get(b"AcroForm")
+            .expect("AcroForm")
+            .clone()
+            .as_reference()
+            .expect("acro ref");
+        let dr_dict = resolve_dict(
+            doc,
+            doc.get_dictionary(acro_id)
+                .expect("acro")
+                .get(b"DR")
+                .expect("DR"),
+        )
+        .expect("DR dict");
+        resolve_dict(doc, dr_dict.get(b"Font").expect("DR /Font"))
+            .expect("DR fonts")
+            .get(b"Helv")
+            .expect("Helv")
+            .clone()
+            .as_reference()
+            .expect("Helv ref")
+    }
+
+    /// An `n9_form_pdf` whose /DR /Helv font carries a doubling-DAG
+    /// `/DAG` entry: each level is a dictionary referencing the
+    /// previous level TWICE, so naive re-expansion of the chain
+    /// costs ~2^levels visits for `levels` source objects.
+    fn n9_form_pdf_with_dr_dag_font(tag: &str, levels: usize) -> PathBuf {
+        let src = n9_form_pdf(
+            tag,
+            &format!("form-{tag}"),
+            "Child",
+            "V",
+            &["Helv"],
+            &[],
+            false,
+        );
+        let mut doc = Document::load(&src).expect("load DAG DR variant source");
+        let mut leaf = Dictionary::new();
+        leaf.set("Leaf", Object::Integer(1));
+        let mut prev = doc.add_object(Object::Dictionary(leaf));
+        for _ in 0..levels {
+            let mut node = Dictionary::new();
+            node.set("A", Object::Reference(prev));
+            node.set("B", Object::Reference(prev));
+            prev = doc.add_object(Object::Dictionary(node));
+        }
+        let helv_id = loaded_dr_helv_ref(&doc);
+        doc.get_dictionary_mut(helv_id)
+            .expect("Helv dict")
+            .set("DAG", Object::Reference(prev));
+        save(&mut doc, &src).expect("save DAG DR variant source");
+        src
+    }
+
+    #[test]
+    fn n048a_r2_merge_dr_doubling_dag_font_is_bounded_and_renamed() {
+        // Round-2 blocker: a crafted /DR font whose object graph
+        // doubles per level made `canonical_object_key` re-expand
+        // exponentially (~156 ms already at level 19, growing 2x per
+        // level). The budgeted walk must cut it off: canonical key
+        // is `None`, the entries read as not-equal, and merge takes
+        // the conflict path — both fonts kept, later one renamed —
+        // instead of hanging or dropping an entry. Pre-fix this
+        // fixture deduped to a single Helv (and took exponential
+        // time in the comparison).
+        let a = n9_form_pdf_with_dr_dag_font("n048a-r2-daga", 19);
+        let doc = Document::load(&a).expect("reload DAG fixture");
+        let helv = loaded_dr_helv_ref(&doc);
+        assert!(
+            canonical_object_key(&doc, &Object::Reference(helv)).is_none(),
+            "level-19 doubling DAG must exhaust the canonical visit budget"
+        );
+        drop(doc);
+        let b = n9_form_pdf_with_dr_dag_font("n048a-r2-dagb", 19);
+        let out = temp_path("n048a-r2-dr-out");
+        merge(&[a.clone(), b.clone()], &out, false).expect("merge doubling-DAG DR fonts");
+        let fonts = merged_dr_fonts(&out);
+        assert_eq!(
+            fonts,
+            vec![
+                ("Helv".to_string(), "Helvetica".to_string()),
+                ("Helv_2".to_string(), "Helvetica".to_string()),
+            ],
+            "over-budget /DR fonts must fall back to rename, keeping both, got {fonts:?}"
+        );
+        for p in [&a, &b, &out] {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+
+    #[test]
+    fn n048a_r2_canonical_stream_bytes_are_charged_per_visit() {
+        // The byte budget, not the visit budget, must bound a DAG
+        // whose shared LEAF is a large stream: 12 doubling levels
+        // revisit the leaf 4096 times (~16k visits, far under the
+        // visit cap) but would copy 4096 x 64 KiB into the key
+        // without a per-visit stream-byte charge.
+        let mut doc = Document::with_version("1.7");
+        let leaf = doc.add_object(Object::Stream(lopdf::Stream::new(
+            Dictionary::new(),
+            vec![b'x'; 64 * 1024],
+        )));
+        assert!(
+            canonical_object_key(&doc, &Object::Reference(leaf)).is_some(),
+            "a single 64 KiB stream must be within the canonical byte budget"
+        );
+        let mut prev = leaf;
+        for _ in 0..12 {
+            let mut node = Dictionary::new();
+            node.set("A", Object::Reference(prev));
+            node.set("B", Object::Reference(prev));
+            prev = doc.add_object(Object::Dictionary(node));
+        }
+        assert!(
+            canonical_object_key(&doc, &Object::Reference(prev)).is_none(),
+            "repeated stream bytes in a doubling DAG must exhaust the byte budget"
+        );
+    }
+
+    // ---- 0.4.8 fix A repro tests (opus-review §3 N11/N12/N13, P3) ----
+
+    #[test]
+    fn n11_split_unused_pattern_and_softmask_are_not_walked() {
+        // N11: shared /Resources lists patterns /P2 (resource-less,
+        // draws /Scan2, referenced only by removed page 2) and an
+        // unused soft mask /GS2 (group draws /Scan2), plus an unused
+        // pattern /P3 whose content panics lopdf's parser. Splitting
+        // page 1 (which paints only /P1 and /GS1) must prune /Scan2
+        // and must not fail on /P3: unpainted patterns/masks are not
+        // walked as if drawn.
+        let mut doc = Document::with_version("1.7");
+        let font_id = minimal_font(&mut doc);
+        let root_id = pages_root(&mut doc);
+        let kept_scan = scan_image_stream(&mut doc, b"KEPTSCAN-N11");
+        let removed_scan = scan_image_stream(&mut doc, b"REMOVEDSCAN-N11");
+        let tiling = |doc: &mut Document, content: &[u8]| -> ObjectId {
+            let mut d = Dictionary::new();
+            d.set("Type", Object::Name(b"Pattern".to_vec()));
+            d.set("PatternType", Object::Integer(1));
+            d.set("PaintType", Object::Integer(1));
+            d.set("TilingType", Object::Integer(1));
+            d.set("BBox", mediabox(10, 10));
+            d.set("XStep", Object::Integer(10));
+            d.set("YStep", Object::Integer(10));
+            doc.add_object(Object::Stream(lopdf::Stream::new(d, content.to_vec())))
+        };
+        let pat1 = tiling(&mut doc, b"q /Scan1 Do Q\n");
+        let pat2 = tiling(&mut doc, b"q /Scan2 Do Q\n");
+        // Panic bytes (missing /CS unwraps in lopdf inline-image
+        // parsing): walked pre-fix, ignored post-fix.
+        let pat3 = tiling(&mut doc, b"q BI /W 1 /H 1 /BPC 8 ID x EI Q\n");
+        let group = |doc: &mut Document, content: &[u8]| -> ObjectId {
+            let mut d = Dictionary::new();
+            d.set("Type", Object::Name(b"XObject".to_vec()));
+            d.set("Subtype", Object::Name(b"Form".to_vec()));
+            d.set("BBox", mediabox(100, 100));
+            doc.add_object(Object::Stream(lopdf::Stream::new(d, content.to_vec())))
+        };
+        let group1 = group(&mut doc, b"q /Scan1 Do Q\n");
+        let group2 = group(&mut doc, b"q /Scan2 Do Q\n");
+        let gs = |doc: &mut Document, g: ObjectId| -> ObjectId {
+            let mut smask = Dictionary::new();
+            smask.set("S", Object::Name(b"Alpha".to_vec()));
+            smask.set("G", Object::Reference(g));
+            let mut d = Dictionary::new();
+            d.set("Type", Object::Name(b"ExtGState".to_vec()));
+            d.set("SMask", Object::Dictionary(smask));
+            doc.add_object(Object::Dictionary(d))
+        };
+        let gs1 = gs(&mut doc, group1);
+        let gs2 = gs(&mut doc, group2);
+        let shared_id = {
+            let mut fonts = Dictionary::new();
+            fonts.set("F1", Object::Reference(font_id));
+            let mut xobjects = Dictionary::new();
+            xobjects.set("Scan1", Object::Reference(kept_scan));
+            xobjects.set("Scan2", Object::Reference(removed_scan));
+            let mut patterns = Dictionary::new();
+            patterns.set("P1", Object::Reference(pat1));
+            patterns.set("P2", Object::Reference(pat2));
+            patterns.set("P3", Object::Reference(pat3));
+            let mut states = Dictionary::new();
+            states.set("GS1", Object::Reference(gs1));
+            states.set("GS2", Object::Reference(gs2));
+            let mut shared = Dictionary::new();
+            shared.set("Font", Object::Dictionary(fonts));
+            shared.set("XObject", Object::Dictionary(xobjects));
+            shared.set("Pattern", Object::Dictionary(patterns));
+            shared.set("ExtGState", Object::Dictionary(states));
+            doc.add_object(Object::Dictionary(shared))
+        };
+        let make = |doc: &mut Document, content: &[u8]| -> ObjectId {
+            let content_id = add_stream_object(doc, Dictionary::new(), content.to_vec());
+            let mut page = Dictionary::new();
+            page.set("Type", Object::Name(b"Page".to_vec()));
+            page.set("Parent", Object::Reference(root_id));
+            page.set("MediaBox", mediabox(612, 792));
+            page.set("Contents", Object::Reference(content_id));
+            page.set("Resources", Object::Reference(shared_id));
+            doc.add_object(Object::Dictionary(page))
+        };
+        let p1 = make(&mut doc, b"/Pattern cs /P1 scn /GS1 gs 0 0 20 20 re f\n");
+        let p2 = make(&mut doc, b"q /Scan2 Do Q\n");
+        let src = finish_doc(&mut doc, root_id, &[p1, p2], &[], "n11-src");
+        let src_doc = Document::load(&src).expect("reload source");
+        assert!(
+            graph_contains_marker(&src_doc, b"KEPTSCAN-N11")
+                && graph_contains_marker(&src_doc, b"REMOVEDSCAN-N11"),
+            "N11: fixture source must carry both scans before split"
+        );
+        let out = temp_path("n11-out");
+        split(&src, "1", &out, None)
+            .expect("N11: split must not fail on the unused panic pattern /P3");
+        let out_doc = Document::load(&out).expect("reload split output");
+        assert!(
+            graph_contains_marker(&out_doc, b"KEPTSCAN-N11"),
+            "N11: scans drawn by the PAINTED pattern /P1 and mask /GS1 must survive"
+        );
+        assert!(
+            !graph_contains_marker(&out_doc, b"REMOVEDSCAN-N11"),
+            "N11: /Scan2 (only unused /P2, /GS2 and the removed page draw it) must be pruned"
+        );
+        let _ = std::fs::remove_file(&src);
+        let _ = std::fs::remove_file(&out);
+    }
+
+    #[test]
+    fn n12_split_page_content_over_32mib_succeeds() {
+        // N12: a ~40 MiB (decompressed) page content stream must
+        // split: the decode and the joined copy must not both charge
+        // the 64 MiB walk budget (real cap was ~32 MiB).
+        let mut doc = Document::with_version("1.7");
+        let font_id = minimal_font(&mut doc);
+        let root_id = pages_root(&mut doc);
+        let kept_scan = scan_image_stream(&mut doc, b"KEPTSCAN-N12BIG");
+        let removed_scan = scan_image_stream(&mut doc, b"REMOVEDSCAN-N12BIG");
+        let shared_id = shared_xobject_resources(
+            &mut doc,
+            font_id,
+            &[("I1", kept_scan), ("I2", removed_scan)],
+        );
+        let mut content: Vec<u8> = b"q /I1 Do Q\n%".to_vec();
+        content.extend(std::iter::repeat_n(b'A', 40 * 1024 * 1024));
+        content.push(b'\n');
+        assert!(
+            content.len() > MAX_SPLIT_WALK_BYTES / 2 && content.len() < MAX_SPLIT_WALK_BYTES,
+            "N12: fixture decompressed content ({} bytes) must sit between 32 and 64 MiB",
+            content.len()
+        );
+        let content_id = add_stream_object(&mut doc, Dictionary::new(), content);
+        let mut p1 = Dictionary::new();
+        p1.set("Type", Object::Name(b"Page".to_vec()));
+        p1.set("Parent", Object::Reference(root_id));
+        p1.set("MediaBox", mediabox(612, 792));
+        p1.set("Contents", Object::Reference(content_id));
+        p1.set("Resources", Object::Reference(shared_id));
+        let p1_id = doc.add_object(Object::Dictionary(p1));
+        let p2_content = add_stream_object(&mut doc, Dictionary::new(), b"q /I2 Do Q\n".to_vec());
+        let mut p2 = Dictionary::new();
+        p2.set("Type", Object::Name(b"Page".to_vec()));
+        p2.set("Parent", Object::Reference(root_id));
+        p2.set("MediaBox", mediabox(612, 792));
+        p2.set("Contents", Object::Reference(p2_content));
+        p2.set("Resources", Object::Reference(shared_id));
+        let p2_id = doc.add_object(Object::Dictionary(p2));
+        let src = finish_doc(&mut doc, root_id, &[p1_id, p2_id], &[], "n12-big-src");
+        let out = temp_path("n12-big-out");
+        let report = split(&src, "1", &out, None)
+            .expect("N12: ~40 MiB page content must split (single charge, not double)");
+        assert_eq!(report.page_count, 1);
+        let out_doc = Document::load(&out).expect("reload split output");
+        assert!(
+            graph_contains_marker(&out_doc, b"KEPTSCAN-N12BIG"),
+            "N12: drawn scan must survive"
+        );
+        assert!(
+            !graph_contains_marker(&out_doc, b"REMOVEDSCAN-N12BIG"),
+            "N12: removed page's scan must be pruned (walk really ran)"
+        );
+        let _ = std::fs::remove_file(&src);
+        let _ = std::fs::remove_file(&out);
+    }
+
+    #[test]
+    fn n12_split_page_without_any_xobject_skips_walk() {
+        // N12 skip: no reachable context has /XObjects, so the walk
+        // must not run at all — its typed errors (here: lopdf panic
+        // on the crafted inline image in page content) must not
+        // block a split that has nothing to prune.
+        let mut doc = Document::with_version("1.7");
+        let font_id = minimal_font(&mut doc);
+        let root_id = pages_root(&mut doc);
+        let content_id =
+            add_stream_object(&mut doc, Dictionary::new(), INLINE_IMAGE_BYTES.to_vec());
+        let p1_id = make_page(&mut doc, root_id, Object::Reference(content_id));
+        if let Ok(Object::Dictionary(page)) = doc.get_object_mut(p1_id) {
+            page.set("Resources", font_resources(font_id));
+        }
+        let p2_id = text_page(&mut doc, font_id, root_id, "Second");
+        let src = finish_doc(&mut doc, root_id, &[p1_id, p2_id], &[], "n12-nox-src");
+        let out = temp_path("n12-nox-out");
+        let report = split(&src, "1", &out, None)
+            .expect("N12: page with no /XObjects anywhere must split without the walk");
+        assert_eq!(report.page_count, 1);
+        let _ = std::fs::remove_file(&src);
+        let _ = std::fs::remove_file(&out);
+    }
+
+    #[test]
+    fn n13_split_direct_type3_font_queue_once() {
+        // N13: /Font holds the Type-3 font INLINE (no object id), so
+        // the queue-once check must key on the font dictionary's own
+        // content. 20k `Tf` operators × 256 glyphs must not queue
+        // 5.12M cloned contexts. The glyph scan must survive and the
+        // removed page's scan must be pruned.
+        let mut doc = Document::with_version("1.7");
+        let root_id = pages_root(&mut doc);
+        let glyph_scan = scan_image_stream(&mut doc, b"GLYPHSCAN-N13");
+        let removed_scan = scan_image_stream(&mut doc, b"REMOVEDSCAN-N13");
+        let proc_id = doc.add_object(Object::Stream(lopdf::Stream::new(
+            Dictionary::new(),
+            b"q /GlyphImg Do Q\n".to_vec(),
+        )));
+        let mut charprocs = Dictionary::new();
+        for i in 0..256 {
+            charprocs.set(format!("G{i}"), Object::Reference(proc_id));
+        }
+        let mut font = Dictionary::new();
+        font.set("Type", Object::Name(b"Font".to_vec()));
+        font.set("Subtype", Object::Name(b"Type3".to_vec()));
+        font.set("Name", Object::Name(b"T".to_vec()));
+        font.set("FontBBox", mediabox(10, 10));
+        font.set(
+            "FontMatrix",
+            Object::Array(vec![
+                Object::Real(0.001),
+                Object::Integer(0),
+                Object::Integer(0),
+                Object::Real(0.001),
+                Object::Integer(0),
+                Object::Integer(0),
+            ]),
+        );
+        font.set("CharProcs", Object::Dictionary(charprocs));
+        font.set("Encoding", Object::Dictionary(Dictionary::new()));
+        font.set("FirstChar", Object::Integer(0));
+        font.set("LastChar", Object::Integer(255));
+        font.set("Widths", Object::Array(vec![Object::Integer(1000); 256]));
+        let mut fonts = Dictionary::new();
+        fonts.set("T", Object::Dictionary(font));
+        let mut xobjects = Dictionary::new();
+        xobjects.set("GlyphImg", Object::Reference(glyph_scan));
+        xobjects.set("RemovedImg", Object::Reference(removed_scan));
+        let mut shared = Dictionary::new();
+        shared.set("Font", Object::Dictionary(fonts));
+        shared.set("XObject", Object::Dictionary(xobjects));
+        let shared_id = doc.add_object(Object::Dictionary(shared));
+        let mut content: Vec<u8> = Vec::new();
+        for _ in 0..20_000 {
+            content.extend_from_slice(b"BT /T 1 Tf ET\n");
+        }
+        let content_id = add_stream_object(&mut doc, Dictionary::new(), content);
+        let mut p1 = Dictionary::new();
+        p1.set("Type", Object::Name(b"Page".to_vec()));
+        p1.set("Parent", Object::Reference(root_id));
+        p1.set("MediaBox", mediabox(612, 792));
+        p1.set("Contents", Object::Reference(content_id));
+        p1.set("Resources", Object::Reference(shared_id));
+        let p1_id = doc.add_object(Object::Dictionary(p1));
+        let p2_content = add_stream_object(
+            &mut doc,
+            Dictionary::new(),
+            b"q /RemovedImg Do Q\n".to_vec(),
+        );
+        let mut p2 = Dictionary::new();
+        p2.set("Type", Object::Name(b"Page".to_vec()));
+        p2.set("Parent", Object::Reference(root_id));
+        p2.set("MediaBox", mediabox(612, 792));
+        p2.set("Contents", Object::Reference(p2_content));
+        p2.set("Resources", Object::Reference(shared_id));
+        let p2_id = doc.add_object(Object::Dictionary(p2));
+        let src = finish_doc(&mut doc, root_id, &[p1_id, p2_id], &[], "n13-src");
+        let out = temp_path("n13-out");
+        split(&src, "1", &out, None).expect("N13: split with direct Type-3 font");
+        let out_doc = Document::load(&out).expect("reload split output");
+        assert!(
+            graph_contains_marker(&out_doc, b"GLYPHSCAN-N13"),
+            "N13: glyph-drawn scan must survive"
+        );
+        assert!(
+            !graph_contains_marker(&out_doc, b"REMOVEDSCAN-N13"),
+            "N13: removed page's scan must be pruned"
+        );
+        let _ = std::fs::remove_file(&src);
+        let _ = std::fs::remove_file(&out);
+    }
+
+    #[test]
+    fn n048a_predictor_row_larger_than_data_is_rejected() {
+        // P3: /Columns sizes predictor row buffers before any data
+        // is read. A predicted row larger than the available data
+        // must be rejected with the typed predictor error — never
+        // sized into an allocation (and never overflowing usize).
+        for columns in [1_000i64, 1 << 62] {
+            let mut params = Dictionary::new();
+            params.set("Predictor", Object::Integer(12));
+            params.set("Columns", Object::Integer(columns));
+            let err = apply_predictor_limited(vec![0u8; 16], Some(&params))
+                .expect_err("predictor row larger than the data must be rejected");
+            match &err {
+                LimitedDecodeFailure::Error(source) => assert!(
+                    source.to_string().contains("predictor row"),
+                    "Columns={columns}: error must name the predictor row cause, got: {source}"
+                ),
+                other => panic!("Columns={columns}: expected Error failure, got {other:?}"),
+            }
         }
     }
 }
