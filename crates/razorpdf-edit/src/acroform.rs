@@ -28,11 +28,20 @@
 //!   name collision with page resources cannot restyle either side).
 //!   A field with a value but no `/AP` — or with an EMPTY `/AP`
 //!   stream — gets a generated appearance rather than being dropped;
-//!   hidden widgets are never baked. A valued field whose appearance
-//!   still cannot be drawn (degenerate `/Rect`, no page, or a state
-//!   no appearance can be synthesised for) is kept as a live widget
+//!   hidden widgets are never baked. "Empty" includes streams that
+//!   draw nothing (no painting operator: `/Tx BMC EMC`, `q Q`, …);
+//!   `/NeedAppearances true` forces regeneration even of a stale
+//!   drawable appearance. A valued field whose appearance
+//!   still cannot be drawn (degenerate `/Rect`, no page, a state
+//!   no appearance can be synthesised for, a value with no
+//!   WinAnsiEncoding byte, an array/stream `/V`, or a password
+//!   field) is kept as a live widget
 //!   and reported in [`FillFormReport::unflattenable`] instead of
-//!   being silently discarded.
+//!   being silently discarded. Password fields (`/Ff` bit 14) are
+//!   always kept + reported on flatten rather than baked, so a
+//!   stored password is never printed as readable page text. When
+//!   the `/AcroForm` is retained for survivors, `/XFA` and
+//!   `/SigFlags` are dropped and `/CO` is filtered to survivors.
 //!   Multi-line text fields are drawn on one line.
 //! - Signature fields cannot be filled (no signing key material here);
 //!   attempting to fill one is an [`EditError::UnsupportedField`].
@@ -46,7 +55,7 @@ use serde::{Serialize, Serializer};
 use crate::{
     add_page_content, add_page_resource, add_stream_object, decode_pdf_text, encode_pdf_text,
     escape_pdf_literal, fmt_num, get_page_resource, load, rect_from_object, resolve_dict, save,
-    winansi_bytes, EditError, MAX_OBJECT_DEPTH,
+    winansi_byte, winansi_bytes, EditError, MAX_OBJECT_DEPTH,
 };
 
 /// Kind of an AcroForm field, as reported by [`list_fields`].
@@ -129,6 +138,9 @@ struct FieldInfo {
     widgets: Vec<ObjectId>,
     /// Inherited/current `/DA` string, when seen on field or widget.
     da: Option<String>,
+    /// Resolved (inherited) `/Ff` flags; bit 14 (8192) marks a
+    /// password text field (N9).
+    flags: i64,
 }
 
 fn object_text(doc: &Document, obj: &Object) -> Option<String> {
@@ -151,6 +163,72 @@ fn object_text(doc: &Document, obj: &Object) -> Option<String> {
 
 fn dict_get_text(doc: &Document, dict: &Dictionary, key: &[u8]) -> Option<String> {
     dict.get(key).ok().and_then(|obj| object_text(doc, obj))
+}
+
+/// Whether an arbitrary `/V` object carries a value at all (N4):
+/// any non-null, non-empty value counts — including arrays (a
+/// multi-select list's `/V [(A) (B)]`) and streams (rich text),
+/// which [`object_text`] cannot read as a scalar string.
+fn object_has_value(doc: &Document, obj: &Object) -> bool {
+    let resolved;
+    let obj = match obj {
+        Object::Reference(id) => match doc.get_object(*id) {
+            Ok(target) => {
+                resolved = target.clone();
+                &resolved
+            }
+            Err(_) => return false,
+        },
+        other => other,
+    };
+    match obj {
+        Object::Null => false,
+        Object::String(bytes, _) => !bytes.is_empty(),
+        Object::Name(name) => !name.is_empty(),
+        Object::Array(items) => !items.is_empty(),
+        Object::Stream(stream) => !stream.content.is_empty(),
+        Object::Dictionary(dict) => !dict.is_empty(),
+        Object::Boolean(_) | Object::Integer(_) | Object::Real(_) => true,
+        // A reference to a reference (or the unresolved case above
+        // returned early): not a readable value.
+        Object::Reference(_) => false,
+    }
+}
+
+/// Whether the field (or an ancestor) carries any non-empty `/V`
+/// object, scalar or not (N4).
+fn field_has_raw_value(doc: &Document, field_id: ObjectId) -> bool {
+    let mut current = Some(field_id);
+    let mut steps = 0usize;
+    while let Some(id) = current {
+        if steps > MAX_OBJECT_DEPTH {
+            break;
+        }
+        steps += 1;
+        let Ok(dict) = doc.get_dictionary(id) else {
+            break;
+        };
+        if let Ok(obj) = dict.get(b"V") {
+            if object_has_value(doc, obj) {
+                return true;
+            }
+        }
+        current = dict.get(b"Parent").and_then(Object::as_reference).ok();
+    }
+    false
+}
+
+/// The `/Kids` entries of a dictionary, resolving an indirect array
+/// (P3: an indirect `/Kids` otherwise makes a field look widget-less).
+fn dict_kids(doc: &Document, dict: &Dictionary) -> Vec<Object> {
+    match dict.get(b"Kids") {
+        Ok(Object::Array(items)) => items.clone(),
+        Ok(Object::Reference(id)) => match doc.get_object(*id) {
+            Ok(Object::Array(items)) => items.clone(),
+            _ => Vec::new(),
+        },
+        _ => Vec::new(),
+    }
 }
 
 fn dict_get_name(dict: &Dictionary, key: &[u8]) -> Option<Vec<u8>> {
@@ -177,6 +255,8 @@ fn dict_get_i64(doc: &Document, dict: &Dictionary, key: &[u8]) -> Option<i64> {
 /// bit 17 is PushButton.
 const FF_RADIO: i64 = 1 << 15;
 const FF_PUSHBUTTON: i64 = 1 << 16;
+/// `/Ff` bit 14 (1-based): Password text field (N9).
+const FF_PASSWORD: i64 = 1 << 13;
 
 /// Classify a field from its `/FT` name and `/Ff` flags.
 fn classify(ft: Option<&[u8]>, flags: i64) -> FieldType {
@@ -207,15 +287,13 @@ fn widget_ids_of(doc: &Document, field_id: ObjectId, field_dict: &Dictionary) ->
     if dict_get_name(field_dict, b"Subtype").as_deref() == Some(b"Widget".as_slice()) {
         widgets.push(field_id);
     }
-    if let Ok(Object::Array(kids)) = field_dict.get(b"Kids") {
-        for kid in kids {
-            if let Ok(kid_id) = kid.as_reference() {
-                if let Ok(kid_dict) = doc.get_dictionary(kid_id) {
-                    if dict_get_name(kid_dict, b"Subtype").as_deref() == Some(b"Widget".as_slice())
-                        && !widgets.contains(&kid_id)
-                    {
-                        widgets.push(kid_id);
-                    }
+    for kid in dict_kids(doc, field_dict) {
+        if let Ok(kid_id) = kid.as_reference() {
+            if let Ok(kid_dict) = doc.get_dictionary(kid_id) {
+                if dict_get_name(kid_dict, b"Subtype").as_deref() == Some(b"Widget".as_slice())
+                    && !widgets.contains(&kid_id)
+                {
+                    widgets.push(kid_id);
                 }
             }
         }
@@ -300,14 +378,12 @@ fn walk_fields(
 
     let widgets = widget_ids_of(doc, node_id, dict);
     let mut subfields = Vec::new();
-    if let Ok(Object::Array(kids)) = dict.get(b"Kids") {
-        for kid in kids {
-            if let Ok(kid_id) = kid.as_reference() {
-                if widgets.contains(&kid_id) {
-                    continue;
-                }
-                subfields.push(kid_id);
+    for kid in dict_kids(doc, dict) {
+        if let Ok(kid_id) = kid.as_reference() {
+            if widgets.contains(&kid_id) {
+                continue;
             }
+            subfields.push(kid_id);
         }
     }
     if subfields.is_empty() {
@@ -318,6 +394,7 @@ fn walk_fields(
                 field_id: node_id,
                 widgets,
                 da,
+                flags: flags.unwrap_or(0),
             });
         }
         return;
@@ -797,13 +874,20 @@ fn apply_value(
                         desired
                     } else {
                         // Switch THIS field on only when one of its own
-                        // widgets exports the desired value (matched
-                        // case-insensitively, stored in this widget's
-                        // own spelling); a non-matching duplicate
-                        // field in the group goes /Off (N10).
+                        // widgets exports the desired value (exact-case
+                        // match first, then case-insensitive stored in
+                        // this widget's own spelling — exports `a` and
+                        // `A` must not collapse to the first (P3)); a
+                        // non-matching duplicate field in the group
+                        // goes /Off (N10).
                         per_widget_on
                             .iter()
-                            .find(|on| on.eq_ignore_ascii_case(&desired))
+                            .find(|on| *on == &desired)
+                            .or_else(|| {
+                                per_widget_on
+                                    .iter()
+                                    .find(|on| on.eq_ignore_ascii_case(&desired))
+                            })
                             .cloned()
                             .unwrap_or_else(|| "Off".to_string())
                     }
@@ -895,14 +979,59 @@ fn widget_appearance_stream(doc: &Document, widget_id: ObjectId) -> Option<Objec
     }
 }
 
+/// Painting operators in a content stream (N2): text-showing,
+/// path fill/stroke, shading, XObject invocation and inline images.
+/// A stream using none of these draws nothing, however many bytes
+/// it has.
+const PAINTING_OPERATORS: &[&str] = &[
+    "Tj", "TJ", "'", "\"", "Do", "f", "F", "f*", "B", "B*", "b", "b*", "S", "s", "sh", "BI",
+];
+
+/// Whether content-stream bytes invoke any painting operator (N2).
+/// Parsed with lopdf so operator-like bytes inside a string literal
+/// cannot masquerade as painting; on a decode failure, any
+/// non-whitespace byte counts as content (the pre-N2 behaviour).
+fn stream_has_painting_operator(bytes: &[u8]) -> bool {
+    match lopdf::content::Content::decode(bytes) {
+        Ok(content) => content
+            .operations
+            .iter()
+            .any(|op| PAINTING_OPERATORS.contains(&op.operator.as_str())),
+        Err(_) => bytes.iter().any(|b| !b.is_ascii_whitespace()),
+    }
+}
+
+/// Whether the catalog `/AcroForm` asks viewers to regenerate
+/// appearances (`/NeedAppearances true`, N2).
+fn acroform_need_appearances(doc: &Document) -> bool {
+    let Ok(catalog) = doc.catalog() else {
+        return false;
+    };
+    let Some(acro) = catalog
+        .get(b"AcroForm")
+        .ok()
+        .and_then(|obj| resolve_dict(doc, obj))
+    else {
+        return false;
+    };
+    match acro.get(b"NeedAppearances") {
+        Ok(Object::Boolean(value)) => *value,
+        Ok(Object::Reference(id)) => matches!(doc.get_object(*id), Ok(Object::Boolean(true))),
+        _ => false,
+    }
+}
+
 /// Whether an appearance stream carries no drawable content (the
-/// same decompressed-or-raw view [`flatten_widget`] bakes from).
+/// same decompressed-or-raw view [`flatten_widget`] bakes from):
+/// zero bytes, or bytes invoking no painting operator (N2).
 fn appearance_stream_is_empty(doc: &Document, ap_id: ObjectId) -> bool {
     match doc.get_object(ap_id) {
-        Ok(Object::Stream(stream)) => stream
-            .decompressed_content()
-            .map(|bytes| bytes.is_empty())
-            .unwrap_or_else(|_| stream.content.is_empty()),
+        Ok(Object::Stream(stream)) => {
+            let bytes = stream
+                .decompressed_content()
+                .unwrap_or_else(|_| stream.content.clone());
+            !stream_has_painting_operator(&bytes)
+        }
         _ => true,
     }
 }
@@ -928,12 +1057,35 @@ fn widget_appearance_is_drawable(doc: &Document, widget_id: ObjectId) -> bool {
 fn field_has_display_value(doc: &Document, info: &FieldInfo) -> bool {
     match &info.field_type {
         FieldType::Text | FieldType::Dropdown | FieldType::Other(_) => {
-            field_value(doc, info.field_id).is_some_and(|v| !v.is_empty())
+            // N4: any non-empty /V object counts, not only scalars
+            // object_text can read (arrays, rich-text streams).
+            field_has_raw_value(doc, info.field_id)
         }
         FieldType::Checkbox | FieldType::Radio => {
-            field_value(doc, info.field_id).is_some_and(|v| !v.is_empty() && v != "Off")
+            match field_value(doc, info.field_id) {
+                Some(v) => !v.is_empty() && v != "Off",
+                // Non-scalar /V (array/stream): object_text saw none.
+                None => field_has_raw_value(doc, info.field_id),
+            }
         }
         FieldType::PushButton => false,
+    }
+}
+
+/// Whether this field is a password text field (`/Ff` bit 14, N9).
+/// Password values are never baked to page content on flatten.
+fn field_is_password(info: &FieldInfo) -> bool {
+    matches!(info.field_type, FieldType::Text) && info.flags & FF_PASSWORD != 0
+}
+
+/// Whether the field's scalar value can be drawn with base-14
+/// WinAnsi fonts at all (N3): every character needs a WinAnsi byte.
+/// A non-scalar /V (array/stream, N4) has no scalar value to judge
+/// here and returns true — the raw-value keep path handles it.
+fn field_value_is_winansi_representable(doc: &Document, info: &FieldInfo) -> bool {
+    match field_value(doc, info.field_id) {
+        Some(value) => value.chars().all(|c| winansi_byte(c).is_some()),
+        None => true,
     }
 }
 
@@ -952,7 +1104,9 @@ fn widget_has_display_value(doc: &Document, info: &FieldInfo, widget_id: ObjectI
                 return !shown.is_empty() && shown != "Off";
             }
             let Some(value) = field_value(doc, info.field_id) else {
-                return false;
+                // Non-scalar /V (N4): valued, though no single widget
+                // can be named the selected one.
+                return field_has_raw_value(doc, info.field_id);
             };
             if value.is_empty() || value == "Off" {
                 return false;
@@ -1011,18 +1165,27 @@ fn appearance_matrix(doc: &Document, dict: &Dictionary) -> [f64; 6] {
 
 /// Generate a missing appearance for a widget that carries a field
 /// value, so flattening never silently drops the value with the widget.
-/// Widgets that already resolve a NON-EMPTY appearance stream are left
-/// untouched. An existing but EMPTY appearance stream is treated as
-/// missing (D8 residual): `widget_appearance_stream` alone cannot
+/// Widgets that already resolve a drawable appearance stream are left
+/// untouched — unless `/NeedAppearances` is true, which forces
+/// regeneration from `/V` (N2). An existing but EMPTY (or drawless)
+/// appearance stream is treated as missing (D8 residual, N2):
+/// `widget_appearance_stream` alone cannot
 /// distinguish "draws nothing because the state is /Off" from "draws
 /// nothing although the field is valued" — the button arm below keeps
 /// the empty `/Off` stream when the displayed state is off.
+/// Password fields (N9) and values with no WinAnsi byte (N3) are
+/// never regenerated here: the flatten loop keeps them live instead.
 fn ensure_widget_appearance(doc: &mut Document, info: &FieldInfo, widget_id: ObjectId) {
     if widget_is_hidden(doc, widget_id) {
         return;
     }
-    if widget_appearance_stream(doc, widget_id)
-        .is_some_and(|ap_id| !appearance_stream_is_empty(doc, ap_id))
+    if field_is_password(info) {
+        return;
+    }
+    let force_regenerate = acroform_need_appearances(doc);
+    if !force_regenerate
+        && widget_appearance_stream(doc, widget_id)
+            .is_some_and(|ap_id| !appearance_stream_is_empty(doc, ap_id))
     {
         return;
     }
@@ -1032,6 +1195,12 @@ fn ensure_widget_appearance(doc: &mut Document, info: &FieldInfo, widget_id: Obj
                 return;
             };
             if value.is_empty() {
+                return;
+            }
+            // N3: winansi_bytes would bake unmappable characters as
+            // `?` and discard the real value on flatten — refuse to
+            // generate; the caller keeps + reports the field.
+            if !field_value_is_winansi_representable(doc, info) {
                 return;
             }
             let display = value.replace(['\n', '\r'], " ");
@@ -1055,6 +1224,7 @@ fn ensure_widget_appearance(doc: &mut Document, info: &FieldInfo, widget_id: Obj
             // or — for a single-widget button — from the field /V. A
             // multi-widget group without /AP exposes no per-widget
             // export mapping, so nothing is shown rather than guessing.
+            let had_as = as_name.is_some();
             let selected = as_name.or_else(|| {
                 if info.widgets.len() == 1 {
                     field_value(doc, info.field_id)
@@ -1066,10 +1236,12 @@ fn ensure_widget_appearance(doc: &mut Document, info: &FieldInfo, widget_id: Obj
                 Some(name) if name != "Off" && !name.is_empty() => (name.to_string(), true),
                 _ => (widget_on_state(doc, widget_id), false),
             };
-            // An existing (necessarily empty, per the guard above)
-            // appearance for the /Off display state is correct as-is:
-            // regenerating would only replace it with another empty
-            // stream. Keep it; the valued/on case falls through.
+            // An existing (necessarily empty/drawless, per the guard
+            // above) appearance for the /Off display state is correct
+            // as-is: regenerating would only replace it with another
+            // empty stream. Keep it; the valued/on case falls through.
+            // (Under /NeedAppearances the same applies: an /Off widget
+            // shows nothing either way.)
             if !show_on && widget_appearance_stream(doc, widget_id).is_some() {
                 return;
             }
@@ -1079,16 +1251,24 @@ fn ensure_widget_appearance(doc: &mut Document, info: &FieldInfo, widget_id: Obj
             let mut normal = Dictionary::new();
             normal.set(on_name.as_bytes(), Object::Reference(on_id));
             normal.set(b"Off", Object::Reference(off_id));
-            let widget_as = if show_on {
-                on_name.clone()
-            } else {
-                "Off".to_string()
-            };
             if let Ok(dict) = doc.get_dictionary_mut(widget_id) {
                 let mut ap = Dictionary::new();
                 ap.set("N", Object::Dictionary(normal));
                 dict.set("AP", Object::Dictionary(ap));
-                dict.set("AS", Object::Name(widget_as.as_bytes().to_vec()));
+                // P3: never invent /AS /Off for a widget that had none.
+                // Such a widget may end up kept + reported as
+                // unflattenable, and rewriting its /AS would silently
+                // switch it off in viewers. Only a widget known to be
+                // showing its on-state (or one that already carries
+                // /AS) gets an /AS written here.
+                if show_on || had_as {
+                    let widget_as = if show_on {
+                        on_name.clone()
+                    } else {
+                        "Off".to_string()
+                    };
+                    dict.set("AS", Object::Name(widget_as.as_bytes().to_vec()));
+                }
             }
         }
         FieldType::PushButton | FieldType::Other(_) => {}
@@ -1163,7 +1343,7 @@ fn flatten_widget(
         ),
         _ => return None,
     };
-    if ap_content.is_empty() {
+    if !stream_has_painting_operator(&ap_content) {
         return None;
     }
 
@@ -1374,16 +1554,50 @@ fn retain_unflattened_fields(
         .unwrap_or_default();
     let kept = clean_field_tree(doc, top_ids, removed_fields, removed_widgets, 0);
     let fields_array = Object::Array(kept.iter().map(|id| Object::Reference(*id)).collect());
+    // N10: the retained AcroForm must not keep the full-form datasets:
+    // /XFA carries every field's value (flattened and hidden ones
+    // included), /SigFlags advertises a signature workflow that no
+    // longer exists, and /CO (calculation order) must name survivors
+    // only. Filter /CO against the removed sets before mutating.
+    let is_survivor =
+        |id: ObjectId| !removed_fields.contains(&id) && !removed_widgets.contains(&id);
+    let filtered_co: Option<Vec<Object>> = acro.get(b"CO").ok().map(|obj| {
+        let items: Vec<Object> = match obj {
+            Object::Array(items) => items.clone(),
+            Object::Reference(list_id) => match doc.get_object(*list_id) {
+                Ok(Object::Array(items)) => items.clone(),
+                _ => Vec::new(),
+            },
+            _ => Vec::new(),
+        };
+        items
+            .into_iter()
+            .filter(|item| item.as_reference().is_ok_and(is_survivor))
+            .collect()
+    });
+    let scrub = |dict: &mut Dictionary| {
+        dict.set("Fields", fields_array.clone());
+        let _ = dict.remove(b"XFA");
+        let _ = dict.remove(b"SigFlags");
+        match &filtered_co {
+            Some(items) => {
+                dict.set("CO", Object::Array(items.clone()));
+            }
+            None => {
+                let _ = dict.remove(b"CO");
+            }
+        }
+    };
     match acro_obj {
         Object::Reference(acro_id) => {
             if let Ok(dict) = doc.get_dictionary_mut(acro_id) {
-                dict.set("Fields", fields_array);
+                scrub(dict);
             }
         }
         Object::Dictionary(_) => {
             if let Ok(catalog) = doc.get_dictionary_mut(catalog_id) {
                 if let Ok(Object::Dictionary(acro_dict)) = catalog.get_mut(b"AcroForm") {
-                    acro_dict.set("Fields", fields_array);
+                    scrub(acro_dict);
                 }
             }
         }
@@ -1547,6 +1761,21 @@ pub fn fill_form_with_report(
                 // Nothing drawable to bake (degenerate rect, or an
                 // empty appearance regeneration cannot fix): keep the
                 // widget attached and report the field.
+                kept_fields.insert(info.field_id);
+                kept_widgets.insert(widget_id);
+                if !report.unflattenable.contains(&info.name) {
+                    report.unflattenable.push(info.name.clone());
+                }
+                continue;
+            }
+            if valued
+                && (field_is_password(info) || !field_value_is_winansi_representable(&doc, info))
+            {
+                // N9/N3: a password value must never bake as readable
+                // page text, and a value with no WinAnsi byte would
+                // bake as `?`s discarding the original — keep both
+                // live and reported instead, even when an appearance
+                // stream exists to bake.
                 kept_fields.insert(info.field_id);
                 kept_widgets.insert(widget_id);
                 if !report.unflattenable.contains(&info.name) {
@@ -3735,5 +3964,691 @@ mod tests {
         for p in [&src, &out] {
             let _ = std::fs::remove_file(p);
         }
+    }
+
+    // ---- 0.4.7 fix B (opus-review §3): N2/N3/N4/N9/N10 + P3 pins ----
+
+    fn single_text_fixture(
+        tag: &str,
+        name: &str,
+        ft: &str,
+        value: Object,
+        ap_content: Option<&[u8]>,
+        rects: (f32, f32, f32, f32),
+        extra: &[(&str, Object)],
+    ) -> (PathBuf, ObjectId) {
+        let mut doc = Document::with_version("1.7");
+        let content_id = crate::add_stream_object(
+            &mut doc,
+            Dictionary::new(),
+            b"BT /F1 11 Tf 72 700 Td (PageHead) Tj ET\n".to_vec(),
+        );
+        let mut extras: Vec<(&str, Object)> =
+            vec![("DA", Object::string_literal("/Helv 12 Tf 0 g"))];
+        if let Some(bytes) = ap_content {
+            let ap_id = crate::add_stream_object(&mut doc, Dictionary::new(), bytes.to_vec());
+            let mut ap = Dictionary::new();
+            ap.set("N", Object::Reference(ap_id));
+            extras.push(("AP", Object::Dictionary(ap)));
+        }
+        extras.extend(extra.iter().cloned());
+        let widget_id = merged_widget(&mut doc, ft, name, value, rects, &extras);
+        let src = finish_doc(
+            &mut doc,
+            tag,
+            vec![widget_id],
+            vec![widget_id],
+            content_id,
+            None,
+        );
+        (src, widget_id)
+    }
+
+    fn set_acroform_entries(path: &Path, entries: &[(&str, Object)]) {
+        let mut doc = Document::load(path).expect("reload for acro mutate");
+        let catalog_id = doc
+            .trailer
+            .get(b"Root")
+            .and_then(Object::as_reference)
+            .expect("catalog id");
+        {
+            let catalog = doc.get_dictionary_mut(catalog_id).expect("catalog");
+            if let Ok(Object::Dictionary(acro)) = catalog.get_mut(b"AcroForm") {
+                for (key, val) in entries {
+                    acro.set(*key, val.clone());
+                }
+            }
+        }
+        doc.save(path).expect("save acro mutate");
+    }
+
+    #[test]
+    fn n2_drawless_appearances_are_regenerated_and_baked() {
+        // N2: /AP streams that draw nothing (/Tx BMC EMC, q Q, newline)
+        // must be treated as empty, regenerated from /V, and baked.
+        for (label, ap_bytes) in [
+            ("txbmc", &b"/Tx BMC EMC\n"[..]),
+            ("qq", &b"q Q\n"[..]),
+            ("nl", &b"\n"[..]),
+        ] {
+            let (src, _id) = single_text_fixture(
+                &format!("n2drawless{label}"),
+                "Drawless",
+                "Tx",
+                Object::string_literal("KeepMe99"),
+                Some(ap_bytes),
+                (72.0, 620.0, 300.0, 640.0),
+                &[],
+            );
+            let out = temp_path(&format!("n2drawless{label}-out"));
+            let report = fill_form_with_report(&src, &out, &BTreeMap::new(), true)
+                .expect("flatten drawless AP");
+            assert!(
+                report.unflattenable.is_empty(),
+                "N2 {label}: drawless field must be regenerated, not kept: {report:?}"
+            );
+            assert!(
+                list_fields(&out).expect("list").is_empty(),
+                "N2 {label}: field must be flattened away"
+            );
+            let content = page_content_bytes(&out);
+            assert!(
+                content.windows(8).any(|w| w == b"KeepMe99"),
+                "N2 {label}: value vanished behind a drawless AP: {}",
+                String::from_utf8_lossy(&content)
+            );
+            let _ = std::fs::remove_file(&src);
+            let _ = std::fs::remove_file(&out);
+        }
+    }
+
+    #[test]
+    fn n2_need_appearances_regenerates_stale_appearance() {
+        // N2: with /NeedAppearances true, a drawable-but-stale AP is
+        // regenerated from /V instead of baking the stale text.
+        let (src, _id) = single_text_fixture(
+            "n2needapp",
+            "Stale",
+            "Tx",
+            Object::string_literal("FreshNew99"),
+            Some(b"BT /Helv 12 Tf 4 6 Td (StaleOld99) Tj ET\n"),
+            (72.0, 620.0, 300.0, 640.0),
+            &[],
+        );
+        set_acroform_entries(&src, &[("NeedAppearances", Object::Boolean(true))]);
+        let out = temp_path("n2needapp-out");
+        let report =
+            fill_form_with_report(&src, &out, &BTreeMap::new(), true).expect("flatten stale AP");
+        assert!(report.unflattenable.is_empty(), "N2 stale: {report:?}");
+        let content = page_content_bytes(&out);
+        let as_text = String::from_utf8_lossy(&content).into_owned();
+        assert!(
+            as_text.contains("FreshNew99"),
+            "N2: /NeedAppearances value not baked: {as_text}"
+        );
+        assert!(
+            !as_text.contains("StaleOld99"),
+            "N2: stale appearance baked despite /NeedAppearances: {as_text}"
+        );
+        let _ = std::fs::remove_file(&src);
+        let _ = std::fs::remove_file(&out);
+    }
+
+    #[test]
+    fn n3_non_winansi_value_is_kept_and_reported_not_baked_as_question_marks() {
+        // N3: a /V with characters outside WinAnsi (東京) and a missing
+        // or empty /AP must be kept live + reported, never baked as `??`.
+        for (label, ap) in [("noap", None), ("emptyap", Some(&b""[..]))] {
+            let (src, _id) = single_text_fixture(
+                &format!("n3{label}"),
+                "NonWinAnsi",
+                "Tx",
+                encode_pdf_text("東京"),
+                ap,
+                (72.0, 620.0, 300.0, 640.0),
+                &[],
+            );
+            let out = temp_path(&format!("n3{label}-out"));
+            let report = fill_form_with_report(&src, &out, &BTreeMap::new(), true)
+                .expect("flatten non-WinAnsi field");
+            assert_eq!(
+                report.unflattenable,
+                vec!["NonWinAnsi".to_string()],
+                "N3 {label}: non-WinAnsi valued field must be reported: {report:?}"
+            );
+            let fields = list_fields(&out).expect("list kept");
+            assert_eq!(
+                fields.len(),
+                1,
+                "N3 {label}: field must survive: {fields:?}"
+            );
+            assert_eq!(
+                fields[0].value.as_deref(),
+                Some("東京"),
+                "N3 {label}: original value must survive byte-for-byte: {fields:?}"
+            );
+            let content = page_content_bytes(&out);
+            assert!(
+                !content.windows(2).any(|w| w == b"??"),
+                "N3 {label}: value baked as ??: {}",
+                String::from_utf8_lossy(&content)
+            );
+            let _ = std::fs::remove_file(&src);
+            let _ = std::fs::remove_file(&out);
+        }
+    }
+
+    #[test]
+    fn n4_array_and_stream_values_are_kept_and_reported() {
+        // N4a: multi-select list /V [(A) (B)] with an empty /AP.
+        let (src, _id) = single_text_fixture(
+            "n4array",
+            "MultiPick",
+            "Ch",
+            Object::Array(vec![
+                Object::string_literal("AlphaSel"),
+                Object::string_literal("BetaSel"),
+            ]),
+            Some(&b""[..]),
+            (72.0, 620.0, 300.0, 640.0),
+            &[],
+        );
+        let out = temp_path("n4array-out");
+        let report =
+            fill_form_with_report(&src, &out, &BTreeMap::new(), true).expect("flatten array /V");
+        assert_eq!(
+            report.unflattenable,
+            vec!["MultiPick".to_string()],
+            "N4 array: field must be reported: {report:?}"
+        );
+        let fields = list_fields(&out).expect("list kept array");
+        assert_eq!(
+            fields.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(),
+            vec!["MultiPick"],
+            "N4 array: field must survive: {fields:?}"
+        );
+        let _ = std::fs::remove_file(&src);
+        let _ = std::fs::remove_file(&out);
+
+        // N4b: rich-text /V held in a stream, empty /AP.
+        let mut doc = Document::with_version("1.7");
+        let content_id = crate::add_stream_object(
+            &mut doc,
+            Dictionary::new(),
+            b"BT /F1 11 Tf 72 700 Td (PageHead) Tj ET\n".to_vec(),
+        );
+        let rich_id =
+            crate::add_stream_object(&mut doc, Dictionary::new(), b"<p>RichStream99</p>".to_vec());
+        let ap_id = crate::add_stream_object(&mut doc, Dictionary::new(), Vec::new());
+        let mut ap = Dictionary::new();
+        ap.set("N", Object::Reference(ap_id));
+        let widget_id = merged_widget(
+            &mut doc,
+            "Tx",
+            "RichField",
+            Object::Reference(rich_id),
+            (72.0, 620.0, 300.0, 640.0),
+            &[
+                ("AP", Object::Dictionary(ap)),
+                ("DA", Object::string_literal("/Helv 12 Tf 0 g")),
+            ],
+        );
+        let src = finish_doc(
+            &mut doc,
+            "n4stream",
+            vec![widget_id],
+            vec![widget_id],
+            content_id,
+            None,
+        );
+        let out = temp_path("n4stream-out");
+        let report =
+            fill_form_with_report(&src, &out, &BTreeMap::new(), true).expect("flatten stream /V");
+        assert_eq!(
+            report.unflattenable,
+            vec!["RichField".to_string()],
+            "N4 stream: field must be reported: {report:?}"
+        );
+        let fields = list_fields(&out).expect("list kept stream");
+        assert_eq!(
+            fields.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(),
+            vec!["RichField"],
+            "N4 stream: field must survive: {fields:?}"
+        );
+        assert!(
+            !page_content_bytes(&out)
+                .windows(12)
+                .any(|w| w == b"RichStream99"),
+            "N4 stream: rich value must be kept live, not baked to page"
+        );
+        let _ = std::fs::remove_file(&src);
+        let _ = std::fs::remove_file(&out);
+    }
+
+    #[test]
+    fn n9_password_field_is_kept_not_baked_in_clear_text() {
+        // N9: password fields (/Ff bit 14 = 8192) are KEPT live and
+        // reported on flatten — never baked as readable page text.
+        // A normal sibling proves flatten actually ran (Control99 baked).
+        let mut doc = Document::with_version("1.7");
+        let content_id = crate::add_stream_object(
+            &mut doc,
+            Dictionary::new(),
+            b"BT /F1 11 Tf 72 700 Td (PageHead) Tj ET\n".to_vec(),
+        );
+        let pw_ap_id = crate::add_stream_object(&mut doc, Dictionary::new(), Vec::new());
+        let mut pw_ap = Dictionary::new();
+        pw_ap.set("N", Object::Reference(pw_ap_id));
+        let pw_id = merged_widget(
+            &mut doc,
+            "Tx",
+            "PwField",
+            Object::string_literal("Secret99"),
+            (72.0, 620.0, 300.0, 640.0),
+            &[
+                ("AP", Object::Dictionary(pw_ap)),
+                ("DA", Object::string_literal("/Helv 12 Tf 0 g")),
+                ("Ff", Object::Integer(8192)),
+            ],
+        );
+        let ctrl_ap = ap_with_bbox_matrix(&mut doc, "Control99", [0, 0, 200, 20], None);
+        let ctrl_id = merged_widget(
+            &mut doc,
+            "Tx",
+            "Control",
+            Object::string_literal("Control99"),
+            (72.0, 580.0, 300.0, 600.0),
+            &[("AP", ctrl_ap)],
+        );
+        let src = finish_doc(
+            &mut doc,
+            "n9pw",
+            vec![pw_id, ctrl_id],
+            vec![pw_id, ctrl_id],
+            content_id,
+            None,
+        );
+        let out = temp_path("n9pw-out");
+        let report =
+            fill_form_with_report(&src, &out, &BTreeMap::new(), true).expect("flatten password");
+        assert_eq!(
+            report.unflattenable,
+            vec!["PwField".to_string()],
+            "N9: password field must be kept + reported: {report:?}"
+        );
+        let content = page_content_bytes(&out);
+        let as_text = String::from_utf8_lossy(&content).into_owned();
+        assert!(
+            as_text.contains("Control99"),
+            "N9 control: sibling was not baked (flatten did not run): {as_text}"
+        );
+        assert!(
+            !as_text.contains("Secret99"),
+            "N9: password value printed in clear text: {as_text}"
+        );
+        let fields = list_fields(&out).expect("list kept password");
+        assert_eq!(
+            fields.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(),
+            vec!["PwField"],
+            "N9: only the password field may remain: {fields:?}"
+        );
+        assert_eq!(
+            fields[0].value.as_deref(),
+            Some("Secret99"),
+            "N9: kept password field keeps its /V: {fields:?}"
+        );
+        let _ = std::fs::remove_file(&src);
+        let _ = std::fs::remove_file(&out);
+    }
+
+    #[test]
+    fn n10_retained_acroform_drops_xfa_sigflags_and_filters_co() {
+        // N10: when /Fields is rewritten for survivors, /XFA and
+        // /SigFlags are removed and /CO is filtered to survivors.
+        let mut doc = Document::with_version("1.7");
+        let content_id = crate::add_stream_object(
+            &mut doc,
+            Dictionary::new(),
+            b"BT /F1 11 Tf 72 700 Td (PageHead) Tj ET\n".to_vec(),
+        );
+        let survivor_id = merged_widget(
+            &mut doc,
+            "Tx",
+            "Survivor",
+            Object::string_literal("KeepMe99"),
+            (72.0, 620.0, 72.0, 640.0),
+            &[("DA", Object::string_literal("/Helv 12 Tf 0 g"))],
+        );
+        let flat_ap = ap_with_bbox_matrix(&mut doc, "Normal99", [0, 0, 200, 20], None);
+        let normal_id = merged_widget(
+            &mut doc,
+            "Tx",
+            "Normal",
+            Object::string_literal("Normal99"),
+            (72.0, 580.0, 300.0, 600.0),
+            &[("AP", flat_ap)],
+        );
+        let src = finish_doc(
+            &mut doc,
+            "n10acro",
+            vec![survivor_id, normal_id],
+            vec![survivor_id, normal_id],
+            content_id,
+            None,
+        );
+        // Discover the reloaded field refs from /Fields, then plant
+        // /XFA + /SigFlags + /CO (survivor + normal) on the AcroForm.
+        let planted: Vec<ObjectId> = {
+            let reloaded = Document::load(&src).expect("reload plant");
+            let catalog_id = reloaded
+                .trailer
+                .get(b"Root")
+                .and_then(Object::as_reference)
+                .expect("catalog");
+            let catalog = reloaded.get_dictionary(catalog_id).expect("catalog dict");
+            let acro = resolve_dict(&reloaded, catalog.get(b"AcroForm").expect("acro"))
+                .expect("acro dict");
+            match acro.get(b"Fields").expect("fields") {
+                Object::Array(items) => {
+                    items.iter().filter_map(|i| i.as_reference().ok()).collect()
+                }
+                other => panic!("unexpected /Fields shape: {other:?}"),
+            }
+        };
+        assert_eq!(planted.len(), 2, "planted fields: {planted:?}");
+        set_acroform_entries(
+            &src,
+            &[
+                (
+                    "XFA",
+                    Object::Array(vec![Object::string_literal("XFAPACKETSECRET")]),
+                ),
+                ("SigFlags", Object::Integer(3)),
+                (
+                    "CO",
+                    Object::Array(planted.iter().map(|id| Object::Reference(*id)).collect()),
+                ),
+            ],
+        );
+        let out = temp_path("n10acro-out");
+        let report = fill_form_with_report(&src, &out, &BTreeMap::new(), true)
+            .expect("flatten with XFA acroform");
+        assert_eq!(
+            report.unflattenable,
+            vec!["Survivor".to_string()],
+            "N10: degenerate survivor must be reported: {report:?}"
+        );
+        let content = page_content_bytes(&out);
+        assert!(
+            content.windows(8).any(|w| w == b"Normal99"),
+            "N10 control: normal field was not baked: {}",
+            String::from_utf8_lossy(&content)
+        );
+        let out_bytes = std::fs::read(&out).expect("read output");
+        assert!(
+            !out_bytes.windows(16).any(|w| w == b"XFAPACKETSECRET"),
+            "N10: XFA dataset left in the retained AcroForm"
+        );
+        let flat = Document::load(&out).expect("reload flattened");
+        let catalog_id = flat
+            .trailer
+            .get(b"Root")
+            .and_then(Object::as_reference)
+            .expect("catalog");
+        let catalog = flat.get_dictionary(catalog_id).expect("catalog dict");
+        let acro = resolve_dict(&flat, catalog.get(b"AcroForm").expect("retained AcroForm"))
+            .expect("acro dict");
+        assert!(
+            acro.get(b"XFA").is_err(),
+            "N10: /XFA must be removed: {acro:?}"
+        );
+        assert!(
+            acro.get(b"SigFlags").is_err(),
+            "N10: /SigFlags must be removed: {acro:?}"
+        );
+        let co = acro
+            .get(b"CO")
+            .expect("N10: /CO must be retained (filtered)");
+        let co_items: Vec<Object> = match co {
+            Object::Array(items) => items.clone(),
+            Object::Reference(id) => match flat.get_object(*id) {
+                Ok(Object::Array(items)) => items.clone(),
+                other => panic!("N10: unexpected /CO shape: {other:?}"),
+            },
+            other => panic!("N10: unexpected /CO shape: {other:?}"),
+        };
+        assert_eq!(
+            co_items.len(),
+            1,
+            "N10: /CO must keep only the survivor: {co_items:?}"
+        );
+        let survivor_ref = co_items[0].as_reference().expect("CO entry ref");
+        let survivor_dict = flat.get_dictionary(survivor_ref).expect("CO survivor dict");
+        assert_eq!(
+            dict_get_text(&flat, survivor_dict, b"T").as_deref(),
+            Some("Survivor"),
+            "N10: remaining /CO entry must be the survivor field"
+        );
+        let _ = std::fs::remove_file(&src);
+        let _ = std::fs::remove_file(&out);
+    }
+
+    #[test]
+    fn p3_indirect_kids_widget_is_found_and_baked() {
+        // P3: an indirect /Kids array must resolve so the widget is
+        // found (a widget-less misread would silently skip the value).
+        let mut doc = Document::with_version("1.7");
+        let content_id = crate::add_stream_object(
+            &mut doc,
+            Dictionary::new(),
+            b"BT /F1 11 Tf 72 700 Td (PageHead) Tj ET\n".to_vec(),
+        );
+        let mut widget = Dictionary::new();
+        widget.set("Type", Object::Name(b"Annot".to_vec()));
+        widget.set("Subtype", Object::Name(b"Widget".to_vec()));
+        widget.set("Rect", rect(72.0, 620.0, 300.0, 640.0));
+        let widget_id = doc.add_object(Object::Dictionary(widget));
+        let kids_id = doc.add_object(Object::Array(vec![Object::Reference(widget_id)]));
+        let mut field = Dictionary::new();
+        field.set("FT", Object::Name(b"Tx".to_vec()));
+        field.set("T", Object::string_literal("IndirectKids"));
+        field.set("V", Object::string_literal("KeepMe99"));
+        field.set("DA", Object::string_literal("/Helv 12 Tf 0 g"));
+        field.set("Kids", Object::Reference(kids_id));
+        let field_id = doc.add_object(Object::Dictionary(field));
+        if let Ok(Object::Dictionary(d)) = doc.get_object_mut(widget_id) {
+            d.set("Parent", Object::Reference(field_id));
+        }
+        let src = finish_doc(
+            &mut doc,
+            "p3indkids",
+            vec![widget_id],
+            vec![field_id],
+            content_id,
+            None,
+        );
+        let out = temp_path("p3indkids-out");
+        let report = fill_form_with_report(&src, &out, &BTreeMap::new(), true)
+            .expect("flatten indirect kids");
+        assert!(
+            report.unflattenable.is_empty() && report.hidden_skipped.is_empty(),
+            "P3 indirect kids: {report:?}"
+        );
+        let content = page_content_bytes(&out);
+        assert!(
+            content.windows(8).any(|w| w == b"KeepMe99"),
+            "P3: widget behind indirect /Kids not found/baked: {}",
+            String::from_utf8_lossy(&content)
+        );
+        assert!(
+            list_fields(&out).expect("list").is_empty(),
+            "P3: field must be flattened away"
+        );
+        let _ = std::fs::remove_file(&src);
+        let _ = std::fs::remove_file(&out);
+    }
+
+    #[test]
+    fn p3_radio_case_only_exports_exact_match_wins() {
+        // P3: radio exports differing only by case (`a` vs `A`) — the
+        // exact-case match must win over the first case-insensitive hit.
+        let mut doc = Document::with_version("1.7");
+        let content_id = crate::add_stream_object(
+            &mut doc,
+            Dictionary::new(),
+            b"BT /F1 11 Tf 72 700 Td (CaseRadio) Tj ET\n".to_vec(),
+        );
+        let off_id = crate::add_stream_object(&mut doc, Dictionary::new(), Vec::new());
+        let make_widget = |doc: &mut Document, export: &str, y: f32| {
+            let on_id = crate::add_stream_object(
+                doc,
+                Dictionary::new(),
+                format!("mark-{export}\n").into_bytes(),
+            );
+            let mut dict = Dictionary::new();
+            dict.set("Type", Object::Name(b"Annot".to_vec()));
+            dict.set("Subtype", Object::Name(b"Widget".to_vec()));
+            dict.set("Rect", rect(72.0, y, 92.0, y + 20.0));
+            dict.set("AS", Object::Name(b"Off".to_vec()));
+            let mut normal = Dictionary::new();
+            normal.set(export.as_bytes(), Object::Reference(on_id));
+            normal.set(b"Off", Object::Reference(off_id));
+            let mut ap = Dictionary::new();
+            ap.set("N", Object::Dictionary(normal));
+            dict.set("AP", Object::Dictionary(ap));
+            doc.add_object(Object::Dictionary(dict))
+        };
+        let lower_id = make_widget(&mut doc, "a", 590.0);
+        let upper_id = make_widget(&mut doc, "A", 620.0);
+        let mut field = Dictionary::new();
+        field.set("FT", Object::Name(b"Btn".to_vec()));
+        field.set("Ff", Object::Integer(1 << 15));
+        field.set("T", Object::string_literal("CaseChoice"));
+        field.set("V", Object::Name(b"Off".to_vec()));
+        field.set(
+            "Kids",
+            Object::Array(vec![
+                Object::Reference(lower_id),
+                Object::Reference(upper_id),
+            ]),
+        );
+        let field_id = doc.add_object(Object::Dictionary(field));
+        for w in [lower_id, upper_id] {
+            if let Ok(Object::Dictionary(d)) = doc.get_object_mut(w) {
+                d.set("Parent", Object::Reference(field_id));
+            }
+        }
+        let src = finish_doc(
+            &mut doc,
+            "p3radiocase",
+            vec![lower_id, upper_id],
+            vec![field_id],
+            content_id,
+            None,
+        );
+        for (given, on_id, off_id, on_name) in [
+            ("A", upper_id, lower_id, "A"),
+            ("a", lower_id, upper_id, "a"),
+        ] {
+            let out = temp_path(&format!("p3radiocase-{given}"));
+            let mut values = BTreeMap::new();
+            values.insert(
+                "CaseChoice".to_string(),
+                FieldValue::Text(given.to_string()),
+            );
+            fill_form(&src, &out, &values, false)
+                .unwrap_or_else(|e| panic!("P3: filling {given} must succeed: {e}"));
+            let reloaded = Document::load(&out).expect("reload case radio fill");
+            let field_dict = reloaded.get_dictionary(field_id).expect("field dict");
+            assert_eq!(
+                dict_get_name(field_dict, b"V").as_deref(),
+                Some(on_name.as_bytes()),
+                "P3: /V must be the exact-case export {on_name}"
+            );
+            assert_eq!(
+                widget_as(&reloaded, on_id),
+                on_name,
+                "P3: exact widget AS on"
+            );
+            assert_eq!(
+                widget_as(&reloaded, off_id),
+                "Off",
+                "P3: other widget AS off"
+            );
+            let _ = std::fs::remove_file(&out);
+        }
+        let _ = std::fs::remove_file(&src);
+    }
+
+    #[test]
+    fn p3_kept_radio_missing_as_is_not_rewritten_to_off() {
+        // P3: a kept (unflattenable) multi-widget radio whose widgets
+        // have no /AS must not gain /AS /Off from appearance generation.
+        let mut doc = Document::with_version("1.7");
+        let content_id = crate::add_stream_object(
+            &mut doc,
+            Dictionary::new(),
+            b"BT /F1 11 Tf 72 700 Td (KeptRadio) Tj ET\n".to_vec(),
+        );
+        let mut widgets = Vec::new();
+        for y in [590.0f32, 620.0] {
+            let mut dict = Dictionary::new();
+            dict.set("Type", Object::Name(b"Annot".to_vec()));
+            dict.set("Subtype", Object::Name(b"Widget".to_vec()));
+            dict.set("Rect", rect(72.0, y, 92.0, y + 20.0));
+            widgets.push(doc.add_object(Object::Dictionary(dict)));
+        }
+        let mut field = Dictionary::new();
+        field.set("FT", Object::Name(b"Btn".to_vec()));
+        field.set("Ff", Object::Integer(1 << 15));
+        field.set("T", Object::string_literal("KeptChoice"));
+        field.set("V", Object::Name(b"Yes".to_vec()));
+        field.set(
+            "Kids",
+            Object::Array(
+                widgets
+                    .iter()
+                    .map(|id| Object::Reference(*id))
+                    .collect::<Vec<_>>(),
+            ),
+        );
+        let field_id = doc.add_object(Object::Dictionary(field));
+        for w in &widgets {
+            if let Ok(Object::Dictionary(d)) = doc.get_object_mut(*w) {
+                d.set("Parent", Object::Reference(field_id));
+            }
+        }
+        let src = finish_doc(
+            &mut doc,
+            "p3keptas",
+            widgets.clone(),
+            vec![field_id],
+            content_id,
+            None,
+        );
+        let out = temp_path("p3keptas-out");
+        let report =
+            fill_form_with_report(&src, &out, &BTreeMap::new(), true).expect("flatten kept radio");
+        assert_eq!(
+            report.unflattenable,
+            vec!["KeptChoice".to_string()],
+            "P3 kept AS: multi-widget radio must be kept + reported: {report:?}"
+        );
+        let reloaded = Document::load(&out).expect("reload kept radio");
+        for w in &widgets {
+            let dict = reloaded.get_dictionary(*w).expect("kept widget dict");
+            assert!(
+                dict.get(b"AS").is_err(),
+                "P3: kept widget /AS must not be rewritten (was missing): {dict:?}"
+            );
+        }
+        let fields = list_fields(&out).expect("list kept radio");
+        assert_eq!(
+            fields.iter().map(|f| f.name.as_str()).collect::<Vec<_>>(),
+            vec!["KeptChoice"],
+            "P3: kept radio field must survive: {fields:?}"
+        );
+        let _ = std::fs::remove_file(&src);
+        let _ = std::fs::remove_file(&out);
     }
 }
