@@ -1145,7 +1145,7 @@ fn merge_dr_dict(target: &Document, entry: &mut Dictionary, dr_dict: &Dictionary
                         Ok(current) if &current == sub_value => {
                             // Identical entry already present.
                         }
-                        Ok(current) if canonical_objects_equal(target, &current, &sub_value) => {
+                        Ok(current) if canonical_objects_equal(target, &current, sub_value) => {
                             // Identical CONTENT under a different
                             // renumbered reference (P3): reuse the
                             // existing key instead of duplicating the
