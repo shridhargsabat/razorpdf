@@ -9,21 +9,28 @@ All notable changes to razorpdf are documented here. The format follows
 
 - `stamp` and `watermark` now return a typed error when the source
   page's `/Contents` is cyclic or expands beyond the content-expansion
-  budget, instead of hanging or expanding without bound.
+  budget, instead of hanging or expanding without bound. (A cyclic
+  target page for `stamp` was only covered from 0.4.5.)
 - Stamping an image whose header declares an over-large pixel count
   is refused before the image is decoded or allocated.
 - Saving an edited PDF is atomic: a failed write no longer destroys
-  or truncates the original output file.
-- Encryption and decryption reject empty passwords (user and owner),
-  and passwords can be supplied via stdin or an environment variable
-  instead of only as a command-line argument.
-- `merge` keeps the fillable form fields from every input PDF, so
-  fields from all merged documents remain listed and fillable in the
-  output.
+  or truncates the original output file. (Symlink targets and existing
+  file permissions were only preserved from 0.4.5.)
+- Encryption rejects empty user and owner passwords, and passwords
+  can be supplied via stdin or an environment variable instead of
+  only as a command-line argument. `decrypt` did not gain an
+  empty-password check in this release; the source precedence
+  (stdin > flag > env, empty env counts as unset) and rejection of
+  passwords that normalise to empty were only settled in 0.4.5.
+- `merge` keeps the fillable form fields from every input PDF whose
+  form roots do not collide, so fields from all merged documents
+  remain listed and fillable in the output. (Same-root forms were
+  only kept, renamed, from 0.4.5.)
 - AcroForm fields are classified by their real flags: pushbuttons are
   no longer reported as checkboxes, the radio flag is inherited from
   the field's parent chain, and filling a duplicated field name fills
-  every matching widget.
+  every matching widget for text fields. (Duplicate-named radio
+  groups were only filled correctly from 0.4.5.)
 - CI now runs the Python binding tests.
 
 ## [0.4.3] - 2026-12-29
@@ -41,22 +48,26 @@ All notable changes to razorpdf are documented here. The format follows
   (either pair of opposite corners), baking the field value instead
   of losing it.
 - `flatten` treats `/F 1` Invisible widgets as visible (Invisible does
-  not hide widgets) and reports genuinely hidden fields as skipped
-  instead of baking them.
+  not hide widgets) and reports genuinely hidden fields as skipped in
+  the Rust API report instead of baking them. (The CLI, MCP and Python
+  surfaces only expose `hidden_skipped` from 0.4.5.)
 - Form filling preserves non-breaking spaces in field values (stored
   as UTF-16), and unbalanced page content (unclosed `q`/`cm` state)
   no longer affects stamping overlays.
 - Core resolves indirect `/MediaBox` references instead of falling
   back to a default page box, so extraction and editing agree on page
-  geometry for such pages.
+  geometry for such pages when the array elements are direct numbers.
+  (Indirect array elements were only resolved by the edit crate —
+  and so only agreed there — from 0.4.5.)
 - MCP `rotate_pdf_pages` accepts the singular `page` argument in
   addition to `pages`, so rotating one page no longer silently
   applies to all pages.
 - `redraw_page` replaces the page's `/Resources` with only the new
   image and OCR font, so the previous page's images, forms and fonts
-  are no longer reachable from the redrawn page; annotation
+  are no longer reachable through the page's `/Resources`; annotation
   rectangles on rotated pages are transformed into the new
-  orientation.
+  orientation. (The old page's `/Thumb` and `/PieceInfo` entries were
+  only dropped from 0.4.5.)
 - Documentation now states that `redraw_page` requires `pdftoppm`
   (poppler) to rasterise the page before sending it to the endpoint.
 - An empty or whitespace-only `RAZORPDF_OCR` value is treated as
@@ -69,18 +80,25 @@ All notable changes to razorpdf are documented here. The format follows
 - `split` no longer leaves removed pages' form fields — and their
   values — in the output when a widget has no page reference (`/P`):
   widgets are now traced through each page's annotations as well.
+  (Values held in `/XFA` datasets were only dropped when pages are
+  removed from 0.4.5.)
 - `split` removes image/form resources that only removed pages drew,
   even when kept and removed pages share one `/Resources` dictionary,
   resolving names in the resource context that actually draws them,
-  so a removed page's scan is no longer reachable through a kept
-  page. The documentation now states exactly what `split` guarantees:
+  so at the page level a removed page's scan is no longer reachable
+  through a kept page. (Resources reachable only through a kept
+  form's own shared `/Resources` dictionary were only pruned from
+  0.4.5.) The documentation now states exactly what `split` guarantees:
   removed-page annotations/form fields and undrawn `/XObject` entries
   are pruned, while other shared resource categories (such as
   `/Pattern`) are not.
 - `replace_text` sizes its replacement rectangle and text from real
   glyph widths (the font's `/Widths` table when present, with
-  character-spacing accounted for), so text following a replacement
-  is no longer painted over. The auto-fit now uses those same widths
+  character-spacing accounted for), so for fonts carrying `/Widths`
+  text following a replacement is no longer painted over. (Base-14
+  fonts without `/Widths` — including bold/italic faces — `Tz`, and
+  `Tc`/`Tw` leaking out of a `q … Q` pair were only handled correctly
+  from 0.4.5.) The auto-fit now uses those same widths
   and shrinks the replacement to fit the rectangle, and matches must
   sit on the same baseline so a word on a neighbouring line is no
   longer claimed and blanked instead. Text drawn inside Form
@@ -90,13 +108,17 @@ All notable changes to razorpdf are documented here. The format follows
   original content streams when they cannot be safely rewritten
   (indirect `/Filter`, array `/DecodeParms`, a stream shared by two
   pages), falling back to separate `q … Q` streams around the
-  untouched originals instead. Pages with those stream shapes are
-  no longer corrupted by the wrap.
+  untouched originals instead. Pages with those three stream shapes
+  are no longer corrupted by the wrap. (Other unsafe shapes, such as
+  indirect `/DecodeParms` values and a repeated first/last stream,
+  were only covered from 0.4.5, when wrapping was generalised to
+  separate `q`/`Q` streams.)
 - Also included in this release (merged before the 0.4.2 bump):
   `replace_text` edits pages whose `/Contents` is an indirect
   reference to an array, and its width preservation honours the
   font's `/Widths` together with character (`Tc`) and word (`Tw`)
-  spacing.
+  spacing. (`Tc`/`Tw` set inside a `q … Q` pair could still leak
+  into later text until 0.4.5.)
 
 ## [0.4.1] - 2026-12-29
 
@@ -108,7 +130,10 @@ All notable changes to razorpdf are documented here. The format follows
 - `split` removes dropped pages from the whole object graph —
   outlines, names, form fields and other page references — so
   removed-page content, including form values, is no longer
-  recoverable from the output.
+  recoverable through those references. (Values in `/XFA` datasets
+  and resources reachable only through nested shared dictionaries
+  were only pruned from 0.4.5; shared `/Pattern` entries are still
+  not pruned.)
 - Form filling stores values correctly for accented characters,
   parentheses and newlines. Radio/checkbox selection resolves real
   export names before boolean-style shortcuts, so numeric exports
@@ -186,7 +211,10 @@ All notable changes to razorpdf are documented here. The format follows
   redact-and-retype — blanks the matching text operators, paints the
   occurrence bbox, draws the replacement as real Helvetica text at the
   original baseline; multi-span, rotated/vertical, and overflowing
-  matches are reported in `skipped`/`overflowed`, never silently edited;
+  matches are reported in `skipped`/`overflowed` and left untouched
+  for those shapes (a content stream shared with a page that was not
+  selected was still edited in place until 0.4.5, when it is cloned
+  for the edited page);
   this is bbox-based, not a layout rewrite or glyph-level font
   rewriting) and experimental `redraw_page` (renders a page, asks an
   image-response OpenAI-compatible endpoint via core's
@@ -215,6 +243,14 @@ All notable changes to razorpdf are documented here. The format follows
   timeout (child killed), or empty output surface as a typed `OcrError`
   and an explicit `<!-- OCR skipped: … -->` region in the report —
   never a silent empty region. Default remains byte-identical.
+
+## [0.3.1] - 2026-11-04
+
+- MCP server: all ten tools now declare the four tool annotations
+  (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`).
+- Release workflow auto-publishes to crates.io on release tags via
+  OIDC trusted publishing (crates.io auth action pinned).
+- README: M8ven Trust Index badge added to the header.
 
 ## [0.3.0] - 2026-11-03
 
@@ -338,5 +374,6 @@ a progressive-disclosure MCP server, and expanded Python bindings.
 [0.4.2]: https://github.com/shridhargsabat/razorpdf/releases/tag/v0.4.2
 [0.4.1]: https://github.com/shridhargsabat/razorpdf/releases/tag/v0.4.1
 [0.4.0]: https://github.com/shridhargsabat/razorpdf/releases/tag/v0.4.0
+[0.3.1]: https://github.com/shridhargsabat/razorpdf/releases/tag/v0.3.1
 [0.3.0]: https://github.com/shridhargsabat/razorpdf/releases/tag/v0.3.0
 [0.2.0]: https://github.com/shridhargsabat/razorpdf/releases/tag/v0.2.0
