@@ -33,9 +33,10 @@ use lopdf::{Dictionary, Object, ObjectId};
 use serde::Serialize;
 
 use crate::{
-    add_page_content, add_page_resource, escape_pdf_literal, expand_content_refs, fmt_num, load,
-    materialise_inherited_page_attrs, page_box, parse_page_range, save, winansi_byte,
-    winansi_bytes, EditError, MAX_EXPANDED_CONTENT_REFS,
+    add_page_content, add_page_resource, decode_content_guarded, escape_pdf_literal,
+    expand_content_refs, fmt_num, guard_content_parse, load, materialise_inherited_page_attrs,
+    page_box, parse_page_range, save, winansi_byte, winansi_bytes, ContentDecodeFailure, EditError,
+    MAX_EXPANDED_CONTENT_REFS,
 };
 
 /// One find/replace pair for [`replace_text`].
@@ -213,6 +214,113 @@ fn validate_color_named(color: [f32; 3], what: &str) -> Result<[f32; 3], EditErr
     Ok(color)
 }
 
+/// Serialise `doc` restricted to `selected` pages (the `/Pages`
+/// `/Kids`/`/Count` rewritten; other objects stay in the file but
+/// unreachable from the page tree). Extraction fallback only: the
+/// returned bytes name exactly the selected pages, in order.
+fn selected_pages_bytes(doc: &lopdf::Document, selected: &[usize]) -> Option<Vec<u8>> {
+    let mut filtered = doc.clone();
+    let pages = filtered.get_pages();
+    let kids: Vec<Object> = selected
+        .iter()
+        .filter_map(|n| pages.get(&(*n as u32)))
+        .map(|&id| Object::Reference(id))
+        .collect();
+    if kids.is_empty() || kids.len() != selected.len() {
+        return None;
+    }
+    let catalog_id = filtered.trailer.get(b"Root").ok()?.as_reference().ok()?;
+    let pages_id = {
+        let catalog = filtered.get_object(catalog_id).ok()?.as_dict().ok()?;
+        catalog.get(b"Pages").ok()?.as_reference().ok()?
+    };
+    let count = kids.len() as i64;
+    let node = filtered.get_object_mut(pages_id).ok()?.as_dict_mut().ok()?;
+    node.set("Kids", Object::Array(kids));
+    node.set("Count", Object::Integer(count));
+    let mut buf = Vec::new();
+    filtered.save_to(&mut buf).ok()?;
+    Some(buf)
+}
+
+/// Extract span geometry for the SELECTED pages only, in selected
+/// order. Whole-document extraction is tried first (unchanged
+/// common path). Core extraction panics are caught (a crafted
+/// inline image makes lopdf unwrap inside the core parser — N8)
+/// and whole-document failures fall back to extracting a
+/// selected-pages-only serialisation, so a broken/cyclic
+/// UNSELECTED page (its `/Contents` failing core with "page
+/// contents") cannot block an edit on other pages (0.4.7). When
+/// the fallback also fails, the ORIGINAL failure surfaces: an
+/// ordinary extraction error as [`EditError::Extract`] (unchanged
+/// behaviour for a broken selected page), a panic as a typed
+/// [`EditError::Parse`] naming the panic.
+fn extract_selected_pages(
+    doc: &lopdf::Document,
+    bytes: &[u8],
+    selected: &[usize],
+    input: &Path,
+) -> Result<Vec<razorpdf_core::RawPageElements>, EditError> {
+    let source = input.to_string_lossy().into_owned();
+    let whole = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        razorpdf_core::extractor::extract_document(bytes, &source)
+    }));
+    match whole {
+        Ok(Ok(pages)) => {
+            // Whole-document extraction is in DOCUMENT order, but
+            // `selected` preserves SPEC order (`parse_page_range`
+            // contract: "2,1" -> [2, 1]) and the caller zips the
+            // returned pages against it positionally. Reorder by
+            // page number so spec order survives; filtering in
+            // document order paired page 2's geometry with page 1
+            // (and vice versa), skipping every replacement.
+            let mut by_page_no: HashMap<usize, razorpdf_core::RawPageElements> = pages
+                .into_iter()
+                .enumerate()
+                .map(|(i, page)| (i + 1, page))
+                .collect();
+            Ok(selected
+                .iter()
+                .filter_map(|page_no| by_page_no.remove(page_no))
+                .collect())
+        }
+        first => {
+            if let Some(filtered_bytes) = selected_pages_bytes(doc, selected) {
+                let retry = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    razorpdf_core::extractor::extract_document(&filtered_bytes, &source)
+                }));
+                if let Ok(Ok(pages)) = retry {
+                    if pages.len() == selected.len() {
+                        return Ok(pages);
+                    }
+                }
+            }
+            match first {
+                Ok(Err(e)) => Err(EditError::Extract {
+                    path: input.to_path_buf(),
+                    reason: e.to_string(),
+                }),
+                Err(payload) => {
+                    let message = if let Some(text) = payload.downcast_ref::<&str>() {
+                        (*text).to_string()
+                    } else if let Some(text) = payload.downcast_ref::<String>() {
+                        text.clone()
+                    } else {
+                        "unknown panic payload".to_string()
+                    };
+                    Err(EditError::Parse {
+                        path: input.to_path_buf(),
+                        source: lopdf::Error::Syntax(format!(
+                            "content stream decoding panicked in the PDF parser: {message}"
+                        )),
+                    })
+                }
+                Ok(Ok(_)) => unreachable!("successful extraction handled above"),
+            }
+        }
+    }
+}
+
 /// Replace text occurrences in `input`, writing `out` (see module docs).
 ///
 /// `page_spec` is a 1-based range such as `"1-3,7"` (`None` = all pages).
@@ -315,18 +423,10 @@ pub fn replace_text_with_options(
             _ => bytes,
         }
     };
-    let pages =
-        razorpdf_core::extractor::extract_document(&extraction_bytes, &input.to_string_lossy())
-            .map_err(|e| EditError::Extract {
-                path: input.to_path_buf(),
-                reason: e.to_string(),
-            })?;
+    let pages = extract_selected_pages(&doc, &extraction_bytes, &selected, input)?;
 
     let mut collect_out = CollectOut::default();
-    for &page_no in &selected {
-        let Some(page) = pages.get(page_no - 1) else {
-            continue;
-        };
+    for (&page_no, page) in selected.iter().zip(&pages) {
         // Effective box [x0, y0, x1, y1] in PDF user space. Core spans
         // are relative to (x0, top=y1): tl_x = pdf_x - x0 and
         // tl_y = top - pdf_y, so converting back adds x0 / uses top.
@@ -901,8 +1001,21 @@ fn stream_shared_with_other_page(
 ) -> Result<bool, EditError> {
     let other_pages: Vec<ObjectId> = doc.get_pages().values().copied().collect();
     for page_id in other_pages {
-        if page_id != exclude_page && page_stream_ids(doc, page_id)?.contains(&stream_id) {
-            return Ok(true);
+        if page_id == exclude_page {
+            continue;
+        }
+        // An UNSELECTED page's broken/cyclic /Contents must not
+        // fail this page's edit (0.4.7): its contents are never
+        // validated here, only consulted for sharing. If they
+        // cannot be expanded, treat the stream as not shared
+        // through that page — the caller would only rewrite a
+        // stream that page cannot draw through expanded contents
+        // anyway. (The selected page's own contents still error
+        // in `page_stream_ids` at its call site.)
+        if let Ok(ids) = page_stream_ids(doc, page_id) {
+            if ids.contains(&stream_id) {
+                return Ok(true);
+            }
         }
     }
     Ok(false)
@@ -991,18 +1104,28 @@ fn blank_candidates(
         // as a bare operator (filtered/unknown data dropped) or with
         // a stream operand (unfiltered), and `Content::encode`
         // writes both forms corruptly. Such streams are never
-        // re-encoded; hits inside them are skipped.
+        // re-encoded; hits inside them are skipped. An ordinary
+        // decode/decompress failure keeps that skip behaviour, but
+        // a lopdf PANIC over crafted bytes (N8: `BI` with no
+        // colour-space key unwraps inside lopdf) is surfaced
+        // as a typed parse error via the crate's guarded decode —
+        // never propagated as a process panic.
         let mut contents: Vec<Content> = Vec::with_capacity(stream_ids.len());
         let mut stream_unsafe: Vec<bool> = Vec::with_capacity(stream_ids.len());
         for id in &stream_ids {
-            let raw = doc.get_object(*id).ok().and_then(|o| {
-                if let Object::Stream(s) = o {
-                    s.decompressed_content().ok()
-                } else {
-                    None
-                }
-            });
-            let decoded = raw.and_then(|bytes| Content::decode_strict(&bytes).ok());
+            let decoded = match doc.get_object(*id) {
+                Ok(Object::Stream(s)) => match decode_stream_guarded(s) {
+                    Ok(content) => Some(content),
+                    Err(ContentDecodeFailure::Error(_)) => None,
+                    Err(failure) => {
+                        return Err(EditError::Parse {
+                            path: input.to_path_buf(),
+                            source: failure.into_lopdf(),
+                        });
+                    }
+                },
+                _ => None,
+            };
             let unsafe_stream = match &decoded {
                 None => true,
                 Some(content) => content.operations.iter().any(|op| op.operator == "BI"),
@@ -1025,7 +1148,11 @@ fn blank_candidates(
             page_resources.as_ref(),
             &mut shown,
             &mut form_budget,
-        );
+        )
+        .map_err(|failure| EditError::Parse {
+            path: input.to_path_buf(),
+            source: failure.into_lopdf(),
+        })?;
         // Ranges to blank per (stream, op_index), plus the claim list:
         // (stream, op_index, byte range) already taken by an earlier
         // candidate on this page. A hit range may be blanked by
@@ -1164,11 +1291,20 @@ fn blank_candidates(
             // A stream another page also draws must never be
             // rewritten in place: blanking it would delete text
             // from that unselected page (and misreport a selected
-            // second page as untouched). Clone it, write the clone,
-            // and rewire only this page — the original stays intact
-            // for the other page, whose own turn (if selected)
-            // clones or rewrites it then.
-            if stream_shared_with_other_page(doc, page_id, stream_id)? {
+            // second page as untouched). The same applies when
+            // THIS page references the stream more than once
+            // (`/Contents [E A E]`): rewriting E in place would
+            // change every drawing of it on the page, including
+            // occurrences this edit did not claim (e.g. a rotated
+            // repeat reported skipped). Clone it, write the clone,
+            // and rewire only this page/position — the original
+            // stays intact for the other page/occurrence, whose
+            // own turn (if selected/claimed) clones or rewrites
+            // it then. Positions are rewired by index, so a
+            // repeated id in `current_ids` rewires only the
+            // touched slot.
+            let repeated_on_page = stream_ids.iter().filter(|&&id| id == stream_id).count() > 1;
+            if repeated_on_page || stream_shared_with_other_page(doc, page_id, stream_id)? {
                 if let Ok(Object::Stream(mut cloned)) = doc.get_object(stream_id).cloned() {
                     cloned.set_plain_content(encoded);
                     let _ = cloned.compress();
@@ -1360,59 +1496,647 @@ fn locate_hits(
     hits
 }
 
-/// Per-face base-14 advance widths for printable ASCII (codes
-/// 32..=126, thousandths of an em), taken from the URW base-35 AFM
-/// CharMetrics (`C <code> ; WX <w> ;` rows, NimbusSans/NimbusRoman
-/// under /usr/share/fonts/type1/urw-base35/ — metric-compatible
-/// with the Adobe base-14 faces). Every face that can be reached
-/// without a `/Widths` array has its own table: Bold/Italic faces
-/// differ from the regulars (Helvetica-Bold for 44 printable
-/// codes), and hyphen is 333 in every face. Helvetica-Oblique is
-/// metrically identical to Helvetica for these codes in the AFM,
-/// and Helvetica-BoldOblique identical to Helvetica-Bold; both
-/// alias their regular tables below. Courier faces are 600 for
-/// every printable code (see [`base14_face_width`]).
-const HELVETICA_ASCII: [u16; 95] = [
-    278, 278, 355, 556, 556, 889, 667, 222, 333, 333, 389, 584, 278, 333, 278, 278, 556, 556, 556,
-    556, 556, 556, 556, 556, 556, 556, 278, 278, 584, 584, 584, 556, 1015, 667, 667, 722, 722, 667,
-    611, 778, 722, 278, 500, 667, 556, 833, 722, 778, 667, 778, 722, 667, 611, 722, 667, 944, 667,
-    667, 611, 278, 278, 278, 469, 556, 222, 556, 556, 500, 556, 556, 278, 556, 556, 222, 222, 500,
-    222, 833, 556, 556, 556, 556, 333, 500, 278, 556, 500, 722, 500, 500, 500, 334, 260, 334, 584,
+/// Per-face base-14 advance widths keyed by WinAnsiEncoding code
+/// (0..=255, thousandths of an em), taken from the URW base-35 AFM
+/// CharMetrics by GLYPH NAME: for WinAnsi code `c`, the width is
+/// the AFM `WX` of the glyph WinAnsiEncoding assigns to `c`
+/// ([`WINANSI_GLYPH_NAMES`]), NOT the AFM row whose StandardEncoding
+/// `C` code equals `c` (0.4.6 N11: the tables previously followed
+/// StandardEncoding, so Helvetica `'` read 222 (`quoteright`)
+/// instead of 191 (`quotesingle`) and `` ` `` read 222
+/// (`quoteleft`) instead of 333 (`grave`), and every code above
+/// 126 fell back to a flat estimate although e.g. `\u{2019}` is
+/// 222). AFM glyphs the URW files name differently from
+/// WinAnsiEncoding (`multiply`/`divide` for `multiplication`/
+/// `division`) are aliased. WinAnsi codes with no glyph (controls,
+/// 0x81/0x8D/0x8F/0x90/0x9D, DEL) keep the historical family
+/// estimate (556 Helvetica faces, 500 Times faces). Courier faces
+/// are 600 for every glyph (see [`base14_face_width`]); the
+/// Oblique faces alias their regular tables, metrically identical
+/// in the AFM over the whole WinAnsi range.
+///
+/// A font that declares a different `/Encoding` is remapped glyph
+/// by glyph in [`font_widths_for_dict`] (StandardEncoding via
+/// [`STANDARD_GLYPH_NAMES`], `/Differences` by name), so these
+/// tables stay the single per-face glyph-width source.
+const WINANSI_GLYPH_NAMES: [Option<&'static str>; 256] = [
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    Some("space"),
+    Some("exclam"),
+    Some("quotedbl"),
+    Some("numbersign"),
+    Some("dollar"),
+    Some("percent"),
+    Some("ampersand"),
+    Some("quotesingle"),
+    Some("parenleft"),
+    Some("parenright"),
+    Some("asterisk"),
+    Some("plus"),
+    Some("comma"),
+    Some("hyphen"),
+    Some("period"),
+    Some("slash"),
+    Some("zero"),
+    Some("one"),
+    Some("two"),
+    Some("three"),
+    Some("four"),
+    Some("five"),
+    Some("six"),
+    Some("seven"),
+    Some("eight"),
+    Some("nine"),
+    Some("colon"),
+    Some("semicolon"),
+    Some("less"),
+    Some("equal"),
+    Some("greater"),
+    Some("question"),
+    Some("at"),
+    Some("A"),
+    Some("B"),
+    Some("C"),
+    Some("D"),
+    Some("E"),
+    Some("F"),
+    Some("G"),
+    Some("H"),
+    Some("I"),
+    Some("J"),
+    Some("K"),
+    Some("L"),
+    Some("M"),
+    Some("N"),
+    Some("O"),
+    Some("P"),
+    Some("Q"),
+    Some("R"),
+    Some("S"),
+    Some("T"),
+    Some("U"),
+    Some("V"),
+    Some("W"),
+    Some("X"),
+    Some("Y"),
+    Some("Z"),
+    Some("bracketleft"),
+    Some("backslash"),
+    Some("bracketright"),
+    Some("asciicircum"),
+    Some("underscore"),
+    Some("grave"),
+    Some("a"),
+    Some("b"),
+    Some("c"),
+    Some("d"),
+    Some("e"),
+    Some("f"),
+    Some("g"),
+    Some("h"),
+    Some("i"),
+    Some("j"),
+    Some("k"),
+    Some("l"),
+    Some("m"),
+    Some("n"),
+    Some("o"),
+    Some("p"),
+    Some("q"),
+    Some("r"),
+    Some("s"),
+    Some("t"),
+    Some("u"),
+    Some("v"),
+    Some("w"),
+    Some("x"),
+    Some("y"),
+    Some("z"),
+    Some("braceleft"),
+    Some("bar"),
+    Some("braceright"),
+    Some("asciitilde"),
+    None,
+    Some("Euro"),
+    None,
+    Some("quotesinglbase"),
+    Some("florin"),
+    Some("quotedblbase"),
+    Some("ellipsis"),
+    Some("dagger"),
+    Some("daggerdbl"),
+    Some("circumflex"),
+    Some("perthousand"),
+    Some("Scaron"),
+    Some("guilsinglleft"),
+    Some("OE"),
+    None,
+    Some("Zcaron"),
+    None,
+    None,
+    Some("quoteleft"),
+    Some("quoteright"),
+    Some("quotedblleft"),
+    Some("quotedblright"),
+    Some("bullet"),
+    Some("endash"),
+    Some("emdash"),
+    Some("tilde"),
+    Some("trademark"),
+    Some("scaron"),
+    Some("guilsinglright"),
+    Some("oe"),
+    None,
+    Some("zcaron"),
+    Some("Ydieresis"),
+    Some("space"),
+    Some("exclamdown"),
+    Some("cent"),
+    Some("sterling"),
+    Some("currency"),
+    Some("yen"),
+    Some("brokenbar"),
+    Some("section"),
+    Some("dieresis"),
+    Some("copyright"),
+    Some("ordfeminine"),
+    Some("guillemotleft"),
+    Some("logicalnot"),
+    Some("hyphen"),
+    Some("registered"),
+    Some("macron"),
+    Some("degree"),
+    Some("plusminus"),
+    Some("twosuperior"),
+    Some("threesuperior"),
+    Some("acute"),
+    Some("mu"),
+    Some("paragraph"),
+    Some("periodcentered"),
+    Some("cedilla"),
+    Some("onesuperior"),
+    Some("ordmasculine"),
+    Some("guillemotright"),
+    Some("onequarter"),
+    Some("onehalf"),
+    Some("threequarters"),
+    Some("questiondown"),
+    Some("Agrave"),
+    Some("Aacute"),
+    Some("Acircumflex"),
+    Some("Atilde"),
+    Some("Adieresis"),
+    Some("Aring"),
+    Some("AE"),
+    Some("Ccedilla"),
+    Some("Egrave"),
+    Some("Eacute"),
+    Some("Ecircumflex"),
+    Some("Edieresis"),
+    Some("Igrave"),
+    Some("Iacute"),
+    Some("Icircumflex"),
+    Some("Idieresis"),
+    Some("Eth"),
+    Some("Ntilde"),
+    Some("Ograve"),
+    Some("Oacute"),
+    Some("Ocircumflex"),
+    Some("Otilde"),
+    Some("Odieresis"),
+    Some("multiplication"),
+    Some("Oslash"),
+    Some("Ugrave"),
+    Some("Uacute"),
+    Some("Ucircumflex"),
+    Some("Udieresis"),
+    Some("Yacute"),
+    Some("Thorn"),
+    Some("germandbls"),
+    Some("agrave"),
+    Some("aacute"),
+    Some("acircumflex"),
+    Some("atilde"),
+    Some("adieresis"),
+    Some("aring"),
+    Some("ae"),
+    Some("ccedilla"),
+    Some("egrave"),
+    Some("eacute"),
+    Some("ecircumflex"),
+    Some("edieresis"),
+    Some("igrave"),
+    Some("iacute"),
+    Some("icircumflex"),
+    Some("idieresis"),
+    Some("eth"),
+    Some("ntilde"),
+    Some("ograve"),
+    Some("oacute"),
+    Some("ocircumflex"),
+    Some("otilde"),
+    Some("odieresis"),
+    Some("division"),
+    Some("oslash"),
+    Some("ugrave"),
+    Some("uacute"),
+    Some("ucircumflex"),
+    Some("udieresis"),
+    Some("yacute"),
+    Some("thorn"),
+    Some("ydieresis"),
 ];
-const HELVETICA_BOLD_ASCII: [u16; 95] = [
-    278, 333, 474, 556, 556, 889, 722, 278, 333, 333, 389, 584, 278, 333, 278, 278, 556, 556, 556,
-    556, 556, 556, 556, 556, 556, 556, 333, 333, 584, 584, 584, 611, 975, 722, 722, 722, 722, 667,
-    611, 778, 722, 278, 556, 722, 611, 833, 722, 778, 667, 778, 722, 667, 611, 722, 667, 944, 667,
-    667, 611, 333, 278, 333, 584, 556, 278, 556, 611, 556, 611, 556, 333, 611, 611, 278, 278, 556,
-    278, 889, 611, 611, 611, 611, 389, 556, 333, 611, 556, 778, 556, 556, 500, 389, 280, 389, 584,
+
+const STANDARD_GLYPH_NAMES: [Option<&'static str>; 256] = [
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    Some("space"),
+    Some("exclam"),
+    Some("quotedbl"),
+    Some("numbersign"),
+    Some("dollar"),
+    Some("percent"),
+    Some("ampersand"),
+    Some("quoteright"),
+    Some("parenleft"),
+    Some("parenright"),
+    Some("asterisk"),
+    Some("plus"),
+    Some("comma"),
+    Some("hyphen"),
+    Some("period"),
+    Some("slash"),
+    Some("zero"),
+    Some("one"),
+    Some("two"),
+    Some("three"),
+    Some("four"),
+    Some("five"),
+    Some("six"),
+    Some("seven"),
+    Some("eight"),
+    Some("nine"),
+    Some("colon"),
+    Some("semicolon"),
+    Some("less"),
+    Some("equal"),
+    Some("greater"),
+    Some("question"),
+    Some("at"),
+    Some("A"),
+    Some("B"),
+    Some("C"),
+    Some("D"),
+    Some("E"),
+    Some("F"),
+    Some("G"),
+    Some("H"),
+    Some("I"),
+    Some("J"),
+    Some("K"),
+    Some("L"),
+    Some("M"),
+    Some("N"),
+    Some("O"),
+    Some("P"),
+    Some("Q"),
+    Some("R"),
+    Some("S"),
+    Some("T"),
+    Some("U"),
+    Some("V"),
+    Some("W"),
+    Some("X"),
+    Some("Y"),
+    Some("Z"),
+    Some("bracketleft"),
+    Some("backslash"),
+    Some("bracketright"),
+    Some("asciicircum"),
+    Some("underscore"),
+    Some("quoteleft"),
+    Some("a"),
+    Some("b"),
+    Some("c"),
+    Some("d"),
+    Some("e"),
+    Some("f"),
+    Some("g"),
+    Some("h"),
+    Some("i"),
+    Some("j"),
+    Some("k"),
+    Some("l"),
+    Some("m"),
+    Some("n"),
+    Some("o"),
+    Some("p"),
+    Some("q"),
+    Some("r"),
+    Some("s"),
+    Some("t"),
+    Some("u"),
+    Some("v"),
+    Some("w"),
+    Some("x"),
+    Some("y"),
+    Some("z"),
+    Some("braceleft"),
+    Some("bar"),
+    Some("braceright"),
+    Some("asciitilde"),
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    Some("exclamdown"),
+    Some("cent"),
+    Some("sterling"),
+    Some("fraction"),
+    Some("yen"),
+    Some("florin"),
+    Some("section"),
+    Some("currency"),
+    Some("quotesingle"),
+    Some("quotedblleft"),
+    Some("guillemotleft"),
+    Some("guilsinglleft"),
+    Some("guilsinglright"),
+    Some("fi"),
+    Some("fl"),
+    None,
+    Some("endash"),
+    Some("dagger"),
+    Some("daggerdbl"),
+    Some("periodcentered"),
+    None,
+    Some("paragraph"),
+    Some("bullet"),
+    Some("quotesinglbase"),
+    Some("quotedblbase"),
+    Some("quotedblright"),
+    Some("guillemotright"),
+    Some("ellipsis"),
+    Some("perthousand"),
+    None,
+    Some("questiondown"),
+    None,
+    Some("grave"),
+    Some("acute"),
+    Some("circumflex"),
+    Some("tilde"),
+    Some("macron"),
+    Some("breve"),
+    Some("dotaccent"),
+    Some("dieresis"),
+    None,
+    Some("ring"),
+    Some("cedilla"),
+    None,
+    Some("hungarumlaut"),
+    Some("ogonek"),
+    Some("caron"),
+    Some("emdash"),
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    None,
+    Some("AE"),
+    None,
+    Some("ordfeminine"),
+    None,
+    None,
+    None,
+    None,
+    Some("Lslash"),
+    Some("Oslash"),
+    Some("OE"),
+    Some("ordmasculine"),
+    None,
+    None,
+    None,
+    None,
+    None,
+    Some("ae"),
+    None,
+    None,
+    None,
+    Some("dotlessi"),
+    None,
+    None,
+    Some("lslash"),
+    Some("oslash"),
+    Some("oe"),
+    Some("germandbls"),
+    None,
+    None,
+    None,
+    None,
 ];
-const TIMES_ASCII: [u16; 95] = [
-    250, 333, 408, 500, 500, 833, 778, 333, 333, 333, 500, 564, 250, 333, 250, 278, 500, 500, 500,
-    500, 500, 500, 500, 500, 500, 500, 278, 278, 564, 564, 564, 444, 921, 722, 667, 667, 722, 611,
-    556, 722, 722, 333, 389, 722, 611, 889, 722, 722, 556, 722, 667, 556, 611, 722, 722, 944, 722,
-    722, 611, 333, 278, 333, 469, 500, 333, 444, 500, 444, 500, 444, 333, 500, 500, 278, 278, 500,
-    278, 778, 500, 500, 500, 500, 333, 389, 278, 500, 500, 722, 500, 500, 444, 480, 200, 480, 541,
+
+const HELVETICA_WINANSI: [u16; 256] = [
+    556, 556, 556, 556, 556, 556, 556, 556, 556, 556, 556, 556, 556, 556, 556, 556, 556, 556, 556,
+    556, 556, 556, 556, 556, 556, 556, 556, 556, 556, 556, 556, 556, 278, 278, 355, 556, 556, 889,
+    667, 191, 333, 333, 389, 584, 278, 333, 278, 278, 556, 556, 556, 556, 556, 556, 556, 556, 556,
+    556, 278, 278, 584, 584, 584, 556, 1015, 667, 667, 722, 722, 667, 611, 778, 722, 278, 500, 667,
+    556, 833, 722, 778, 667, 778, 722, 667, 611, 722, 667, 944, 667, 667, 611, 278, 278, 278, 469,
+    556, 333, 556, 556, 500, 556, 556, 278, 556, 556, 222, 222, 500, 222, 833, 556, 556, 556, 556,
+    333, 500, 278, 556, 500, 722, 500, 500, 500, 334, 260, 334, 584, 556, 556, 556, 222, 556, 333,
+    1000, 556, 556, 333, 1000, 667, 333, 1000, 556, 611, 556, 556, 222, 222, 333, 333, 350, 556,
+    1000, 333, 1000, 500, 333, 944, 556, 500, 667, 278, 333, 556, 556, 556, 556, 260, 556, 333,
+    737, 370, 556, 584, 333, 737, 333, 400, 584, 333, 333, 333, 556, 537, 278, 333, 333, 365, 556,
+    834, 834, 834, 611, 667, 667, 667, 667, 667, 667, 1000, 722, 667, 667, 667, 667, 278, 278, 278,
+    278, 722, 722, 778, 778, 778, 778, 778, 584, 778, 722, 722, 722, 722, 667, 667, 611, 556, 556,
+    556, 556, 556, 556, 889, 500, 556, 556, 556, 556, 278, 278, 278, 278, 556, 556, 556, 556, 556,
+    556, 556, 584, 611, 556, 556, 556, 556, 500, 556, 500,
 ];
-const TIMES_BOLD_ASCII: [u16; 95] = [
-    250, 333, 555, 500, 500, 1000, 833, 333, 333, 333, 500, 570, 250, 333, 250, 278, 500, 500, 500,
-    500, 500, 500, 500, 500, 500, 500, 333, 333, 570, 570, 570, 500, 930, 722, 667, 722, 722, 667,
-    611, 778, 778, 389, 500, 778, 667, 944, 722, 778, 611, 778, 722, 556, 667, 722, 722, 1000, 722,
-    722, 667, 333, 278, 333, 581, 500, 333, 500, 556, 444, 556, 444, 333, 500, 556, 278, 333, 556,
-    278, 833, 556, 500, 556, 556, 444, 389, 333, 556, 500, 722, 500, 500, 444, 394, 220, 394, 520,
+
+const HELVETICA_BOLD_WINANSI: [u16; 256] = [
+    556, 556, 556, 556, 556, 556, 556, 556, 556, 556, 556, 556, 556, 556, 556, 556, 556, 556, 556,
+    556, 556, 556, 556, 556, 556, 556, 556, 556, 556, 556, 556, 556, 278, 333, 474, 556, 556, 889,
+    722, 238, 333, 333, 389, 584, 278, 333, 278, 278, 556, 556, 556, 556, 556, 556, 556, 556, 556,
+    556, 333, 333, 584, 584, 584, 611, 975, 722, 722, 722, 722, 667, 611, 778, 722, 278, 556, 722,
+    611, 833, 722, 778, 667, 778, 722, 667, 611, 722, 667, 944, 667, 667, 611, 333, 278, 333, 584,
+    556, 333, 556, 611, 556, 611, 556, 333, 611, 611, 278, 278, 556, 278, 889, 611, 611, 611, 611,
+    389, 556, 333, 611, 556, 778, 556, 556, 500, 389, 280, 389, 584, 556, 556, 556, 278, 556, 500,
+    1000, 556, 556, 333, 1000, 667, 333, 1000, 556, 611, 556, 556, 278, 278, 500, 500, 350, 556,
+    1000, 333, 1000, 556, 333, 944, 556, 500, 667, 278, 333, 556, 556, 556, 556, 280, 556, 333,
+    737, 370, 556, 584, 333, 737, 333, 400, 584, 333, 333, 333, 611, 556, 278, 333, 333, 365, 556,
+    834, 834, 834, 611, 722, 722, 722, 722, 722, 722, 1000, 722, 667, 667, 667, 667, 278, 278, 278,
+    278, 722, 722, 778, 778, 778, 778, 778, 584, 778, 722, 722, 722, 722, 667, 667, 611, 556, 556,
+    556, 556, 556, 556, 889, 556, 556, 556, 556, 556, 278, 278, 278, 278, 611, 611, 611, 611, 611,
+    611, 611, 584, 611, 611, 611, 611, 611, 556, 611, 556,
 ];
-const TIMES_ITALIC_ASCII: [u16; 95] = [
-    250, 333, 420, 500, 500, 833, 778, 333, 333, 333, 500, 675, 250, 333, 250, 278, 500, 500, 500,
-    500, 500, 500, 500, 500, 500, 500, 333, 333, 675, 675, 675, 500, 920, 611, 611, 667, 722, 611,
-    611, 722, 722, 333, 444, 667, 556, 833, 667, 722, 611, 722, 611, 500, 556, 722, 611, 833, 611,
-    556, 556, 389, 278, 389, 422, 500, 333, 500, 500, 444, 500, 444, 278, 500, 500, 278, 278, 444,
-    278, 722, 500, 500, 500, 500, 389, 389, 278, 500, 444, 667, 444, 444, 389, 400, 275, 400, 541,
+
+const TIMES_WINANSI: [u16; 256] = [
+    500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 500,
+    500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 250, 333, 408, 500, 500, 833,
+    778, 180, 333, 333, 500, 564, 250, 333, 250, 278, 500, 500, 500, 500, 500, 500, 500, 500, 500,
+    500, 278, 278, 564, 564, 564, 444, 921, 722, 667, 667, 722, 611, 556, 722, 722, 333, 389, 722,
+    611, 889, 722, 722, 556, 722, 667, 556, 611, 722, 722, 944, 722, 722, 611, 333, 278, 333, 469,
+    500, 333, 444, 500, 444, 500, 444, 333, 500, 500, 278, 278, 500, 278, 778, 500, 500, 500, 500,
+    333, 389, 278, 500, 500, 722, 500, 500, 444, 480, 200, 480, 541, 500, 500, 500, 333, 500, 444,
+    1000, 500, 500, 333, 1000, 556, 333, 889, 500, 611, 500, 500, 333, 333, 444, 444, 350, 500,
+    1000, 333, 980, 389, 333, 722, 500, 444, 722, 250, 333, 500, 500, 500, 500, 200, 500, 333, 760,
+    276, 500, 564, 333, 760, 333, 400, 564, 300, 300, 333, 500, 453, 250, 333, 300, 310, 500, 750,
+    750, 750, 444, 722, 722, 722, 722, 722, 722, 889, 667, 611, 611, 611, 611, 333, 333, 333, 333,
+    722, 722, 722, 722, 722, 722, 722, 564, 722, 722, 722, 722, 722, 722, 556, 500, 444, 444, 444,
+    444, 444, 444, 667, 444, 444, 444, 444, 444, 278, 278, 278, 278, 500, 500, 500, 500, 500, 500,
+    500, 564, 500, 500, 500, 500, 500, 500, 500, 500,
 ];
-const TIMES_BOLD_ITALIC_ASCII: [u16; 95] = [
-    250, 389, 555, 500, 500, 833, 778, 333, 333, 333, 500, 570, 250, 333, 250, 278, 500, 500, 500,
-    500, 500, 500, 500, 500, 500, 500, 333, 333, 570, 570, 570, 500, 832, 667, 667, 667, 722, 667,
-    667, 722, 778, 389, 500, 667, 611, 889, 722, 722, 611, 722, 667, 556, 611, 722, 667, 889, 667,
-    611, 611, 333, 278, 333, 570, 500, 333, 500, 500, 444, 500, 444, 333, 500, 556, 278, 278, 500,
-    278, 778, 556, 500, 500, 500, 389, 389, 278, 556, 444, 667, 500, 444, 389, 348, 220, 348, 570,
+
+const TIMES_BOLD_WINANSI: [u16; 256] = [
+    500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 500,
+    500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 250, 333, 555, 500, 500, 1000,
+    833, 278, 333, 333, 500, 570, 250, 333, 250, 278, 500, 500, 500, 500, 500, 500, 500, 500, 500,
+    500, 333, 333, 570, 570, 570, 500, 930, 722, 667, 722, 722, 667, 611, 778, 778, 389, 500, 778,
+    667, 944, 722, 778, 611, 778, 722, 556, 667, 722, 722, 1000, 722, 722, 667, 333, 278, 333, 581,
+    500, 333, 500, 556, 444, 556, 444, 333, 500, 556, 278, 333, 556, 278, 833, 556, 500, 556, 556,
+    444, 389, 333, 556, 500, 722, 500, 500, 444, 394, 220, 394, 520, 500, 500, 500, 333, 500, 500,
+    1000, 500, 500, 333, 1000, 556, 333, 1000, 500, 667, 500, 500, 333, 333, 500, 500, 350, 500,
+    1000, 333, 1000, 389, 333, 722, 500, 444, 722, 250, 333, 500, 500, 500, 500, 220, 500, 333,
+    747, 300, 500, 570, 333, 747, 333, 400, 570, 300, 300, 333, 556, 540, 250, 333, 300, 330, 500,
+    750, 750, 750, 500, 722, 722, 722, 722, 722, 722, 1000, 722, 667, 667, 667, 667, 389, 389, 389,
+    389, 722, 722, 778, 778, 778, 778, 778, 570, 778, 722, 722, 722, 722, 722, 611, 556, 500, 500,
+    500, 500, 500, 500, 722, 444, 444, 444, 444, 444, 278, 278, 278, 278, 500, 556, 500, 500, 500,
+    500, 500, 570, 500, 556, 556, 556, 556, 500, 556, 500,
+];
+
+const TIMES_ITALIC_WINANSI: [u16; 256] = [
+    500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 500,
+    500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 250, 333, 420, 500, 500, 833,
+    778, 214, 333, 333, 500, 675, 250, 333, 250, 278, 500, 500, 500, 500, 500, 500, 500, 500, 500,
+    500, 333, 333, 675, 675, 675, 500, 920, 611, 611, 667, 722, 611, 611, 722, 722, 333, 444, 667,
+    556, 833, 667, 722, 611, 722, 611, 500, 556, 722, 611, 833, 611, 556, 556, 389, 278, 389, 422,
+    500, 333, 500, 500, 444, 500, 444, 278, 500, 500, 278, 278, 444, 278, 722, 500, 500, 500, 500,
+    389, 389, 278, 500, 444, 667, 444, 444, 389, 400, 275, 400, 541, 500, 500, 500, 333, 500, 556,
+    889, 500, 500, 333, 1000, 500, 333, 944, 500, 556, 500, 500, 333, 333, 556, 556, 350, 500, 889,
+    333, 980, 389, 333, 667, 500, 389, 556, 250, 389, 500, 500, 500, 500, 275, 500, 333, 760, 276,
+    500, 675, 333, 760, 333, 400, 675, 300, 300, 333, 500, 523, 250, 333, 300, 310, 500, 750, 750,
+    750, 500, 611, 611, 611, 611, 611, 611, 889, 667, 611, 611, 611, 611, 333, 333, 333, 333, 722,
+    667, 722, 722, 722, 722, 722, 675, 722, 722, 722, 722, 722, 556, 611, 500, 500, 500, 500, 500,
+    500, 500, 667, 444, 444, 444, 444, 444, 278, 278, 278, 278, 500, 500, 500, 500, 500, 500, 500,
+    675, 500, 500, 500, 500, 500, 444, 500, 444,
+];
+
+const TIMES_BOLD_ITALIC_WINANSI: [u16; 256] = [
+    500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 500,
+    500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 250, 389, 555, 500, 500, 833,
+    778, 278, 333, 333, 500, 570, 250, 333, 250, 278, 500, 500, 500, 500, 500, 500, 500, 500, 500,
+    500, 333, 333, 570, 570, 570, 500, 832, 667, 667, 667, 722, 667, 667, 722, 778, 389, 500, 667,
+    611, 889, 722, 722, 611, 722, 667, 556, 611, 722, 667, 889, 667, 611, 611, 333, 278, 333, 570,
+    500, 333, 500, 500, 444, 500, 444, 333, 500, 556, 278, 278, 500, 278, 778, 556, 500, 500, 500,
+    389, 389, 278, 556, 444, 667, 500, 444, 389, 348, 220, 348, 570, 500, 500, 500, 333, 500, 500,
+    1000, 500, 500, 333, 1000, 556, 333, 944, 500, 611, 500, 500, 333, 333, 500, 500, 350, 500,
+    1000, 333, 1000, 389, 333, 722, 500, 389, 611, 250, 389, 500, 500, 500, 500, 220, 500, 333,
+    747, 266, 500, 606, 333, 747, 333, 400, 570, 300, 300, 333, 576, 500, 250, 333, 300, 300, 500,
+    750, 750, 750, 500, 667, 667, 667, 667, 667, 667, 944, 667, 667, 667, 667, 667, 389, 389, 389,
+    389, 722, 722, 722, 722, 722, 722, 722, 570, 722, 722, 722, 722, 722, 611, 611, 500, 500, 500,
+    500, 500, 500, 500, 722, 444, 444, 444, 444, 444, 278, 278, 278, 278, 500, 556, 500, 500, 500,
+    500, 500, 570, 500, 556, 556, 556, 556, 444, 500, 444,
 ];
 
 /// Base-14 face a font belongs to, by `/BaseFont` name.
@@ -1452,49 +2176,162 @@ fn base14_face_of(base_font: &str) -> Base14Face {
     }
 }
 
-/// Printable-ASCII table for a face (`None` for Courier, whose
-/// every printable glyph is 600 wide in the AFM).
-fn base14_ascii_table(face: Base14Face) -> Option<&'static [u16; 95]> {
+/// WinAnsi width table for a face (`None` for Courier, whose
+/// every glyph is 600 wide in the AFM).
+fn base14_winansi_table(face: Base14Face) -> Option<&'static [u16; 256]> {
     Some(match face {
-        Base14Face::Helvetica | Base14Face::HelveticaOblique => &HELVETICA_ASCII,
-        Base14Face::HelveticaBold | Base14Face::HelveticaBoldOblique => &HELVETICA_BOLD_ASCII,
-        Base14Face::TimesRoman => &TIMES_ASCII,
-        Base14Face::TimesBold => &TIMES_BOLD_ASCII,
-        Base14Face::TimesItalic => &TIMES_ITALIC_ASCII,
-        Base14Face::TimesBoldItalic => &TIMES_BOLD_ITALIC_ASCII,
+        Base14Face::Helvetica | Base14Face::HelveticaOblique => &HELVETICA_WINANSI,
+        Base14Face::HelveticaBold | Base14Face::HelveticaBoldOblique => &HELVETICA_BOLD_WINANSI,
+        Base14Face::TimesRoman => &TIMES_WINANSI,
+        Base14Face::TimesBold => &TIMES_BOLD_WINANSI,
+        Base14Face::TimesItalic => &TIMES_ITALIC_WINANSI,
+        Base14Face::TimesBoldItalic => &TIMES_BOLD_ITALIC_WINANSI,
         Base14Face::Courier => return None,
     })
 }
 
-/// Advance width of one byte for a base-14 face, in thousandths
-/// of an em. Printable ASCII uses the face's AFM table; other
-/// bytes keep the historical estimates (556 Helvetica faces, 500
-/// Times faces, 600 Courier).
+/// Advance width of one WinAnsi byte for a base-14 face, in
+/// thousandths of an em, from the face's AFM table (Courier: 600
+/// for every glyph).
 fn base14_face_width(face: Base14Face, byte: u8) -> f64 {
-    if let Some(table) = base14_ascii_table(face) {
-        if (32..=126).contains(&byte) {
-            return f64::from(table[usize::from(byte - 32)]);
+    if let Some(table) = base14_winansi_table(face) {
+        return f64::from(table[usize::from(byte)]);
+    }
+    600.0
+}
+
+/// Width of a named glyph for a face, via the glyph's WinAnsi
+/// code when it has one, else via the small set of AFM glyphs
+/// WinAnsiEncoding does not carry (the StandardEncoding-only
+/// ligatures/accents below). `None` for names no table knows, so
+/// callers keep their previous estimate for that code.
+fn glyph_width(face: Base14Face, name: &str) -> Option<f64> {
+    if let Some(code) = WINANSI_GLYPH_NAMES.iter().position(|g| *g == Some(name)) {
+        return Some(base14_face_width(face, code as u8));
+    }
+    if face == Base14Face::Courier {
+        return match name {
+            "Lslash" | "breve" | "caron" | "dotaccent" | "dotlessi" | "fi" | "fl" | "fraction"
+            | "hungarumlaut" | "lslash" | "ogonek" | "ring" => Some(600.0),
+            _ => None,
+        };
+    }
+    let width: u16 = match (face, name) {
+        (_, "breve" | "caron" | "dotaccent" | "hungarumlaut" | "ogonek" | "ring") => 333,
+        (_, "dotlessi") => 278,
+        (Base14Face::Helvetica | Base14Face::HelveticaOblique, "fraction") => 278,
+        (Base14Face::Helvetica, "fi" | "fl") => 500,
+        (Base14Face::HelveticaBold | Base14Face::HelveticaBoldOblique, "fi" | "fl") => 611,
+        (Base14Face::Helvetica | Base14Face::HelveticaOblique, "Lslash") => 556,
+        (Base14Face::HelveticaBold | Base14Face::HelveticaBoldOblique, "Lslash") => 611,
+        (Base14Face::Helvetica, "lslash") => 222,
+        (Base14Face::HelveticaBold | Base14Face::HelveticaBoldOblique, "lslash") => 278,
+        (Base14Face::TimesRoman, "fi" | "fl") => 556,
+        (Base14Face::TimesBold, "fi" | "fl") => 556,
+        (Base14Face::TimesItalic, "fi" | "fl") => 500,
+        (Base14Face::TimesBoldItalic, "fi" | "fl") => 556,
+        (Base14Face::TimesRoman, "Lslash") => 611,
+        (Base14Face::TimesBold, "Lslash") => 667,
+        (Base14Face::TimesItalic, "Lslash") => 556,
+        (Base14Face::TimesBoldItalic, "Lslash") => 611,
+        (Base14Face::TimesRoman, "lslash") => 278,
+        (Base14Face::TimesBold, "lslash") => 278,
+        (Base14Face::TimesItalic, "lslash") => 278,
+        (Base14Face::TimesBoldItalic, "lslash") => 278,
+        (_, "fraction") => 167,
+        _ => return None,
+    };
+    Some(f64::from(width))
+}
+
+/// Remap `widths` (WinAnsi-keyed) through a font's declared
+/// `/Encoding`: StandardEncoding selects the Standard glyph at
+/// each code, an encoding dictionary applies its `/BaseEncoding`
+/// and then `/Differences` by glyph name. WinAnsiEncoding and
+/// PDFDocEncoding agree with the tables on every glyph this crate
+/// draws or matches; MacRomanEncoding is not remapped (its high
+/// half differs — a font using it without `/Widths` keeps the
+/// WinAnsi estimates, as before this fix).
+fn apply_font_encoding(
+    doc: &lopdf::Document,
+    dict: &Dictionary,
+    effective: &Dictionary,
+    face: Base14Face,
+    widths: &mut FontWidths,
+) {
+    fn apply_standard(face: Base14Face, widths: &mut FontWidths) {
+        for (code, glyph) in STANDARD_GLYPH_NAMES.iter().enumerate() {
+            if let Some(name) = glyph {
+                if let Some(w) = glyph_width(face, name) {
+                    widths[code] = w;
+                }
+            }
         }
     }
-    match face {
-        Base14Face::Courier => 600.0,
-        Base14Face::TimesRoman
-        | Base14Face::TimesBold
-        | Base14Face::TimesItalic
-        | Base14Face::TimesBoldItalic => 500.0,
-        _ => 556.0,
+    let encoding = dict
+        .get(b"Encoding")
+        .ok()
+        .or_else(|| effective.get(b"Encoding").ok());
+    let Some(encoding) = encoding.map(|o| resolve_ref(doc, o)).cloned() else {
+        return;
+    };
+    match &encoding {
+        Object::Name(name) => {
+            if name.as_slice() == b"StandardEncoding" {
+                apply_standard(face, widths);
+            }
+        }
+        Object::Dictionary(enc) => {
+            let base_is_standard = matches!(
+                enc.get(b"BaseEncoding")
+                    .ok()
+                    .map(|o| resolve_ref(doc, o)),
+                Some(Object::Name(name)) if name.as_slice() == b"StandardEncoding"
+            );
+            if base_is_standard {
+                apply_standard(face, widths);
+            }
+            let Some(Object::Array(diffs)) =
+                enc.get(b"Differences").ok().map(|o| resolve_ref(doc, o))
+            else {
+                return;
+            };
+            let mut code: usize = 0;
+            for item in diffs {
+                match resolve_ref(doc, item) {
+                    Object::Integer(v) => {
+                        code = usize::try_from(*v).unwrap_or(usize::MAX);
+                    }
+                    Object::Real(v) => {
+                        code = if *v >= 0.0 && v.fract() == 0.0 {
+                            *v as usize
+                        } else {
+                            usize::MAX
+                        };
+                    }
+                    Object::Name(name) if code < widths.len() => {
+                        if let Ok(glyph) = std::str::from_utf8(name) {
+                            if let Some(w) = glyph_width(face, glyph) {
+                                widths[code] = w;
+                            }
+                        }
+                        code += 1;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        _ => {}
     }
 }
 
-/// Helvetica (regular face) advance width of one byte — the face
-/// drawn replacement text is set in, so fitting and TJ-preservation
-/// math for the replacement itself always uses this table.
+/// Helvetica (regular face) WinAnsi advance width of one byte —
+/// the face/encoding drawn replacement text is set in (see the
+/// font dictionary built in `replace_text_with_options`), so
+/// fitting and TJ-preservation math for the replacement itself
+/// always uses this table.
 fn helvetica_width(byte: u8) -> u32 {
-    if (32..=126).contains(&byte) {
-        u32::from(HELVETICA_ASCII[usize::from(byte - 32)])
-    } else {
-        556
-    }
+    u32::from(HELVETICA_WINANSI[usize::from(byte)])
 }
 
 fn helvetica_widths() -> FontWidths {
@@ -1593,7 +2430,13 @@ fn font_widths_for_dict(doc: &lopdf::Document, dict: &Dictionary) -> FontWidths 
             }
         })
         .unwrap_or_default();
-    let mut widths = face_widths(base14_face_of(&base_font));
+    let face = base14_face_of(&base_font);
+    let mut widths = face_widths(face);
+    // Key the face table by the font's ACTUAL encoding (WinAnsi is
+    // the default this crate matches/draws in; an explicit
+    // StandardEncoding or /Differences remaps by glyph name) —
+    // before any /Widths override, which is already per-code.
+    apply_font_encoding(doc, dict, effective, face, &mut widths);
     let first_char = effective
         .get(b"FirstChar")
         .ok()
@@ -1937,6 +2780,18 @@ impl ScanState {
     }
 }
 
+/// Strictly decode one stream's content under the crate's panic
+/// guard (N8): decompression and `decode_strict` both run inside
+/// `catch_unwind`, so a crafted inline image (missing keys lopdf
+/// unwraps) becomes [`ContentDecodeFailure::Panic`] instead of
+/// aborting the process. Ordinary failures stay
+/// [`ContentDecodeFailure::Error`] for callers that skip the
+/// stream.
+fn decode_stream_guarded(stream: &lopdf::Stream) -> Result<Content, ContentDecodeFailure> {
+    let bytes = guard_content_parse(|| stream.decompressed_content())?;
+    decode_content_guarded(&bytes, true)
+}
+
 /// Scan decoded page streams for text-showing ops, tracking
 /// CTM/Tm/Tlm, the current font (for `/Widths`), `Tc`/`Tw`/`Tz`,
 /// and the `q`/`Q` save/restore of the whole text state.
@@ -1951,7 +2806,7 @@ fn scan_shown_text(
     resources: Option<&Object>,
     out: &mut Vec<ShownText>,
     budget: &mut usize,
-) {
+) -> Result<(), ContentDecodeFailure> {
     let fonts = resources.map_or_else(HashMap::new, |r| font_widths_map(doc, r));
     let xobjects =
         resources.map_or_else(HashMap::new, |r| resource_category_map(doc, r, b"XObject"));
@@ -1969,8 +2824,9 @@ fn scan_shown_text(
             budget,
             &mut state,
             out,
-        );
+        )?;
     }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1986,7 +2842,7 @@ fn scan_ops(
     budget: &mut usize,
     state: &mut ScanState,
     out: &mut Vec<ShownText>,
-) {
+) -> Result<(), ContentDecodeFailure> {
     for (op_index, op) in operations.iter().enumerate() {
         match op.operator.as_str() {
             // `q`/`Q` save and restore the whole graphics state,
@@ -2082,16 +2938,20 @@ fn scan_ops(
                 advance(state, op, fonts);
             }
             "Do" if !op.operands.is_empty() => {
-                scan_form_xobject(doc, op, &state.ctm, xobjects, resources, depth, budget, out);
+                scan_form_xobject(doc, op, &state.ctm, xobjects, resources, depth, budget, out)?;
             }
             _ => {}
         }
     }
+    Ok(())
 }
 
 /// Scan one Form XObject invoked by `Do` (see `scan_shown_text`).
 /// Image XObjects and undecodable forms are skipped; the invoker's
-/// text state is untouched (a form executes in its own state).
+/// text state is untouched (a form executes in its own state). A
+/// lopdf panic over the form's crafted bytes (N8) propagates as
+/// [`ContentDecodeFailure::Panic`] so the caller surfaces a typed
+/// parse error instead of dying inside the parser.
 #[allow(clippy::too_many_arguments)]
 fn scan_form_xobject(
     doc: &lopdf::Document,
@@ -2102,25 +2962,25 @@ fn scan_form_xobject(
     depth: usize,
     budget: &mut usize,
     out: &mut Vec<ShownText>,
-) {
+) -> Result<(), ContentDecodeFailure> {
     if depth >= MAX_FORM_DEPTH || *budget == 0 {
-        return;
+        return Ok(());
     }
     let Some(Object::Name(name)) = op.operands.first() else {
-        return;
+        return Ok(());
     };
     let Some(obj) = xobjects.get(name) else {
-        return;
+        return Ok(());
     };
     let Object::Stream(stream) = resolve_ref(doc, obj) else {
-        return;
+        return Ok(());
     };
     let is_form = matches!(
         stream.dict.get(b"Subtype").ok().map(|o| resolve_ref(doc, o)),
         Some(Object::Name(subtype)) if subtype.as_slice() == b"Form"
     );
     if !is_form {
-        return;
+        return Ok(());
     }
     // The attempt itself consumes budget, before any decode: a form
     // that fails to decode (corrupt filter / unparseable content)
@@ -2137,12 +2997,12 @@ fn scan_form_xobject(
         ],
         _ => IDENTITY,
     };
-    let Some(content) = stream
-        .decompressed_content()
-        .ok()
-        .and_then(|bytes| Content::decode_strict(&bytes).ok())
-    else {
-        return;
+    let content = match decode_stream_guarded(stream) {
+        Ok(content) => content,
+        // Ordinary decode/decompress failure: skip this form, as
+        // before. A lopdf panic over crafted bytes (N8) propagates.
+        Err(ContentDecodeFailure::Error(_)) => return Ok(()),
+        Err(failure) => return Err(failure),
     };
     let form_resources: Option<Object> = stream
         .dict
@@ -2169,7 +3029,7 @@ fn scan_form_xobject(
         budget,
         &mut form_state,
         out,
-    );
+    )
 }
 
 fn shown_bytes(op: &Operation) -> Vec<u8> {
@@ -3390,7 +4250,8 @@ mod tests {
         }];
         let mut budget = MAX_FORM_EXPANSIONS;
         let mut out = Vec::new();
-        scan_shown_text(&doc, &contents, Some(&resources), &mut out, &mut budget);
+        scan_shown_text(&doc, &contents, Some(&resources), &mut out, &mut budget)
+            .expect("scan shown text");
         assert_eq!(out.len(), 1, "good form must be scanned");
         assert!(
             out[0].bytes.windows(4).any(|w| w == b"GOOD"),
@@ -3406,7 +4267,8 @@ mod tests {
         let contents = vec![Content { operations: ops }];
         let mut budget = MAX_FORM_EXPANSIONS;
         let mut out = Vec::new();
-        scan_shown_text(&doc, &contents, Some(&resources), &mut out, &mut budget);
+        scan_shown_text(&doc, &contents, Some(&resources), &mut out, &mut budget)
+            .expect("scan shown text");
         assert_eq!(
             budget, 0,
             "undecodable attempts must consume the expansion budget"
@@ -3673,29 +4535,34 @@ mod tests {
     // ---- 0.4.5 fix B (N3/N4/N5) -------------------------------------
     //
     // AFM reference widths (thousandths of an em) for character codes
-    // 32..=126, transcribed from the URW base-35 AFM CharMetrics
-    // (`C <code> ; WX <w>`) shipped on the host under
-    // /usr/share/fonts/type1/urw-base35/: NimbusSans-Regular/-Bold/
-    // -Italic (metric-compatible with Helvetica/-Bold/-Oblique),
-    // NimbusRoman-Regular/-Bold/-Italic/-BoldItalic (Times-Roman/
-    // -Bold/-Italic/-BoldItalic) and NimbusMonoPS-* (Courier family,
-    // every printable glyph 600). These are the reviewer-published
-    // values the built-in tables claim to be; they are embedded here
-    // independently of the production tables.
+    // 32..=126 under WinAnsiEncoding, transcribed from the URW
+    // base-35 AFM CharMetrics shipped on the host under
+    // /usr/share/fonts/type1/urw-base35/ — NOT by AFM `C` code: the
+    // AFM `C` number is the glyph's StandardEncoding code, so the
+    // width for a WinAnsi code is taken from the AFM row NAMED by
+    // the WinAnsi glyph for that code (NimbusSans-Regular/-Bold/
+    // -Italic/-BoldItalic for the Helvetica faces, NimbusRoman-*
+    // for the Times faces, NimbusMonoPS-* for Courier). Standard
+    // and WinAnsi agree on glyphs for codes 32..=126 except 39
+    // (Standard `quoteright` vs WinAnsi `quotesingle`, AFM C169)
+    // and 96 (Standard `quoteleft` vs WinAnsi `grave`, AFM C193);
+    // those two entries per face below are the named-row values
+    // (0.4.6 N11). These tables are embedded independently of the
+    // production tables.
 
     const AFM_HELVETICA: [u32; 95] = [
-        278, 278, 355, 556, 556, 889, 667, 222, 333, 333, 389, 584, 278, 333, 278, 278, 556, 556,
+        278, 278, 355, 556, 556, 889, 667, 191, 333, 333, 389, 584, 278, 333, 278, 278, 556, 556,
         556, 556, 556, 556, 556, 556, 556, 556, 278, 278, 584, 584, 584, 556, 1015, 667, 667, 722,
         722, 667, 611, 778, 722, 278, 500, 667, 556, 833, 722, 778, 667, 778, 722, 667, 611, 722,
-        667, 944, 667, 667, 611, 278, 278, 278, 469, 556, 222, 556, 556, 500, 556, 556, 278, 556,
+        667, 944, 667, 667, 611, 278, 278, 278, 469, 556, 333, 556, 556, 500, 556, 556, 278, 556,
         556, 222, 222, 500, 222, 833, 556, 556, 556, 556, 333, 500, 278, 556, 500, 722, 500, 500,
         500, 334, 260, 334, 584,
     ];
     const AFM_HELVETICA_BOLD: [u32; 95] = [
-        278, 333, 474, 556, 556, 889, 722, 278, 333, 333, 389, 584, 278, 333, 278, 278, 556, 556,
+        278, 333, 474, 556, 556, 889, 722, 238, 333, 333, 389, 584, 278, 333, 278, 278, 556, 556,
         556, 556, 556, 556, 556, 556, 556, 556, 333, 333, 584, 584, 584, 611, 975, 722, 722, 722,
         722, 667, 611, 778, 722, 278, 556, 722, 611, 833, 722, 778, 667, 778, 722, 667, 611, 722,
-        667, 944, 667, 667, 611, 333, 278, 333, 584, 556, 278, 556, 611, 556, 611, 556, 333, 611,
+        667, 944, 667, 667, 611, 333, 278, 333, 584, 556, 333, 556, 611, 556, 611, 556, 333, 611,
         611, 278, 278, 556, 278, 889, 611, 611, 611, 611, 389, 556, 333, 611, 556, 778, 556, 556,
         500, 389, 280, 389, 584,
     ];
@@ -3703,23 +4570,23 @@ mod tests {
     // metrics identical to Helvetica-Bold in the AFM; kept as its
     // own pinned table so a future divergence is caught.
     const AFM_HELVETICA_BOLD_OBLIQUE: [u32; 95] = [
-        278, 333, 474, 556, 556, 889, 722, 278, 333, 333, 389, 584, 278, 333, 278, 278, 556, 556,
+        278, 333, 474, 556, 556, 889, 722, 238, 333, 333, 389, 584, 278, 333, 278, 278, 556, 556,
         556, 556, 556, 556, 556, 556, 556, 556, 333, 333, 584, 584, 584, 611, 975, 722, 722, 722,
         722, 667, 611, 778, 722, 278, 556, 722, 611, 833, 722, 778, 667, 778, 722, 667, 611, 722,
-        667, 944, 667, 667, 611, 333, 278, 333, 584, 556, 278, 556, 611, 556, 611, 556, 333, 611,
+        667, 944, 667, 667, 611, 333, 278, 333, 584, 556, 333, 556, 611, 556, 611, 556, 333, 611,
         611, 278, 278, 556, 278, 889, 611, 611, 611, 611, 389, 556, 333, 611, 556, 778, 556, 556,
         500, 389, 280, 389, 584,
     ];
     const AFM_HELVETICA_OBLIQUE: [u32; 95] = [
-        278, 278, 355, 556, 556, 889, 667, 222, 333, 333, 389, 584, 278, 333, 278, 278, 556, 556,
+        278, 278, 355, 556, 556, 889, 667, 191, 333, 333, 389, 584, 278, 333, 278, 278, 556, 556,
         556, 556, 556, 556, 556, 556, 556, 556, 278, 278, 584, 584, 584, 556, 1015, 667, 667, 722,
         722, 667, 611, 778, 722, 278, 500, 667, 556, 833, 722, 778, 667, 778, 722, 667, 611, 722,
-        667, 944, 667, 667, 611, 278, 278, 278, 469, 556, 222, 556, 556, 500, 556, 556, 278, 556,
+        667, 944, 667, 667, 611, 278, 278, 278, 469, 556, 333, 556, 556, 500, 556, 556, 278, 556,
         556, 222, 222, 500, 222, 833, 556, 556, 556, 556, 333, 500, 278, 556, 500, 722, 500, 500,
         500, 334, 260, 334, 584,
     ];
     const AFM_TIMES: [u32; 95] = [
-        250, 333, 408, 500, 500, 833, 778, 333, 333, 333, 500, 564, 250, 333, 250, 278, 500, 500,
+        250, 333, 408, 500, 500, 833, 778, 180, 333, 333, 500, 564, 250, 333, 250, 278, 500, 500,
         500, 500, 500, 500, 500, 500, 500, 500, 278, 278, 564, 564, 564, 444, 921, 722, 667, 667,
         722, 611, 556, 722, 722, 333, 389, 722, 611, 889, 722, 722, 556, 722, 667, 556, 611, 722,
         722, 944, 722, 722, 611, 333, 278, 333, 469, 500, 333, 444, 500, 444, 500, 444, 333, 500,
@@ -3727,7 +4594,7 @@ mod tests {
         444, 480, 200, 480, 541,
     ];
     const AFM_TIMES_BOLD: [u32; 95] = [
-        250, 333, 555, 500, 500, 1000, 833, 333, 333, 333, 500, 570, 250, 333, 250, 278, 500, 500,
+        250, 333, 555, 500, 500, 1000, 833, 278, 333, 333, 500, 570, 250, 333, 250, 278, 500, 500,
         500, 500, 500, 500, 500, 500, 500, 500, 333, 333, 570, 570, 570, 500, 930, 722, 667, 722,
         722, 667, 611, 778, 778, 389, 500, 778, 667, 944, 722, 778, 611, 778, 722, 556, 667, 722,
         722, 1000, 722, 722, 667, 333, 278, 333, 581, 500, 333, 500, 556, 444, 556, 444, 333, 500,
@@ -3735,7 +4602,7 @@ mod tests {
         444, 394, 220, 394, 520,
     ];
     const AFM_TIMES_ITALIC: [u32; 95] = [
-        250, 333, 420, 500, 500, 833, 778, 333, 333, 333, 500, 675, 250, 333, 250, 278, 500, 500,
+        250, 333, 420, 500, 500, 833, 778, 214, 333, 333, 500, 675, 250, 333, 250, 278, 500, 500,
         500, 500, 500, 500, 500, 500, 500, 500, 333, 333, 675, 675, 675, 500, 920, 611, 611, 667,
         722, 611, 611, 722, 722, 333, 444, 667, 556, 833, 667, 722, 611, 722, 611, 500, 556, 722,
         611, 833, 611, 556, 556, 389, 278, 389, 422, 500, 333, 500, 500, 444, 500, 444, 278, 500,
@@ -3743,7 +4610,7 @@ mod tests {
         389, 400, 275, 400, 541,
     ];
     const AFM_TIMES_BOLD_ITALIC: [u32; 95] = [
-        250, 389, 555, 500, 500, 833, 778, 333, 333, 333, 500, 570, 250, 333, 250, 278, 500, 500,
+        250, 389, 555, 500, 500, 833, 778, 278, 333, 333, 500, 570, 250, 333, 250, 278, 500, 500,
         500, 500, 500, 500, 500, 500, 500, 500, 333, 333, 570, 570, 570, 500, 832, 667, 667, 667,
         722, 667, 667, 722, 778, 389, 500, 667, 611, 889, 722, 722, 611, 722, 667, 556, 611, 722,
         667, 889, 667, 611, 611, 333, 278, 333, 570, 500, 333, 500, 500, 444, 500, 444, 333, 500,
@@ -3753,11 +4620,14 @@ mod tests {
 
     #[test]
     fn afm_printable_ascii_widths_match_urw_base35_per_face() {
-        // N3: every base-14 face reachable without /Widths must use
-        // its own AFM table (hyphen included: 333 in Helvetica
-        // faces, not the 556 fallback; apostrophe and tilde per
-        // AFM). Pre-fix Bold/Italic reuse the regular tables and
-        // Times has ~20 wrong widths.
+        // N3/N11: every base-14 face reachable without /Widths must
+        // use its own AFM table keyed by WinAnsiEncoding (the
+        // encoding replacement text is drawn in): code 39 is
+        // `quotesingle` and code 96 is `grave` under WinAnsi, NOT
+        // the StandardEncoding `quoteright`/`quoteleft` at the same
+        // AFM `C` codes. Pre-fix the tables were keyed by AFM
+        // Standard code, so `'`/` read 222 in Helvetica instead of
+        // 191/333. Hyphen is 333 in Helvetica faces.
         let cases: [(&str, &[u32; 95]); 8] = [
             ("Helvetica", &AFM_HELVETICA),
             ("Helvetica-Bold", &AFM_HELVETICA_BOLD),
@@ -4207,6 +5077,409 @@ mod tests {
                 "each page must have 2xFINAL: {text:?}"
             );
         }
+        let _ = std::fs::remove_file(&src);
+        let _ = std::fs::remove_file(&out);
+    }
+
+    // ---- 0.4.7 fix C (N11/N8 + same-page repeat + unselected page) --
+
+    #[test]
+    fn n11_winansi_high_range_widths_match_named_afm_glyphs() {
+        // N11: WinAnsi codes 128..=255 must use the AFM width of the
+        // glyph NAMED by WinAnsiEncoding for that code, per face —
+        // not the flat 556/500 estimate. Constants transcribed from
+        // the URW base-35 AFM rows by glyph name (e.g. Helvetica
+        // `quoteright` 222, `emdash` 1000, `Euro` 556, `bullet`
+        // 350; Times-Roman `quoteright` 333, `Euro` 500).
+        // (code, Helvetica, Helvetica-Bold, Times-Roman, Times-Bold)
+        let cases: [(u8, f64, f64, f64, f64); 13] = [
+            (0x80, 556.0, 556.0, 500.0, 500.0),     // Euro
+            (0x85, 1000.0, 1000.0, 1000.0, 1000.0), // ellipsis
+            (0x91, 222.0, 278.0, 333.0, 333.0),     // quoteleft
+            (0x92, 222.0, 278.0, 333.0, 333.0),     // quoteright
+            (0x93, 333.0, 500.0, 444.0, 500.0),     // quotedblleft
+            (0x94, 333.0, 500.0, 444.0, 500.0),     // quotedblright
+            (0x95, 350.0, 350.0, 350.0, 350.0),     // bullet
+            (0x96, 556.0, 556.0, 500.0, 500.0),     // endash
+            (0x97, 1000.0, 1000.0, 1000.0, 1000.0), // emdash
+            (0xA9, 737.0, 737.0, 760.0, 747.0),     // copyright
+            (0xB7, 278.0, 278.0, 250.0, 250.0),     // periodcentered
+            (0xDF, 611.0, 611.0, 500.0, 556.0),     // germandbls
+            (0xE9, 556.0, 556.0, 444.0, 444.0),     // eacute
+        ];
+        let faces: [(&str, usize); 4] = [
+            ("Helvetica", 1),
+            ("Helvetica-Bold", 2),
+            ("Times-Roman", 3),
+            ("Times-Bold", 4),
+        ];
+        for (face, slot) in faces {
+            let doc = lopdf::Document::with_version("1.7");
+            let mut dict = lopdf::Dictionary::new();
+            dict.set("Subtype", Object::Name(b"Type1".to_vec()));
+            dict.set("BaseFont", Object::Name(face.as_bytes().to_vec()));
+            let widths = font_widths_for_dict(&doc, &dict);
+            for case in &cases {
+                let expected = [0.0, case.1, case.2, case.3, case.4][slot];
+                assert_eq!(
+                    widths[usize::from(case.0)],
+                    expected,
+                    "{face} WinAnsi code {:#04X} width",
+                    case.0
+                );
+            }
+        }
+        // The drawn replacement font is Helvetica/WinAnsi: the
+        // direct helper must agree (’ = 222, ‘ = 222, — = 1000).
+        assert_eq!(helvetica_width(0x92), 222);
+        assert_eq!(helvetica_width(0x91), 222);
+        assert_eq!(helvetica_width(0x97), 1000);
+        assert_eq!(helvetica_width(b'\''), 191);
+        assert_eq!(helvetica_width(b'`'), 333);
+
+        // A font that declares StandardEncoding keeps Standard
+        // glyphs at the same codes: 39 = quoteright (222), 96 =
+        // quoteleft (222), 174 = fi ligature (500) in Helvetica.
+        let doc = lopdf::Document::with_version("1.7");
+        let mut dict = lopdf::Dictionary::new();
+        dict.set("Subtype", Object::Name(b"Type1".to_vec()));
+        dict.set("BaseFont", Object::Name(b"Helvetica".to_vec()));
+        dict.set("Encoding", Object::Name(b"StandardEncoding".to_vec()));
+        let widths = font_widths_for_dict(&doc, &dict);
+        assert_eq!(widths[39], 222.0, "StandardEncoding quotesingle slot");
+        assert_eq!(widths[96], 222.0, "StandardEncoding grave slot");
+        assert_eq!(widths[174], 500.0, "StandardEncoding fi slot");
+        assert_eq!(widths[175], 500.0, "StandardEncoding fl slot");
+
+        // /Differences remap by glyph name: code 39 set to /Euro
+        // takes Euro's width (556), not quotesingle's (191).
+        let doc = lopdf::Document::with_version("1.7");
+        let mut dict = lopdf::Dictionary::new();
+        dict.set("Subtype", Object::Name(b"Type1".to_vec()));
+        dict.set("BaseFont", Object::Name(b"Helvetica".to_vec()));
+        let mut enc = lopdf::Dictionary::new();
+        enc.set("Type", Object::Name(b"Encoding".to_vec()));
+        enc.set("BaseEncoding", Object::Name(b"WinAnsiEncoding".to_vec()));
+        enc.set(
+            "Differences",
+            Object::Array(vec![
+                Object::Integer(39),
+                Object::Name(b"Euro".to_vec()),
+                Object::Name(b"A".to_vec()),
+            ]),
+        );
+        dict.set("Encoding", Object::Dictionary(enc));
+        let widths = font_widths_for_dict(&doc, &dict);
+        assert_eq!(widths[39], 556.0, "Differences /Euro at code 39");
+        assert_eq!(widths[40], 667.0, "Differences /A at code 40");
+    }
+
+    #[test]
+    fn n8_crafted_inline_image_without_colorspace_returns_typed_error() {
+        // N8: `BI … ID x EI` with no /CS makes lopdf unwrap a
+        // missing key inside its inline-image parser. replace_text
+        // must surface a typed parse error naming that panic, not
+        // propagate the panic out of the call.
+        let mut content = b"BT /F1 14 Tf 1 0 0 1 72 652 Tm (Status: DRAFT) Tj ET\n".to_vec();
+        content.extend_from_slice(b"BI /W 1 /H 1 /BPC 8 ID x EI\n");
+        let src = write_pdf("n8bi-src", &build_custom_pdf(&content, None, false));
+        let out = temp_path("n8bi-out");
+        let result = replace_text(&src, &out, &[rule("DRAFT", "FINAL")], None);
+        let err = result.expect_err("crafted inline image must be a typed error, not a panic");
+        assert!(
+            matches!(err, EditError::Parse { .. }),
+            "expected EditError::Parse, got {err:?}"
+        );
+        assert!(
+            err.to_string().contains("panick"),
+            "error must name the parser panic cause, got: {err}"
+        );
+        assert!(!out.exists(), "no output may be written on parse error");
+        let _ = std::fs::remove_file(&src);
+    }
+
+    #[test]
+    fn same_page_repeated_stream_eae_clones_edited_occurrence_only() {
+        // [E A E] on ONE page: A rotates the CTM, so the second
+        // drawing of E is vertical text (reported rotated/skipped).
+        // Blanking the first occurrence must clone+rewire instead
+        // of rewriting E in place, which would also delete the
+        // rotated drawing's text while reporting it skipped.
+        fn build_eae_pdf() -> (Vec<u8>, ObjectId, ObjectId) {
+            let mut doc = lopdf::Document::with_version("1.7");
+            let mut font = lopdf::Dictionary::new();
+            font.set("Type", Object::Name(b"Font".to_vec()));
+            font.set("Subtype", Object::Name(b"Type1".to_vec()));
+            font.set("BaseFont", Object::Name(b"Helvetica".to_vec()));
+            let font_id = doc.add_object(Object::Dictionary(font));
+            let mut font_map = lopdf::Dictionary::new();
+            font_map.set("F1", Object::Reference(font_id));
+            let mut resources = lopdf::Dictionary::new();
+            resources.set("Font", Object::Dictionary(font_map));
+            let e_id = doc.add_object(Object::Stream(lopdf::Stream::new(
+                lopdf::Dictionary::new(),
+                b"BT /F1 14 Tf 1 0 0 1 72 652 Tm (Status: DRAFT) Tj ET\n".to_vec(),
+            )));
+            let a_id = doc.add_object(Object::Stream(lopdf::Stream::new(
+                lopdf::Dictionary::new(),
+                b"0 1 -1 0 700 100 cm\n".to_vec(),
+            )));
+            let mut pages_node = lopdf::Dictionary::new();
+            pages_node.set("Type", Object::Name(b"Pages".to_vec()));
+            pages_node.set("Count", Object::Integer(1));
+            let pages_id = doc.add_object(Object::Dictionary(pages_node));
+            let mut page = lopdf::Dictionary::new();
+            page.set("Type", Object::Name(b"Page".to_vec()));
+            page.set("Parent", Object::Reference(pages_id));
+            page.set(
+                "Contents",
+                Object::Array(vec![
+                    Object::Reference(e_id),
+                    Object::Reference(a_id),
+                    Object::Reference(e_id),
+                ]),
+            );
+            page.set("Resources", Object::Dictionary(resources));
+            page.set(
+                "MediaBox",
+                Object::Array(vec![
+                    Object::Integer(0),
+                    Object::Integer(0),
+                    Object::Integer(612),
+                    Object::Integer(792),
+                ]),
+            );
+            let page_id = doc.add_object(Object::Dictionary(page));
+            if let Ok(Object::Dictionary(node)) = doc.get_object_mut(pages_id) {
+                node.set("Kids", Object::Array(vec![Object::Reference(page_id)]));
+            }
+            let mut catalog = lopdf::Dictionary::new();
+            catalog.set("Type", Object::Name(b"Catalog".to_vec()));
+            catalog.set("Pages", Object::Reference(pages_id));
+            let catalog_id = doc.add_object(Object::Dictionary(catalog));
+            doc.trailer.set("Root", Object::Reference(catalog_id));
+            let mut buf = Vec::new();
+            doc.save_to(&mut buf).expect("build [E A E] pdf");
+            (buf, e_id, a_id)
+        }
+
+        let (bytes, e_id, a_id) = build_eae_pdf();
+        let src = write_pdf("eae-src", &bytes);
+        let before = extracted(&src);
+        assert_eq!(before.matches("DRAFT").count(), 2, "fixture: {before:?}");
+        let out = temp_path("eae-out");
+        let report = replace_text(&src, &out, &[rule("DRAFT", "FINAL")], None).expect("replace");
+        assert_eq!(report.replaced.len(), 1, "{report:?}");
+        assert_eq!(report.replaced[0].page, 1, "{report:?}");
+        let after = extracted(&out);
+        assert_eq!(
+            after.matches("FINAL").count(),
+            1,
+            "exactly the edited occurrence is retyped: {after:?}"
+        );
+        assert_eq!(
+            after.matches("DRAFT").count(),
+            1,
+            "the rotated repeat drawing must keep its text: {after:?}"
+        );
+        // Object graph: slot 0 rewired to a clone, slots 1/2 keep
+        // the original stream ids.
+        let doc = lopdf::Document::load(&out).expect("reload output");
+        let page_id = *doc.get_pages().get(&1).expect("page 1");
+        let contents = doc
+            .get_dictionary(page_id)
+            .expect("page dict")
+            .get(b"Contents")
+            .expect("contents")
+            .clone();
+        let slots: Vec<ObjectId> = match contents {
+            Object::Array(items) => items.iter().filter_map(|o| o.as_reference().ok()).collect(),
+            other => panic!("expected contents array, got {other:?}"),
+        };
+        assert_eq!(slots.len(), 4, "3 edited slots + paint stream: {slots:?}");
+        assert_ne!(slots[0], e_id, "edited slot must be a clone: {slots:?}");
+        assert_ne!(
+            slots[0], slots[2],
+            "clone must differ from original: {slots:?}"
+        );
+        assert_eq!(slots[1], a_id, "middle stream untouched: {slots:?}");
+        assert_eq!(slots[2], e_id, "repeated slot keeps original: {slots:?}");
+        let _ = std::fs::remove_file(&src);
+        let _ = std::fs::remove_file(&out);
+    }
+
+    #[test]
+    fn cyclic_contents_on_unselected_page_does_not_block_replace() {
+        // Page 2's /Contents is a self-referencing array. Replacing
+        // on page 1 only must succeed: unselected pages' contents
+        // are never validated/parsed by replace_text.
+        fn build_cyclic_second_page_pdf() -> Vec<u8> {
+            let mut doc = lopdf::Document::with_version("1.7");
+            let mut font = lopdf::Dictionary::new();
+            font.set("Type", Object::Name(b"Font".to_vec()));
+            font.set("Subtype", Object::Name(b"Type1".to_vec()));
+            font.set("BaseFont", Object::Name(b"Helvetica".to_vec()));
+            let font_id = doc.add_object(Object::Dictionary(font));
+            let mut font_map = lopdf::Dictionary::new();
+            font_map.set("F1", Object::Reference(font_id));
+            let mut resources = lopdf::Dictionary::new();
+            resources.set("Font", Object::Dictionary(font_map));
+            let content_id = doc.add_object(Object::Stream(lopdf::Stream::new(
+                lopdf::Dictionary::new(),
+                b"BT /F1 14 Tf 1 0 0 1 72 652 Tm (Status: DRAFT) Tj ET\n".to_vec(),
+            )));
+            // Self-referencing contents array for page 2.
+            let cyc_id = doc.add_object(Object::Array(Vec::new()));
+            if let Ok(Object::Array(items)) = doc.get_object_mut(cyc_id) {
+                items.push(Object::Reference(cyc_id));
+            }
+            let mut pages_node = lopdf::Dictionary::new();
+            pages_node.set("Type", Object::Name(b"Pages".to_vec()));
+            pages_node.set("Count", Object::Integer(2));
+            let pages_id = doc.add_object(Object::Dictionary(pages_node));
+            let mut kids = Vec::new();
+            for contents in [Object::Reference(content_id), Object::Reference(cyc_id)] {
+                let mut page = lopdf::Dictionary::new();
+                page.set("Type", Object::Name(b"Page".to_vec()));
+                page.set("Parent", Object::Reference(pages_id));
+                page.set("Contents", contents);
+                page.set("Resources", Object::Dictionary(resources.clone()));
+                page.set(
+                    "MediaBox",
+                    Object::Array(vec![
+                        Object::Integer(0),
+                        Object::Integer(0),
+                        Object::Integer(612),
+                        Object::Integer(792),
+                    ]),
+                );
+                kids.push(Object::Reference(doc.add_object(Object::Dictionary(page))));
+            }
+            if let Ok(Object::Dictionary(node)) = doc.get_object_mut(pages_id) {
+                node.set("Kids", Object::Array(kids));
+            }
+            let mut catalog = lopdf::Dictionary::new();
+            catalog.set("Type", Object::Name(b"Catalog".to_vec()));
+            catalog.set("Pages", Object::Reference(pages_id));
+            let catalog_id = doc.add_object(Object::Dictionary(catalog));
+            doc.trailer.set("Root", Object::Reference(catalog_id));
+            let mut buf = Vec::new();
+            doc.save_to(&mut buf).expect("build cyclic-page2 pdf");
+            buf
+        }
+
+        let src = write_pdf("cyc2-src", &build_cyclic_second_page_pdf());
+        let out = temp_path("cyc2-out");
+        let report =
+            replace_text(&src, &out, &[rule("DRAFT", "FINAL")], Some("1")).expect("replace p1");
+        assert_eq!(report.replaced.len(), 1, "{report:?}");
+        assert_eq!(report.replaced[0].page, 1, "{report:?}");
+        // Page 1's joined contents now carry FINAL (paint stream)
+        // and no longer carry the original DRAFT run (raw bytes:
+        // whole-document extraction is not used here because page
+        // 2's cyclic contents are not core's concern in this test).
+        let joined = all_page_content(&out);
+        let text = String::from_utf8_lossy(&joined);
+        assert!(text.contains("FINAL"), "page 1 retyped: {text:?}");
+        assert!(
+            !text.contains("(Status: DRAFT)"),
+            "page 1 blanked: {text:?}"
+        );
+        let _ = std::fs::remove_file(&src);
+        let _ = std::fs::remove_file(&out);
+    }
+
+    #[test]
+    fn spec_order_two_one_replaces_both_pages() {
+        // Round-2 regression: the whole-document extraction path
+        // returned pages in document order, but the caller zips
+        // them against `selected`, which preserves SPEC order
+        // (`parse_page_range("2,1") == [2, 1]`). With distinct
+        // baselines per page, the mismatched pairing made both
+        // pages skip ("could not locate matching text-showing
+        // operator"). Spec "2,1" must replace BOTH pages.
+        fn build_two_page_distinct_baselines_pdf() -> Vec<u8> {
+            let mut doc = lopdf::Document::with_version("1.7");
+            let mut font = lopdf::Dictionary::new();
+            font.set("Type", Object::Name(b"Font".to_vec()));
+            font.set("Subtype", Object::Name(b"Type1".to_vec()));
+            font.set("BaseFont", Object::Name(b"Helvetica".to_vec()));
+            let font_id = doc.add_object(Object::Dictionary(font));
+            let mut font_map = lopdf::Dictionary::new();
+            font_map.set("F1", Object::Reference(font_id));
+            let mut resources = lopdf::Dictionary::new();
+            resources.set("Font", Object::Dictionary(font_map));
+            let content1_id = doc.add_object(Object::Stream(lopdf::Stream::new(
+                lopdf::Dictionary::new(),
+                b"BT /F1 14 Tf 1 0 0 1 72 652 Tm (Status: DRAFT) Tj ET\n".to_vec(),
+            )));
+            let content2_id = doc.add_object(Object::Stream(lopdf::Stream::new(
+                lopdf::Dictionary::new(),
+                b"BT /F1 14 Tf 1 0 0 1 72 500 Tm (Status: DRAFT) Tj ET\n".to_vec(),
+            )));
+            let mut pages_node = lopdf::Dictionary::new();
+            pages_node.set("Type", Object::Name(b"Pages".to_vec()));
+            pages_node.set("Count", Object::Integer(2));
+            let pages_id = doc.add_object(Object::Dictionary(pages_node));
+            let mut kids = Vec::new();
+            for contents in [
+                Object::Reference(content1_id),
+                Object::Reference(content2_id),
+            ] {
+                let mut page = lopdf::Dictionary::new();
+                page.set("Type", Object::Name(b"Page".to_vec()));
+                page.set("Parent", Object::Reference(pages_id));
+                page.set("Contents", contents);
+                page.set("Resources", Object::Dictionary(resources.clone()));
+                page.set(
+                    "MediaBox",
+                    Object::Array(vec![
+                        Object::Integer(0),
+                        Object::Integer(0),
+                        Object::Integer(612),
+                        Object::Integer(792),
+                    ]),
+                );
+                kids.push(Object::Reference(doc.add_object(Object::Dictionary(page))));
+            }
+            if let Ok(Object::Dictionary(node)) = doc.get_object_mut(pages_id) {
+                node.set("Kids", Object::Array(kids));
+            }
+            let mut catalog = lopdf::Dictionary::new();
+            catalog.set("Type", Object::Name(b"Catalog".to_vec()));
+            catalog.set("Pages", Object::Reference(pages_id));
+            let catalog_id = doc.add_object(Object::Dictionary(catalog));
+            doc.trailer.set("Root", Object::Reference(catalog_id));
+            let mut buf = Vec::new();
+            doc.save_to(&mut buf).expect("build two-page pdf");
+            buf
+        }
+
+        let src = write_pdf("spec21-src", &build_two_page_distinct_baselines_pdf());
+        let before = extracted(&src);
+        assert_eq!(before.matches("DRAFT").count(), 2, "fixture: {before:?}");
+        let out = temp_path("spec21-out");
+        let report =
+            replace_text(&src, &out, &[rule("DRAFT", "FINAL")], Some("2,1")).expect("replace");
+        let mut replaced_pages: Vec<usize> = report.replaced.iter().map(|r| r.page).collect();
+        replaced_pages.sort_unstable();
+        assert_eq!(
+            replaced_pages,
+            vec![1, 2],
+            "spec \"2,1\" must replace both pages: {report:?}"
+        );
+        assert_eq!(
+            report.skipped.len(),
+            0,
+            "no page may skip on spec-order pairing: {report:?}"
+        );
+        let after = extracted(&out);
+        assert_eq!(after.matches("FINAL").count(), 2, "both retyped: {after:?}");
+        assert_eq!(
+            after.matches("DRAFT").count(),
+            0,
+            "no original left: {after:?}"
+        );
         let _ = std::fs::remove_file(&src);
         let _ = std::fs::remove_file(&out);
     }
