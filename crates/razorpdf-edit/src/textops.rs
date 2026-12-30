@@ -2076,7 +2076,6 @@ const STANDARD_GLYPH_NAMES: [Option<&'static str>; 256] = [
 /// code IS the built-in encoding code for these
 /// font-specific encodings. Codes with no glyph carry the
 /// AFM `.notdef` width.
-
 const SYMBOL_WIDTHS: [u16; 256] = [
     250, 250, 250, 250, 250, 250, 250, 250, 250, 250, 250, 250, 250, 250, 250, 250, 250, 250, 250,
     250, 250, 250, 250, 250, 250, 250, 250, 250, 250, 250, 250, 250, 250, 333, 713, 500, 549, 833,
