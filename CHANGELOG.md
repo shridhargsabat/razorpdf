@@ -3,6 +3,29 @@
 All notable changes to razorpdf are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
+## [0.4.4] - 2026-12-30
+
+### Fixed
+
+- `stamp` and `watermark` now return a typed error when the source
+  page's `/Contents` is cyclic or expands beyond the content-expansion
+  budget, instead of hanging or expanding without bound.
+- Stamping an image whose header declares an over-large pixel count
+  is refused before the image is decoded or allocated.
+- Saving an edited PDF is atomic: a failed write no longer destroys
+  or truncates the original output file.
+- Encryption and decryption reject empty passwords (user and owner),
+  and passwords can be supplied via stdin or an environment variable
+  instead of only as a command-line argument.
+- `merge` keeps the fillable form fields from every input PDF, so
+  fields from all merged documents remain listed and fillable in the
+  output.
+- AcroForm fields are classified by their real flags: pushbuttons are
+  no longer reported as checkboxes, the radio flag is inherited from
+  the field's parent chain, and filling a duplicated field name fills
+  every matching widget.
+- CI now runs the Python binding tests.
+
 ## [0.4.3] - 2026-12-29
 
 ### Fixed
@@ -310,6 +333,7 @@ a progressive-disclosure MCP server, and expanded Python bindings.
 - `tests/test_py_smoke_v02.py`: 6-test wheel smoke suite covering all
   four bindings plus concurrent-parse GIL release.
 
+[0.4.4]: https://github.com/shridhargsabat/razorpdf/releases/tag/v0.4.4
 [0.4.3]: https://github.com/shridhargsabat/razorpdf/releases/tag/v0.4.3
 [0.4.2]: https://github.com/shridhargsabat/razorpdf/releases/tag/v0.4.2
 [0.4.1]: https://github.com/shridhargsabat/razorpdf/releases/tag/v0.4.1
