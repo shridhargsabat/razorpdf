@@ -356,7 +356,7 @@ razorpdf.watermark("book.pdf", output="marked.pdf", stamp_pdf="logo.pdf", under=
 razorpdf.form_fields("book.pdf")
 razorpdf.fill_form("book.pdf", output="filled.pdf",
                    values={"FullName": "Ada Lovelace", "Subscribe": True},
-                   flatten=False)  # flatten=True bakes widgets into page content
+                   flatten=False)  # flatten=True bakes widgets into page content; the returned report dict carries hidden_skipped/unflattenable name lists (see Limits)
 razorpdf.replace_text("book.pdf", output="final.pdf", rules=["DRAFT=>FINAL"], page="1-3")
 razorpdf.redraw_page("book.pdf", output="redrawn.pdf", page=2,
                      instruction="make the chart blue", vlm_url=url, vlm_model=model,
@@ -388,7 +388,24 @@ unless the output path is the same file as the input, in which case
 the input is overwritten. AcroForm filling covers
 text/checkbox/radio/dropdown widgets (rich-text and custom-appearance
 widgets are out of scope and get a regenerated simple appearance);
-`flatten` fidelity is verified for simple widgets.
+`flatten` fidelity is verified for simple widgets. With flattening
+(`--flatten` / `flatten=True` / MCP `flatten`), the fill report —
+on the CLI, MCP and Python surfaces alike — carries two name lists:
+`hidden_skipped`, the fields whose widgets were Hidden/NoView and
+were detached without being baked, and `unflattenable`, valued
+visible widgets that could not be baked (degenerate rect, no page,
+nothing drawable or regenerable, a value with no WinAnsiEncoding
+byte, an array/stream `/V` with no regenerable appearance, or a
+password field). Unflattenable widgets are kept as live fields,
+with `/AcroForm` retained for the survivors only (`/XFA` and
+`/SigFlags` dropped, `/CO` filtered), instead of being dropped;
+password fields are kept live rather than baked, so a stored
+password is never printed as readable page text. An empty or
+drawless appearance (no painting operator) is regenerated where
+safe, `/NeedAppearances true` forces regeneration where safe, and
+widget-less value-only fields are removed with the AcroForm. Both
+lists are empty when nothing was skipped or kept, or when flatten
+is off.
 `replace_text` is **bbox-based, not a layout rewrite**: it blanks the
 matching text operators, paints the occurrence bbox, and retypes in
 base-14 Helvetica at the original baseline (sized to fit, or your
@@ -428,7 +445,7 @@ fails in the published container; install poppler (e.g. the
 | `razorpdf stamp <pdf> -o <out> (--text <s>\|--image <png>) [--page <ranges>] [--x <pt>] [--y <pt>] [--font-size <pt>] [--rotation <deg>] [--opacity <0..1>] [--color <r,g,b\|#RRGGBB>] [--font <base14>] [--width <pt>] [--height <pt>]` | Stamp text or an image onto 1-based pages (PDF points, origin bottom-left); prints a JSON report |
 | `razorpdf watermark <pdf> -o <out> --stamp <stamp.pdf> [--under]` | Overlay/underlay a one-page stamp PDF on every page; prints a JSON report |
 | `razorpdf fields <pdf>` | List AcroForm fields as JSON (`name`, `type`, `value`, `page`, `bbox`) |
-| `razorpdf fill-form <pdf> -o <out> --values <values.json> [--flatten]` | Fill AcroForm fields from a JSON string/boolean map; `--flatten` bakes widgets into page content |
+| `razorpdf fill-form <pdf> -o <out> --values <values.json> [--flatten]` | Fill AcroForm fields from a JSON string/boolean map; `--flatten` bakes widgets into page content and the JSON report carries `hidden_skipped`/`unflattenable` name lists (see Limits) |
 | `razorpdf replace-text <pdf> -o <out> --rule "find=>replace" [--rule ...] [--page <ranges>] [--font-size <pt>] [--fill <color>] [--text-color <color>] [--json]` | Bbox redact-and-retype text matches (not a layout rewrite); prints `{output, replaced, overflowed, skipped}` |
 | `razorpdf redraw <pdf> -o <out> --page <n> --instruction <text> [--vlm-url <url>] [--vlm-model <m>] [--image-response] [--no-ocr] [--dpi <n>]` | EXPERIMENTAL: replace one page with a VLM-redrawn image (image-response endpoint required; requires `pdftoppm`/poppler on PATH, fails without it) plus optional invisible tesseract OCR layer; prints a JSON report |
 

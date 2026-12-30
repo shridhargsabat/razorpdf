@@ -8,13 +8,18 @@ All notable changes to razorpdf are documented here. The format follows
 ### Fixed
 
 - `flatten` no longer silently drops a valued field whose appearance
-  stream is empty: an empty `/AP` is treated as missing and
-  regenerated where safe (text/dropdown from `/V`, checked buttons
-  from `/AS`/`/V`), while an empty `/Off` stream stays untouched. A
-  valued visible widget that still cannot be drawn (degenerate rect,
-  no page/widget, or unregenerable state) is kept as a live field
-  with the AcroForm retained for survivors only, and reported in the
-  new `FillFormReport::unflattenable`. Widget-less value-only fields
+  stream is empty or draws nothing: an empty or drawless `/AP` (or
+  any appearance when `/NeedAppearances` is true) is treated as
+  missing and regenerated where safe (text/dropdown from `/V`,
+  checked buttons from `/AS`/`/V`), while an empty `/Off` stream
+  stays untouched. A valued visible widget that still cannot be
+  drawn or baked (degenerate rect, no page, unregenerable state, a
+  value with no WinAnsiEncoding byte, an array/stream `/V` with no
+  regenerable appearance, or a password field, which is never baked
+  as readable text) is kept as a live field with the AcroForm
+  retained for survivors only (`/XFA` and `/SigFlags` dropped, `/CO`
+  filtered to survivors), and reported in the new
+  `FillFormReport::unflattenable`. Widget-less value-only fields
   keep the existing contract of being removed with the AcroForm on
   flatten.
 - `unflattenable` is now exposed beside `hidden_skipped` in the CLI,
@@ -31,9 +36,13 @@ All notable changes to razorpdf are documented here. The format follows
   resource context that draws them. (Other shared resource
   categories, such as `/Pattern`, are still not pruned.)
 - `split` joins a page's multiple `/Contents` streams before parsing
-  them and resolves an indirect `/Filter`, so multi-stream pages
-  split into valid PDFs instead of failing to parse; Type-3 font
-  `/CharProcs` used by kept pages are kept as page-context resources.
+  them and resolves an indirect `/Filter`, so multi-stream pages no
+  longer fail to parse at the stream boundary; ordinary decode
+  failures or dangling references elsewhere in the pruning walk keep
+  that context's `/XObject`s instead of aborting the split (parser
+  panics and byte-budget exhaustion still return typed errors).
+  Type-3 font `/CharProcs` used by kept pages are kept as
+  page-context resources.
 - `replace_text` measures base-14 fonts without `/Widths` from
   per-face AFM width tables, honours horizontal scaling (`Tz`), and
   restores `Tc`/`Tw` text state at `Q` so character/word spacing set
@@ -51,8 +60,12 @@ All notable changes to razorpdf are documented here. The format follows
 - Content-expansion budgets now charge collected bytes as well as
   visits: repeated `/Contents` references in `split` and cyclic or
   over-budget target `/Contents` when stamping return the typed
-  `ContentExpansionTooLarge` error instead of expanding without
-  bound or silently succeeding.
+  `ContentExpansionTooLarge` error instead of expanding repeated
+  references without bound or silently succeeding. (A single stream
+  is still decompressed before it is charged when stamping, and
+  `LZWDecode` chains in the split walk are decoded whole and
+  size-checked afterwards, so the charge bounds repeated expansion
+  rather than one stream's inflation.)
 - Crafted inline-image bytes that make the underlying parser panic
   during content decoding in `stamp`, `watermark`, `flatten` or
   `split` now surface as a typed parse error instead of crashing.
