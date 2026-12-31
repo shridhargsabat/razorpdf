@@ -113,9 +113,39 @@ const MAX_CANONICAL_KEY_BYTES: usize = 16 * 1024 * 1024;
 /// whole is capped, so a crafted document cannot grow it without
 /// bound. Keys past these bounds are recomputed per comparison (still
 /// bounded by the per-key budgets above) — only the identical-content
-/// dedup is missed for them in the worst case.
-const MAX_CANONICAL_MEMO_KEY_BYTES: usize = 1024 * 1024;
+/// dedup is missed for them in the worst case. Stream content keys by
+/// digest (N8), so a large embedded font's key is small and memoisable
+/// however large its font program is; the per-key bound therefore
+/// rises to the per-key byte cap itself.
+const MAX_CANONICAL_MEMO_KEY_BYTES: usize = MAX_CANONICAL_KEY_BYTES;
 const MAX_CANONICAL_MEMO_BYTES: usize = 64 * 1024 * 1024;
+
+/// Digest a stream's coded bytes into a fixed 16-byte key fragment
+/// (N8): two independent 64-bit mixes (FNV-1a and a polynomial
+/// rolling hash, both seeded with the length in the second) over
+/// every byte. Keying streams by digest instead of copying the coded
+/// bytes into the key means a large embedded font (megabytes of font
+/// program) contributes 16 bytes to every key that references it,
+/// so nested references no longer copy — and re-charge the
+/// whole-merge byte cap for — the full program per level, per
+/// comparison. The caller charges the coded length ONCE per actual
+/// stream visit (memoised objects are hashed once per distinct
+/// object per merge), bounding total hashing work; the collision
+/// space is 128 bits, and a hit/false-equal would need two distinct
+/// programs colliding under both mixes.
+fn stream_content_digest(bytes: &[u8]) -> [u8; 16] {
+    let mut fnv: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut roll: u64 = 0x9e37_79b9_7f4a_7c15 ^ (bytes.len() as u64);
+    for &byte in bytes {
+        fnv ^= u64::from(byte);
+        fnv = fnv.wrapping_mul(0x0000_0100_0000_01b3);
+        roll = roll.wrapping_mul(31).wrapping_add(u64::from(byte));
+    }
+    let mut digest = [0u8; 16];
+    digest[..8].copy_from_slice(&fnv.to_be_bytes());
+    digest[8..].copy_from_slice(&roll.to_be_bytes());
+    digest
+}
 
 /// Whole-merge accounting for [`CanonicalKeyer`] (N5): actual walk
 /// calls and appended key bytes across every comparison of one merge
@@ -998,10 +1028,12 @@ fn rename_field_root(target: &mut Document, field: Object, new_name: &str) -> Ob
 /// (P3 /DR dedup): two objects copied from different inputs have
 /// different object ids but identical content iff their keys match.
 /// Dictionary entries are sorted by key; streams contribute their
-/// dictionary and coded content; reference cycles contribute a
-/// fixed marker. Over-deep nesting (past [`MAX_OBJECT_DEPTH`])
-/// EXHAUSTS the walk (`None`) — two different over-deep objects must
-/// never collapse to a shared marker and compare equal (N7).
+/// dictionary and a DIGEST of their coded content (N8 — see
+/// [`stream_content_digest`]); reference cycles contribute a marker
+/// naming the ancestor distance (N12). Over-deep nesting (past
+/// [`MAX_OBJECT_DEPTH`]) EXHAUSTS the walk (`None`) — two different
+/// over-deep objects must never collapse to a shared marker and
+/// compare equal (N7).
 ///
 /// Scalar encodings are unambiguous and length-prefixed (N7): array
 /// items end in `;` so `[1 23]` differs from `[12 3]`, names and
@@ -1011,11 +1043,14 @@ fn rename_field_root(target: &mut Document, field: Object, new_name: &str) -> Ob
 ///
 /// The walk is BUDGETED (see [`MAX_CANONICAL_KEY_VISITS`] /
 /// [`MAX_CANONICAL_KEY_BYTES`]): every visit is charged, and every
-/// stream's coded bytes are charged before being copied into the
-/// key, so a doubling DAG of shared references cannot re-expand
-/// exponentially or multiply stream bytes without bound. On
-/// exhaustion this returns `None`; the caller must then treat the
-/// entries as not equal (conflict/rename path), never as equal.
+/// stream's coded length is charged per ACTUAL visit (once per
+/// distinct object when memoised) before its bytes are hashed, so a
+/// doubling DAG of shared references cannot re-expand exponentially
+/// or multiply hashing work without bound — expanded charges on
+/// memo hits keep the per-key budget semantics of the unmemoised
+/// walk. On exhaustion this returns `None`; the caller must then
+/// treat the entries as not equal (conflict/rename path), never as
+/// equal.
 #[cfg(test)]
 fn canonical_object_key(doc: &Document, obj: &Object) -> Option<Vec<u8>> {
     CanonicalKeyer::new(doc).key(obj)
@@ -1030,6 +1065,19 @@ fn canonical_object_key(doc: &Document, obj: &Object) -> Option<Vec<u8>> {
 struct MemoizedKey {
     key: Vec<u8>,
     expanded_visits: usize,
+    /// Expanded byte charge of the subtree (stream coded lengths
+    /// counted once per actual visit, plus appended key bytes),
+    /// charged against the per-key byte budget on a memo hit so the
+    /// budget still bounds the EXPANDED content, not just the
+    /// (digest-shrunk) key length (N8).
+    expanded_bytes: usize,
+}
+
+/// Per-key budgets for one canonical walk: expanded visits and
+/// expanded bytes remaining.
+struct KeyBudget {
+    visits_left: usize,
+    bytes_left: usize,
 }
 
 /// Computes canonical keys for one document, memoising per object id
@@ -1044,8 +1092,10 @@ struct MemoizedKey {
 /// memoised: its key depends on the active-reference set at the
 /// entry point, so reusing it under a different entry point could
 /// compare two different objects equal. A subtree that merely
-/// exhausted a budget memoises `None` (safe direction only: later
-/// comparisons miss the dedup and rename, never drop an entry).
+/// EXHAUSTED a budget is never memoised either (N8): exhaustion can
+/// depend on how much per-key budget earlier siblings already spent,
+/// so memoising `None` ("never equal") would poison later
+/// comparisons that reach the object with budget to spare.
 struct CanonicalKeyer<'a> {
     doc: &'a Document,
     memo: HashMap<ObjectId, Option<MemoizedKey>>,
@@ -1086,14 +1136,17 @@ impl<'a> CanonicalKeyer<'a> {
             }
         }
         let mut out = Vec::new();
-        let mut per_key_left = MAX_CANONICAL_KEY_VISITS;
+        let mut budget = KeyBudget {
+            visits_left: MAX_CANONICAL_KEY_VISITS,
+            bytes_left: MAX_CANONICAL_KEY_BYTES,
+        };
         let mut cycle_count = 0usize;
         self.write_key(
             obj,
             &mut out,
-            &mut HashSet::new(),
+            &mut Vec::new(),
             0,
-            &mut per_key_left,
+            &mut budget,
             &mut cycle_count,
         )
         .map(|_| out)
@@ -1117,13 +1170,30 @@ impl<'a> CanonicalKeyer<'a> {
         true
     }
 
-    /// Append `bytes` to `out`, charging the per-key byte cap (before
-    /// copying) and the whole-merge byte budget.
-    fn push_bytes(&mut self, out: &mut Vec<u8>, bytes: &[u8]) -> bool {
-        if bytes.len() > MAX_CANONICAL_KEY_BYTES.saturating_sub(out.len()) {
+    /// Append ORIGINAL key bytes to `out`, charging the per-key
+    /// EXPANDED byte budget and the whole-merge byte budget (N8).
+    fn push_charged(&mut self, out: &mut Vec<u8>, bytes: &[u8], budget: &mut KeyBudget) -> bool {
+        if bytes.len() > budget.bytes_left
+            || bytes.len() > MAX_CANONICAL_KEY_BYTES.saturating_sub(out.len())
+        {
             return false;
         }
         if !self.charge_shared(0, bytes.len()) {
+            return false;
+        }
+        budget.bytes_left -= bytes.len();
+        out.extend_from_slice(bytes);
+        true
+    }
+
+    /// Append an ALREADY-ACCOUNTED key fragment (a memoised key or a
+    /// freshly computed subtree key) to `out` (N8): its bytes were
+    /// charged when first computed (or, for a memo hit, via the
+    /// stored expanded charge at the hit site), so copying it into a
+    /// parent key must not re-charge either budget per nesting
+    /// level. Only the actual key-size cap still applies.
+    fn push_copy(&self, out: &mut Vec<u8>, bytes: &[u8]) -> bool {
+        if bytes.len() > MAX_CANONICAL_KEY_BYTES.saturating_sub(out.len()) {
             return false;
         }
         out.extend_from_slice(bytes);
@@ -1139,55 +1209,75 @@ impl<'a> CanonicalKeyer<'a> {
         &mut self,
         obj: &Object,
         out: &mut Vec<u8>,
-        active: &mut HashSet<ObjectId>,
+        active: &mut Vec<ObjectId>,
         depth: usize,
-        per_key_left: &mut usize,
+        budget: &mut KeyBudget,
         cycle_count: &mut usize,
     ) -> Option<usize> {
-        if *per_key_left == 0 || depth > MAX_OBJECT_DEPTH {
+        #[cfg(test)]
+        bump_canonical_walk_visit();
+        if budget.visits_left == 0 || depth > MAX_OBJECT_DEPTH {
             return None;
         }
         if !self.charge_shared(1, 0) {
             return None;
         }
-        *per_key_left -= 1;
+        budget.visits_left -= 1;
         match obj {
             Object::Reference(id) => {
                 // Clone the memoised entry out first so the borrow
                 // ends before the mutable budget charges below.
                 let hit = match self.memo.get(id) {
-                    Some(Some(memoized)) => Some((memoized.expanded_visits, memoized.key.clone())),
+                    Some(Some(memoized)) => Some((
+                        memoized.expanded_visits,
+                        memoized.expanded_bytes,
+                        memoized.key.clone(),
+                    )),
                     Some(None) => return None,
                     None => None,
                 };
-                if let Some((expanded, memo_key)) = hit {
-                    if expanded > *per_key_left {
+                if let Some((expanded, expanded_bytes, memo_key)) = hit {
+                    if expanded > budget.visits_left || expanded_bytes > budget.bytes_left {
                         return None;
                     }
-                    *per_key_left -= expanded;
-                    if !self.push_bytes(out, &memo_key) {
+                    budget.visits_left -= expanded;
+                    budget.bytes_left -= expanded_bytes;
+                    if !self.push_copy(out, &memo_key) {
                         return None;
                     }
                     return Some(expanded);
                 }
-                if !active.insert(*id) {
+                // N12: `active` is the ancestor stack; a back-reference
+                // marker names its DISTANCE from the current frame
+                // (1 = the immediately enclosing object, 2 = its
+                // parent, ...), so cycle-to-self and
+                // cycle-to-grandparent shapes key differently.
+                if let Some(pos) = active.iter().position(|ancestor| ancestor == id) {
                     *cycle_count += 1;
-                    return self.push_bytes(out, b"<cycle>").then_some(1);
+                    let distance = active.len() - pos;
+                    let marker = format!("<cycle:{distance}>");
+                    return self
+                        .push_charged(out, marker.as_bytes(), budget)
+                        .then_some(1);
                 }
+                active.push(*id);
                 let cycles_before = *cycle_count;
                 match self.doc.get_object(*id) {
                     Ok(inner) => {
                         let inner = inner.clone();
                         let mut tmp = Vec::new();
+                        let bytes_before = budget.bytes_left;
                         let grown = self.write_key(
                             &inner,
                             &mut tmp,
                             active,
                             depth + 1,
-                            per_key_left,
+                            budget,
                             cycle_count,
                         );
-                        active.remove(id);
+                        if let Some(pos) = active.iter().position(|ancestor| ancestor == id) {
+                            active.remove(pos);
+                        }
                         // A cycle met anywhere in this subtree makes
                         // its key entry-point-dependent: never
                         // memoise it (see the type docs). Compare
@@ -1200,6 +1290,14 @@ impl<'a> CanonicalKeyer<'a> {
                         match grown {
                             Some(inner_expanded) => {
                                 let expanded = 1 + inner_expanded;
+                                // Expanded bytes charged while
+                                // computing this subtree (snapshot
+                                // diff): stored so a later memo hit
+                                // charges the per-key byte budget
+                                // for the EXPANDED content (stream
+                                // coded lengths included), not just
+                                // the digest-shrunk key length (N8).
+                                let expanded_bytes = bytes_before - budget.bytes_left;
                                 if !tainted
                                     && tmp.len() <= MAX_CANONICAL_MEMO_KEY_BYTES
                                     && self.memo_bytes + tmp.len() <= MAX_CANONICAL_MEMO_BYTES
@@ -1210,27 +1308,32 @@ impl<'a> CanonicalKeyer<'a> {
                                         Some(MemoizedKey {
                                             key: tmp.clone(),
                                             expanded_visits: expanded,
+                                            expanded_bytes,
                                         }),
                                     );
                                 }
-                                if self.push_bytes(out, &tmp) {
+                                if self.push_copy(out, &tmp) {
                                     Some(expanded)
                                 } else {
                                     None
                                 }
                             }
-                            None => {
-                                if !tainted {
-                                    self.memo.insert(*id, None);
-                                }
-                                None
-                            }
+                            // N8: exhaustion is entry-point-dependent
+                            // (earlier siblings may have spent the
+                            // per-key budget) — never memoise it as
+                            // "never equal"; a later comparison that
+                            // reaches this object with budget to
+                            // spare must still be able to dedup.
+                            None => None,
                         }
                     }
                     Err(_) => {
-                        active.remove(id);
+                        if let Some(pos) = active.iter().position(|ancestor| ancestor == id) {
+                            active.remove(pos);
+                        }
                         let marker = format!("dangling{}.{};", id.0, id.1);
-                        self.push_bytes(out, marker.as_bytes()).then_some(1)
+                        self.push_charged(out, marker.as_bytes(), budget)
+                            .then_some(1)
                     }
                 }
             }
@@ -1238,18 +1341,20 @@ impl<'a> CanonicalKeyer<'a> {
                 let mut entries: Vec<(&Vec<u8>, &Object)> = dict.iter().collect();
                 entries.sort_by(|a, b| a.0.cmp(b.0));
                 let mut expanded = 1usize;
-                if !self.push_bytes(out, b"<<") {
+                if !self.push_charged(out, b"<<", budget) {
                     return None;
                 }
                 for (key, value) in entries {
                     let header = format!("{}:", key.len());
-                    if !self.push_bytes(out, header.as_bytes()) || !self.push_bytes(out, key) {
+                    if !self.push_charged(out, header.as_bytes(), budget)
+                        || !self.push_charged(out, key, budget)
+                    {
                         return None;
                     }
                     expanded +=
-                        self.write_key(value, out, active, depth + 1, per_key_left, cycle_count)?;
+                        self.write_key(value, out, active, depth + 1, budget, cycle_count)?;
                 }
-                if !self.push_bytes(out, b">>") {
+                if !self.push_charged(out, b">>", budget) {
                     return None;
                 }
                 Some(expanded)
@@ -1261,17 +1366,29 @@ impl<'a> CanonicalKeyer<'a> {
                     out,
                     active,
                     depth + 1,
-                    per_key_left,
+                    budget,
                     cycle_count,
                 )?;
-                // Charge the coded bytes BEFORE copying them in: a
-                // DAG-shared stream visited repeatedly must count
-                // once per visit against the byte budget, not just
-                // once per distinct object.
+                // Charge the coded length BEFORE hashing (N8): the
+                // charge lands once per ACTUAL visit — reach through
+                // a memoised reference hashes the distinct object
+                // once per merge, not once per referencing key — and
+                // the key carries only the 16-byte digest, so a
+                // DAG-shared large stream visited repeatedly still
+                // counts its EXPANDED bytes against the per-key
+                // budget (via this charge on fresh visits and the
+                // stored expanded charge on memo hits).
+                if stream.content.len() > budget.bytes_left
+                    || !self.charge_shared(0, stream.content.len())
+                {
+                    return None;
+                }
+                budget.bytes_left -= stream.content.len();
+                let digest = stream_content_digest(&stream.content);
                 let header = format!("stream{}:", stream.content.len());
-                if !self.push_bytes(out, header.as_bytes())
-                    || !self.push_bytes(out, &stream.content)
-                    || !self.push_bytes(out, b";")
+                if !self.push_charged(out, header.as_bytes(), budget)
+                    || !self.push_charged(out, &digest, budget)
+                    || !self.push_charged(out, b";", budget)
                 {
                     return None;
                 }
@@ -1280,40 +1397,44 @@ impl<'a> CanonicalKeyer<'a> {
             Object::Array(items) => {
                 let mut expanded = 1usize;
                 let header = format!("a{}:", items.len());
-                if !self.push_bytes(out, header.as_bytes()) {
+                if !self.push_charged(out, header.as_bytes(), budget) {
                     return None;
                 }
                 for item in items {
                     expanded +=
-                        self.write_key(item, out, active, depth + 1, per_key_left, cycle_count)?;
+                        self.write_key(item, out, active, depth + 1, budget, cycle_count)?;
                 }
-                if !self.push_bytes(out, b"];") {
+                if !self.push_charged(out, b"];", budget) {
                     return None;
                 }
                 Some(expanded)
             }
-            Object::Null => self.push_bytes(out, b"N;").then_some(1),
+            Object::Null => self.push_charged(out, b"N;", budget).then_some(1),
             Object::Boolean(value) => self
-                .push_bytes(out, format!("B{};", u8::from(*value)).as_bytes())
+                .push_charged(out, format!("B{};", u8::from(*value)).as_bytes(), budget)
                 .then_some(1),
             Object::Integer(value) => self
-                .push_bytes(out, format!("I{value};").as_bytes())
+                .push_charged(out, format!("I{value};").as_bytes(), budget)
                 .then_some(1),
             Object::Real(value) => self
-                .push_bytes(out, format!("F{:016x};", value.to_bits()).as_bytes())
+                .push_charged(
+                    out,
+                    format!("F{:016x};", value.to_bits()).as_bytes(),
+                    budget,
+                )
                 .then_some(1),
             Object::Name(name) => {
                 let header = format!("n{}:", name.len());
-                (self.push_bytes(out, header.as_bytes())
-                    && self.push_bytes(out, name)
-                    && self.push_bytes(out, b";"))
+                (self.push_charged(out, header.as_bytes(), budget)
+                    && self.push_charged(out, name, budget)
+                    && self.push_charged(out, b";", budget))
                 .then_some(1)
             }
             Object::String(bytes, _) => {
                 let header = format!("s{}:", bytes.len());
-                (self.push_bytes(out, header.as_bytes())
-                    && self.push_bytes(out, bytes)
-                    && self.push_bytes(out, b";"))
+                (self.push_charged(out, header.as_bytes(), budget)
+                    && self.push_charged(out, bytes, budget)
+                    && self.push_charged(out, b";", budget))
                 .then_some(1)
             }
         }
@@ -2615,7 +2736,10 @@ fn cheap_child_context_id(
 
 #[derive(Clone)]
 struct ResourceContext {
-    dict: Dictionary,
+    // Behind `Arc` (N6): a context is cloned per queued work item
+    // (and per glyph of a Type-3 font), so the dictionary itself
+    // must be shared, never deep-copied per queue entry.
+    dict: Arc<Dictionary>,
     page_scoped: bool,
     id: ResourceContextId,
     owner: Option<ObjectId>,
@@ -2643,7 +2767,7 @@ fn child_context(
                 }
             };
             ResourceContext {
-                dict,
+                dict: Arc::new(dict),
                 page_scoped: false,
                 id,
                 owner: stream_id,
@@ -2716,6 +2840,57 @@ fn reset_type3_glyph_pushes() {
 #[cfg(test)]
 fn type3_glyph_pushes() -> usize {
     TYPE3_GLYPH_PUSHES.with(|c| c.get())
+}
+
+// Test seams (N6/N8, 0.4.10): count pattern / soft-mask work items
+// queued and actual canonical-walk visits on this thread, so tests
+// can pin boundedness by COUNT instead of wall-clock.
+#[cfg(test)]
+thread_local! {
+    static PATTERN_PUSHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static SMASK_PUSHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static CANONICAL_WALK_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn bump_pattern_push() {
+    PATTERN_PUSHES.with(|c| c.set(c.get() + 1));
+}
+
+#[cfg(test)]
+fn bump_smask_push() {
+    SMASK_PUSHES.with(|c| c.set(c.get() + 1));
+}
+
+#[cfg(test)]
+fn bump_canonical_walk_visit() {
+    CANONICAL_WALK_VISITS.with(|c| c.set(c.get() + 1));
+}
+
+#[cfg(test)]
+fn reset_walk_push_counters() {
+    PATTERN_PUSHES.with(|c| c.set(0));
+    SMASK_PUSHES.with(|c| c.set(0));
+}
+
+#[cfg(test)]
+fn pattern_pushes() -> usize {
+    PATTERN_PUSHES.with(|c| c.get())
+}
+
+#[cfg(test)]
+fn smask_pushes() -> usize {
+    SMASK_PUSHES.with(|c| c.get())
+}
+
+#[cfg(test)]
+fn reset_canonical_walk_visits() {
+    CANONICAL_WALK_VISITS.with(|c| c.set(0));
+}
+
+#[cfg(test)]
+fn canonical_walk_visits() -> usize {
+    CANONICAL_WALK_VISITS.with(|c| c.get())
 }
 
 /// Names a kept page draws, per namespace (see [`used_xobject_names`]).
@@ -2867,7 +3042,7 @@ fn enqueue_type3_charprocs(
                         },
                     };
                     ResourceContext {
-                        dict,
+                        dict: Arc::new(dict),
                         page_scoped: false,
                         id,
                         owner: font_id,
@@ -2944,6 +3119,7 @@ fn enqueue_named_pattern(
     worklist: &mut Vec<XObjectWork>,
     inline_contexts: &mut u64,
     queued: &mut HashSet<(ResourceContextId, Vec<u8>)>,
+    queued_by_stream: &mut HashSet<(ObjectId, ResourceContextId)>,
 ) -> Result<(), EditError> {
     if !queued.insert((context.id, name.to_vec())) {
         return Ok(());
@@ -2967,7 +3143,16 @@ fn enqueue_named_pattern(
             if !stream_is_tiling_pattern(doc, stream) {
                 return Ok(());
             }
+            // N6: dedup by (stream id, context) too, not only by
+            // name — many resource names can point at one pattern
+            // stream; queue (and context-clone for) it once.
+            let cheap_id = cheap_child_context_id(doc, stream, *id, context);
+            if !queued_by_stream.insert((*id, cheap_id)) {
+                return Ok(());
+            }
             let ctx = child_context(doc, stream, Some(*id), context, inline_contexts);
+            #[cfg(test)]
+            bump_pattern_push();
             push_work(worklist, XObjectWork::Indirect(*id, ctx))?;
         }
         Object::Stream(stream) => {
@@ -2975,6 +3160,8 @@ fn enqueue_named_pattern(
                 return Ok(());
             }
             let ctx = child_context(doc, stream, None, context, inline_contexts);
+            #[cfg(test)]
+            bump_pattern_push();
             push_work(worklist, XObjectWork::Inline(stream.clone(), ctx))?;
         }
         _ => {}
@@ -2994,6 +3181,7 @@ fn enqueue_named_smask(
     worklist: &mut Vec<XObjectWork>,
     inline_contexts: &mut u64,
     queued: &mut HashSet<(ResourceContextId, Vec<u8>)>,
+    queued_by_stream: &mut HashSet<(ObjectId, ResourceContextId)>,
 ) -> Result<(), EditError> {
     if !queued.insert((context.id, name.to_vec())) {
         return Ok(());
@@ -3033,11 +3221,21 @@ fn enqueue_named_smask(
             let Ok(Object::Stream(stream)) = doc.get_object(*id) else {
                 return Ok(());
             };
+            // N6: dedup by (stream id, context), not only by
+            // ExtGState name — many names can select one group.
+            let cheap_id = cheap_child_context_id(doc, stream, *id, context);
+            if !queued_by_stream.insert((*id, cheap_id)) {
+                return Ok(());
+            }
             let ctx = child_context(doc, stream, Some(*id), context, inline_contexts);
+            #[cfg(test)]
+            bump_smask_push();
             push_work(worklist, XObjectWork::Indirect(*id, ctx))?;
         }
         Object::Stream(stream) => {
             let ctx = child_context(doc, stream, None, context, inline_contexts);
+            #[cfg(test)]
+            bump_smask_push();
             push_work(worklist, XObjectWork::Inline(stream.clone(), ctx))?;
         }
         _ => {}
@@ -3067,7 +3265,7 @@ fn any_reachable_xobjects(doc: &Document, page_id: ObjectId, page_resources: &Di
         doc: &Document,
         stream: &lopdf::Stream,
         stream_id: Option<ObjectId>,
-        work: &mut Vec<(Dictionary, Option<ObjectId>)>,
+        work: &mut Vec<(Arc<Dictionary>, Option<ObjectId>)>,
         seen: &mut HashSet<ObjectId>,
     ) {
         if let Some(id) = stream_id {
@@ -3076,13 +3274,13 @@ fn any_reachable_xobjects(doc: &Document, page_id: ObjectId, page_resources: &Di
             }
         }
         if let Some((dict, _)) = stream_own_resources(doc, stream) {
-            work.push((dict, stream_id));
+            work.push((Arc::new(dict), stream_id));
         }
     }
     fn push_entry_context(
         doc: &Document,
         entry: &Object,
-        work: &mut Vec<(Dictionary, Option<ObjectId>)>,
+        work: &mut Vec<(Arc<Dictionary>, Option<ObjectId>)>,
         seen: &mut HashSet<ObjectId>,
     ) {
         match entry {
@@ -3100,7 +3298,8 @@ fn any_reachable_xobjects(doc: &Document, page_id: ObjectId, page_resources: &Di
     }
 
     let mut seen: HashSet<ObjectId> = HashSet::new();
-    let mut work: Vec<(Dictionary, Option<ObjectId>)> = vec![(page_resources.clone(), None)];
+    let mut work: Vec<(Arc<Dictionary>, Option<ObjectId>)> =
+        vec![(Arc::new(page_resources.clone()), None)];
     // Annotation appearance roots: their own /Resources contexts.
     let annot_items: Vec<Object> = match doc
         .get_dictionary(page_id)
@@ -3226,13 +3425,24 @@ fn any_reachable_xobjects(doc: &Document, page_id: ObjectId, page_resources: &Di
                 let font_id = entry.as_reference().ok();
                 if let Ok(raw) = font_dict.get(b"Resources") {
                     // N6: dedup before cloning the resources dict.
-                    let already_seen = font_id.is_some_and(|fid| seen.contains(&fid));
+                    // Inline fonts have no object id, so ALSO key on
+                    // their /Resources object id: hundreds of inline
+                    // Type-3 fonts sharing one /Resources object
+                    // (with no /XObject) must push that object once,
+                    // not once per font per pop.
+                    let resources_seen =
+                        matches!(raw, Object::Reference(rid) if seen.contains(rid));
+                    let already_seen =
+                        font_id.is_some_and(|fid| seen.contains(&fid)) || resources_seen;
                     if !already_seen {
-                        if let Some(rid) = font_id {
-                            seen.insert(rid);
+                        if let Some(fid) = font_id {
+                            seen.insert(fid);
+                        }
+                        if let Object::Reference(rid) = raw {
+                            seen.insert(*rid);
                         }
                         if let Some(res_dict) = resolve_dict(doc, raw) {
-                            work.push((res_dict, font_id));
+                            work.push((Arc::new(res_dict), font_id));
                         }
                     }
                 }
@@ -3290,7 +3500,7 @@ fn used_xobject_names(
         .ok()
         .and_then(|obj| resolve_dict(doc, obj));
     let page_context = ResourceContext {
-        dict: page_resources.clone(),
+        dict: Arc::new(page_resources.clone()),
         page_scoped: true,
         id: ResourceContextId::Page,
         owner: None,
@@ -3315,6 +3525,10 @@ fn used_xobject_names(
     let mut queued_fonts: HashSet<(ResourceContextId, Vec<u8>)> = HashSet::new();
     let mut queued_patterns: HashSet<(ResourceContextId, Vec<u8>)> = HashSet::new();
     let mut queued_smasks: HashSet<(ResourceContextId, Vec<u8>)> = HashSet::new();
+    // N6: the same streams queued under (stream id, child context)
+    // regardless of how many resource names reach them.
+    let mut queued_patterns_by_stream: HashSet<(ObjectId, ResourceContextId)> = HashSet::new();
+    let mut queued_smasks_by_stream: HashSet<(ObjectId, ResourceContextId)> = HashSet::new();
     let mut queued_forms: HashSet<(ObjectId, ResourceContextId)> = HashSet::new();
     // N6: glyph procs already queued (the `visited` set only covers
     // processed ones) and inline forms already queued per
@@ -3622,6 +3836,7 @@ fn used_xobject_names(
                             &mut worklist,
                             &mut inline_contexts,
                             &mut queued_patterns,
+                            &mut queued_patterns_by_stream,
                         )?;
                     }
                 }
@@ -3643,6 +3858,7 @@ fn used_xobject_names(
                         &mut worklist,
                         &mut inline_contexts,
                         &mut queued_smasks,
+                        &mut queued_smasks_by_stream,
                     )?;
                 }
                 continue;
@@ -3891,6 +4107,11 @@ fn prune_unused_page_xobjects(
     // Prune each such context's dictionary by the names drawn in it,
     // always cloning (fresh object when indirect) and repointing only
     // the owning stream/font, never mutating the shared original.
+    // N1: whether THIS page's `/Resources` object is already a
+    // page-owned clone (made by page-level pruning above, or by an
+    // earlier iteration of this loop) decides whether the inline-
+    // font repoint below may mutate it in place.
+    let mut page_resources_cloned = false;
     for (context_id, context) in &used.contexts {
         if context.page_scoped {
             continue;
@@ -3947,6 +4168,39 @@ fn prune_unused_page_xobjects(
             // clone's copies at the clone itself.
             if let Ok(obj) = doc.get_object_mut(new_id) {
                 repoint_type3_font_resources_in(obj, rid, new_id, 0);
+            }
+            // N1: page-level pruning above cloned the page resources
+            // ONLY when it had something to prune (a `/XObject` key
+            // with dropped names). When it did not — e.g. the page
+            // /Resources holds no /XObject but inline Type-3 fonts
+            // whose own /Resources is `rid` — the page still
+            // references the SHARED original, and repointing its
+            // fonts for this page would rewrite them for every other
+            // kept page sharing it (each losing the glyphs the
+            // others draw). Make this page own its own resources
+            // object first (once per page), then repoint in place.
+            // An inline (direct) page /Resources lives inside the
+            // page object itself, so it is already page-owned.
+            if !page_resources_cloned {
+                let current = doc
+                    .get_dictionary(page_id)
+                    .and_then(|page| page.get(b"Resources").cloned())
+                    .ok();
+                match current {
+                    Some(Object::Reference(pid)) => {
+                        if let Ok(original) = doc.get_object(pid).cloned() {
+                            let owned_id = doc.add_object(original);
+                            if let Ok(page) = doc.get_dictionary_mut(page_id) {
+                                page.set("Resources", Object::Reference(owned_id));
+                            }
+                            page_resources_cloned = true;
+                        }
+                    }
+                    Some(Object::Dictionary(_)) => {
+                        page_resources_cloned = true;
+                    }
+                    _ => {}
+                }
             }
             // Page-level pruning above cloned the page resources
             // BEFORE this repoint, and that clone embeds its own
@@ -11102,15 +11356,14 @@ mod tests {
         // input. 14 levels expand to ~82k visits — inside the 100k
         // per-key budget, so pre-fix the keys compare equal but the
         // walk repeats 400x (seconds); post-fix it is milliseconds.
-        // Bound is on elapsed time with a wide margin.
+        // Bounded by COUNT (actual walk visits via the test seam),
+        // not wall-clock (0.4.10 §5 audit).
         let keys = 200usize;
         let a = n049b_form_pdf_many_dr_keys_dag("n049b-n5a", keys, 14);
         let b = n049b_form_pdf_many_dr_keys_dag("n049b-n5b", keys, 14);
         let out = temp_path("n049b-n5-out");
-        let started = std::time::Instant::now();
+        reset_canonical_walk_visits();
         merge(&[a.clone(), b.clone()], &out, false).expect("N5: merge many colliding DR keys");
-        let elapsed = started.elapsed();
-        eprintln!("n049b N5 merge: {keys} colliding keys/input, elapsed {elapsed:?}");
         let fonts = merged_dr_fonts(&out);
         assert_eq!(
             fonts.len(),
@@ -11119,8 +11372,10 @@ mod tests {
             fonts.len()
         );
         assert!(
-            elapsed < std::time::Duration::from_secs(10),
-            "N5: merge over a shared DAG must be bounded, took {elapsed:?}"
+            canonical_walk_visits() < 5_000,
+            "N5: shared-DAG merge must walk the DAG once per distinct object, \
+             took {} actual walk visits",
+            canonical_walk_visits()
         );
         for p in [&a, &b, &out] {
             let _ = std::fs::remove_file(p);
@@ -11657,6 +11912,458 @@ mod tests {
         assert!(
             any_reachable_xobjects(&doc, page_id, &page_res),
             "N6: XObject reachable only via a pattern stream's own /Resources must be found"
+        );
+    }
+
+    // ---- 0.4.10 fix B repro tests (opus-review §4 N1/N6/N8/N12) ----
+
+    #[test]
+    fn n0410b_split_type3_separate_rid_shared_page_resources_two_kept_pages() {
+        // N1 (P1 regression): kept pages 1 and 2 share page /Resources
+        // `P` which has NO /XObject (so page-level pruning clones
+        // nothing) but holds inline Type-3 fonts T1/T2 whose own
+        // /Resources is a SEPARATE object `R` holding
+        // /XObject {Scan1 Scan2 RemovedImg}. Page 1 selects T1 (glyph
+        // draws /Scan1), page 2 selects T2 (draws /Scan2), page 3 is
+        // removed. Pre-fix, page 1's per-context repoint rewrites the
+        // fonts inside the SHARED original `P` at a pruned clone of
+        // `R` holding only Scan1; page 2 then loses Scan2 (and page 1
+        // Scan1 on the second repoint) silently. Unlike the round-2
+        // test at `…_shared_rid_two_kept_pages`, `R` is NOT the page
+        // resources here, so page-level pruning never forces a clone.
+        let mut doc = Document::with_version("1.7");
+        let root_id = pages_root(&mut doc);
+        let scan1 = scan_image_stream(&mut doc, b"SCAN1-N1SEP");
+        let scan2 = scan_image_stream(&mut doc, b"SCAN2-N1SEP");
+        let removed_scan = scan_image_stream(&mut doc, b"REMOVEDSCAN-N1SEP");
+        let page_res_id = doc.add_object(Object::Dictionary(Dictionary::new()));
+        let font_res_id = doc.add_object(Object::Dictionary(Dictionary::new()));
+        let proc_a = doc.add_object(Object::Stream(lopdf::Stream::new(
+            Dictionary::new(),
+            b"q /Scan1 Do Q\n".to_vec(),
+        )));
+        let proc_b = doc.add_object(Object::Stream(lopdf::Stream::new(
+            Dictionary::new(),
+            b"q /Scan2 Do Q\n".to_vec(),
+        )));
+        let make_font = |name: &str, proc_id: ObjectId| {
+            let mut charprocs = Dictionary::new();
+            charprocs.set("A", Object::Reference(proc_id));
+            let mut font = Dictionary::new();
+            font.set("Type", Object::Name(b"Font".to_vec()));
+            font.set("Subtype", Object::Name(b"Type3".to_vec()));
+            font.set("Name", Object::Name(name.as_bytes().to_vec()));
+            font.set("FontBBox", mediabox(10, 10));
+            font.set(
+                "FontMatrix",
+                Object::Array(vec![
+                    Object::Real(0.001),
+                    Object::Integer(0),
+                    Object::Integer(0),
+                    Object::Real(0.001),
+                    Object::Integer(0),
+                    Object::Integer(0),
+                ]),
+            );
+            font.set("CharProcs", Object::Dictionary(charprocs));
+            font.set("Encoding", Object::Dictionary(Dictionary::new()));
+            font.set("FirstChar", Object::Integer(65));
+            font.set("LastChar", Object::Integer(65));
+            font.set("Widths", Object::Array(vec![Object::Integer(1000)]));
+            font.set("Resources", Object::Reference(font_res_id));
+            Object::Dictionary(font)
+        };
+        let mut fonts = Dictionary::new();
+        fonts.set("T1", make_font("T1", proc_a));
+        fonts.set("T2", make_font("T2", proc_b));
+        if let Ok(Object::Dictionary(p)) = doc.get_object_mut(page_res_id) {
+            p.set("Font", Object::Dictionary(fonts));
+        }
+        let mut xobjects = Dictionary::new();
+        xobjects.set("Scan1", Object::Reference(scan1));
+        xobjects.set("Scan2", Object::Reference(scan2));
+        xobjects.set("RemovedImg", Object::Reference(removed_scan));
+        if let Ok(Object::Dictionary(r)) = doc.get_object_mut(font_res_id) {
+            r.set("XObject", Object::Dictionary(xobjects));
+        }
+        let make_page = |doc: &mut Document, content: &[u8]| -> ObjectId {
+            let content_id = add_stream_object(doc, Dictionary::new(), content.to_vec());
+            let mut page = Dictionary::new();
+            page.set("Type", Object::Name(b"Page".to_vec()));
+            page.set("Parent", Object::Reference(root_id));
+            page.set("MediaBox", mediabox(612, 792));
+            page.set("Contents", Object::Reference(content_id));
+            page.set("Resources", Object::Reference(page_res_id));
+            doc.add_object(Object::Dictionary(page))
+        };
+        let p1 = make_page(&mut doc, b"BT /T1 24 Tf 72 700 Td (A) Tj ET\n");
+        let p2 = make_page(&mut doc, b"BT /T2 24 Tf 72 700 Td (A) Tj ET\n");
+        let p3 = make_page(&mut doc, b"BT /T1 24 Tf 72 700 Td (A) Tj ET\n");
+        let src = finish_doc(&mut doc, root_id, &[p1, p2, p3], &[], "n0410b-n1sep-src");
+        let src_doc = Document::load(&src).expect("reload source");
+        assert!(
+            graph_contains_marker(&src_doc, b"SCAN1-N1SEP")
+                && graph_contains_marker(&src_doc, b"SCAN2-N1SEP")
+                && graph_contains_marker(&src_doc, b"REMOVEDSCAN-N1SEP"),
+            "N1: fixture source must carry all three scans before split"
+        );
+        let out = temp_path("n0410b-n1sep-out");
+        let report = split(&src, "1-2", &out, None)
+            .expect("N1: two-kept-page split over shared page resources must succeed");
+        assert_eq!(report.page_count, 2);
+        let out_doc = Document::load(&out).expect("reload split output");
+        fn glyph_scan_content(
+            doc: &Document,
+            page_no: u32,
+            font_name: &[u8],
+            xobject_name: &[u8],
+        ) -> Option<Vec<u8>> {
+            let page_id = *doc.get_pages().get(&page_no)?;
+            let page = doc.get_dictionary(page_id).ok()?;
+            let resources = resolve_dict(doc, page.get(b"Resources").ok()?)?;
+            let fonts = resolve_dict(doc, resources.get(b"Font").ok()?)?;
+            let font = resolve_dict(doc, fonts.get(font_name).ok()?)?;
+            let font_resources = resolve_dict(doc, font.get(b"Resources").ok()?)?;
+            let xobjects = resolve_dict(doc, font_resources.get(b"XObject").ok()?)?;
+            let scan = xobjects.get(xobject_name).ok()?;
+            let scan_id = scan.as_reference().ok()?;
+            match doc.get_object(scan_id).ok()? {
+                Object::Stream(stream) => Some(stream.content.clone()),
+                _ => None,
+            }
+        }
+        assert_eq!(
+            glyph_scan_content(&out_doc, 1, b"T1", b"Scan1").as_deref(),
+            Some(&b"SCAN1-N1SEP"[..]),
+            "N1: page 1 font /Resources must resolve /Scan1 to its scan on a KEPT page"
+        );
+        assert_eq!(
+            glyph_scan_content(&out_doc, 2, b"T2", b"Scan2").as_deref(),
+            Some(&b"SCAN2-N1SEP"[..]),
+            "N1: page 2 font /Resources must resolve /Scan2 to its scan on a KEPT page \
+             (page 1's repoint of the shared page resources loses it)"
+        );
+        assert!(
+            !graph_contains_marker(&out_doc, b"REMOVEDSCAN-N1SEP"),
+            "N1: removed page's scan must be pruned"
+        );
+        let _ = std::fs::remove_file(&src);
+        let _ = std::fs::remove_file(&out);
+    }
+
+    #[test]
+    fn n0410b_split_many_pattern_and_smask_names_one_stream_queued_once() {
+        // N6: 300 pattern names point at ONE tiling-pattern stream
+        // and 300 ExtGState names at ONE soft-mask group. Dedup was
+        // by NAME, so each painted name queued (and context-cloned)
+        // the same stream again. Post-fix the queue is once per
+        // (stream id, context): exactly ONE pattern push and ONE
+        // smask push by COUNT (test seams).
+        let names = 300usize;
+        let mut doc = Document::with_version("1.7");
+        let root_id = pages_root(&mut doc);
+        let kept_scan = scan_image_stream(&mut doc, b"KEPTSCAN-N6PAT");
+        let removed_scan = scan_image_stream(&mut doc, b"REMOVEDSCAN-N6PAT");
+        let mut pat_dict = Dictionary::new();
+        pat_dict.set("PatternType", Object::Integer(1));
+        pat_dict.set("BBox", mediabox(10, 10));
+        let pat_id = doc.add_object(Object::Stream(lopdf::Stream::new(
+            pat_dict,
+            b"q /Scan1 Do Q\n".to_vec(),
+        )));
+        let mut group_dict = Dictionary::new();
+        group_dict.set("Type", Object::Name(b"XObject".to_vec()));
+        group_dict.set("Subtype", Object::Name(b"Form".to_vec()));
+        group_dict.set("BBox", mediabox(100, 100));
+        let group_id = doc.add_object(Object::Stream(lopdf::Stream::new(
+            group_dict,
+            b"q /Scan1 Do Q\n".to_vec(),
+        )));
+        let mut smask = Dictionary::new();
+        smask.set("G", Object::Reference(group_id));
+        let mut gs_dict = Dictionary::new();
+        gs_dict.set("SMask", Object::Dictionary(smask));
+        let gs_id = doc.add_object(Object::Dictionary(gs_dict));
+        let mut patterns = Dictionary::new();
+        let mut states = Dictionary::new();
+        for i in 0..names {
+            patterns.set(format!("P{i}"), Object::Reference(pat_id));
+            states.set(format!("GS{i}"), Object::Reference(gs_id));
+        }
+        let mut xobjects = Dictionary::new();
+        xobjects.set("Scan1", Object::Reference(kept_scan));
+        xobjects.set("Scan2", Object::Reference(removed_scan));
+        let mut shared = Dictionary::new();
+        shared.set("Pattern", Object::Dictionary(patterns));
+        shared.set("ExtGState", Object::Dictionary(states));
+        shared.set("XObject", Object::Dictionary(xobjects));
+        let shared_id = doc.add_object(Object::Dictionary(shared));
+        let mut content: Vec<u8> = b"/Pattern cs\n".to_vec();
+        for i in 0..names {
+            content.extend_from_slice(format!("/P{i} scn /GS{i} gs\n").as_bytes());
+        }
+        let make_page = |doc: &mut Document, bytes: &[u8]| -> ObjectId {
+            let content_id = add_stream_object(doc, Dictionary::new(), bytes.to_vec());
+            let mut page = Dictionary::new();
+            page.set("Type", Object::Name(b"Page".to_vec()));
+            page.set("Parent", Object::Reference(root_id));
+            page.set("MediaBox", mediabox(612, 792));
+            page.set("Contents", Object::Reference(content_id));
+            page.set("Resources", Object::Reference(shared_id));
+            doc.add_object(Object::Dictionary(page))
+        };
+        let p1 = make_page(&mut doc, &content);
+        let p2 = make_page(&mut doc, b"q /Scan2 Do Q\n");
+        let src = finish_doc(&mut doc, root_id, &[p1, p2], &[], "n0410b-n6pat-src");
+        let out = temp_path("n0410b-n6pat-out");
+        reset_walk_push_counters();
+        split(&src, "1", &out, None).expect("N6: many-names split must succeed");
+        assert_eq!(
+            pattern_pushes(),
+            1,
+            "N6: {names} pattern names on one stream (in one context) must queue it once, queued {}",
+            pattern_pushes()
+        );
+        assert_eq!(
+            smask_pushes(),
+            1,
+            "N6: {names} ExtGState names on one group (in one context) must queue it once, queued {}",
+            smask_pushes()
+        );
+        let out_doc = Document::load(&out).expect("reload split output");
+        assert!(
+            graph_contains_marker(&out_doc, b"KEPTSCAN-N6PAT"),
+            "N6: scan drawn by the painted pattern/mask must survive"
+        );
+        assert!(
+            !graph_contains_marker(&out_doc, b"REMOVEDSCAN-N6PAT"),
+            "N6: removed page's scan must be pruned"
+        );
+        let _ = std::fs::remove_file(&src);
+        let _ = std::fs::remove_file(&out);
+    }
+
+    #[test]
+    fn n0410b_split_type3_distinct_glyph_streams_each_queued_once() {
+        // N6 (§5 audit): the existing many-glyph test points every
+        // name at ONE stream. Distinct-glyph variant: each of N
+        // CharProcs names has its OWN proc stream (all drawing the
+        // same scan). Each distinct stream must queue exactly once
+        // (push count == N by the seam) and the walk must stay
+        // bounded — with Arc-shared contexts this no longer clones
+        // the page resources dict (which embeds the N-entry
+        // CharProcs) per glyph.
+        let glyph_names = 600usize;
+        let mut doc = Document::with_version("1.7");
+        let root_id = pages_root(&mut doc);
+        let glyph_scan = scan_image_stream(&mut doc, b"GLYPHSCAN-N6DIST");
+        let removed_scan = scan_image_stream(&mut doc, b"REMOVEDSCAN-N6DIST");
+        let mut charprocs = Dictionary::new();
+        for i in 0..glyph_names {
+            let proc_id = doc.add_object(Object::Stream(lopdf::Stream::new(
+                Dictionary::new(),
+                b"q /GlyphImg Do Q\n".to_vec(),
+            )));
+            charprocs.set(format!("G{i}"), Object::Reference(proc_id));
+        }
+        let mut font = Dictionary::new();
+        font.set("Type", Object::Name(b"Font".to_vec()));
+        font.set("Subtype", Object::Name(b"Type3".to_vec()));
+        font.set("FontBBox", mediabox(10, 10));
+        font.set(
+            "FontMatrix",
+            Object::Array(vec![
+                Object::Real(0.001),
+                Object::Integer(0),
+                Object::Integer(0),
+                Object::Real(0.001),
+                Object::Integer(0),
+                Object::Integer(0),
+            ]),
+        );
+        font.set("CharProcs", Object::Dictionary(charprocs));
+        font.set("Encoding", Object::Dictionary(Dictionary::new()));
+        font.set("FirstChar", Object::Integer(0));
+        font.set("LastChar", Object::Integer(255));
+        font.set("Widths", Object::Array(vec![Object::Integer(1000); 256]));
+        let mut fonts = Dictionary::new();
+        fonts.set("T", Object::Dictionary(font));
+        let mut xobjects = Dictionary::new();
+        xobjects.set("GlyphImg", Object::Reference(glyph_scan));
+        xobjects.set("RemovedImg", Object::Reference(removed_scan));
+        let mut shared = Dictionary::new();
+        shared.set("Font", Object::Dictionary(fonts));
+        shared.set("XObject", Object::Dictionary(xobjects));
+        let shared_id = doc.add_object(Object::Dictionary(shared));
+        let make_page = |doc: &mut Document, content: &[u8]| -> ObjectId {
+            let content_id = add_stream_object(doc, Dictionary::new(), content.to_vec());
+            let mut page = Dictionary::new();
+            page.set("Type", Object::Name(b"Page".to_vec()));
+            page.set("Parent", Object::Reference(root_id));
+            page.set("MediaBox", mediabox(612, 792));
+            page.set("Contents", Object::Reference(content_id));
+            page.set("Resources", Object::Reference(shared_id));
+            doc.add_object(Object::Dictionary(page))
+        };
+        let p1 = make_page(&mut doc, b"BT /T 24 Tf 72 700 Td (A) Tj ET\n");
+        let p2 = make_page(&mut doc, b"q /RemovedImg Do Q\n");
+        let src = finish_doc(&mut doc, root_id, &[p1, p2], &[], "n0410b-n6dist-src");
+        let out = temp_path("n0410b-n6dist-out");
+        reset_type3_glyph_pushes();
+        split(&src, "1", &out, None).expect("N6: distinct-glyph split must succeed");
+        assert_eq!(
+            type3_glyph_pushes(),
+            glyph_names,
+            "N6: {glyph_names} DISTINCT glyph streams must each queue exactly once, queued {}",
+            type3_glyph_pushes()
+        );
+        let out_doc = Document::load(&out).expect("reload split output");
+        assert!(
+            graph_contains_marker(&out_doc, b"GLYPHSCAN-N6DIST"),
+            "N6: glyph-drawn scan must survive"
+        );
+        assert!(
+            !graph_contains_marker(&out_doc, b"REMOVEDSCAN-N6DIST"),
+            "N6: removed page's scan must be pruned"
+        );
+        let _ = std::fs::remove_file(&src);
+        let _ = std::fs::remove_file(&out);
+    }
+
+    #[test]
+    fn n0410b_any_reachable_inline_fonts_keyed_by_resources_id() {
+        // N6 pre-scan: resources object `R` (no /XObject) holds 10
+        // INLINE Type-3 fonts whose own /Resources is `R` itself.
+        // Dedup keyed only on font object id (absent for inline
+        // fonts) re-pushes a copy of `R` per font per pop until the
+        // step budget answers true (walk anyway). Keying inline
+        // fonts by their /Resources object id pushes `R` once; the
+        // correct answer here is FALSE (no reachable /XObject).
+        let font_count = 10usize;
+        let mut doc = Document::with_version("1.7");
+        let root_id = pages_root(&mut doc);
+        let r_id = doc.add_object(Object::Dictionary(Dictionary::new()));
+        let mut fonts = Dictionary::new();
+        for i in 0..font_count {
+            let mut font = Dictionary::new();
+            font.set("Type", Object::Name(b"Font".to_vec()));
+            font.set("Subtype", Object::Name(b"Type3".to_vec()));
+            font.set("CharProcs", Object::Dictionary(Dictionary::new()));
+            font.set("Resources", Object::Reference(r_id));
+            fonts.set(format!("F{i}"), Object::Dictionary(font));
+        }
+        if let Ok(Object::Dictionary(r)) = doc.get_object_mut(r_id) {
+            r.set("Font", Object::Dictionary(fonts));
+        }
+        let mut page = Dictionary::new();
+        page.set("Type", Object::Name(b"Page".to_vec()));
+        page.set("Parent", Object::Reference(root_id));
+        page.set("MediaBox", mediabox(612, 792));
+        let page_id = doc.add_object(Object::Dictionary(page));
+        let page_res = resolve_dict(&doc, &Object::Reference(r_id)).expect("R resources dict");
+        assert!(
+            !any_reachable_xobjects(&doc, page_id, &page_res),
+            "N6: R holds no /XObject anywhere; inline fonts keyed by their \
+             /Resources id must terminate with false, not exhaust the step budget"
+        );
+    }
+
+    /// An `n9_form_pdf` whose /DR /Helv font reaches one 2 MiB stream
+    /// through a 4-deep chain of nested dictionary objects (each
+    /// nesting level copies the subtree key again pre-fix).
+    fn n0410b_form_pdf_large_font(tag: &str) -> PathBuf {
+        let src = n9_form_pdf_with_dr_font(tag, "Helvetica");
+        let mut doc = Document::load(&src).expect("load large-font DR variant");
+        let helv_id = loaded_dr_helv_ref(&doc);
+        // Deterministic pseudo-random bytes (incompressible, so the
+        // coded stream really is ~2 MiB however the writer stores it).
+        let mut content = vec![0u8; 2 * 1024 * 1024];
+        let mut state: u32 = 0x1234_5678;
+        for byte in &mut content {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            *byte = (state >> 24) as u8;
+        }
+        let stream_id = doc.add_object(Object::Stream(lopdf::Stream::new(
+            Dictionary::new(),
+            content,
+        )));
+        let mut prev = stream_id;
+        for i in 0..4 {
+            let mut node = Dictionary::new();
+            node.set(format!("L{i}"), Object::Reference(prev));
+            prev = doc.add_object(Object::Dictionary(node));
+        }
+        doc.get_dictionary_mut(helv_id)
+            .expect("Helv dict")
+            .set("L0", Object::Reference(prev));
+        save(&mut doc, &src).expect("save large-font DR variant");
+        src
+    }
+
+    #[test]
+    fn n0410b_merge_dr_large_shared_font_dedups_all_inputs() {
+        // N8 (regression): 14 inputs share an identical /DR font
+        // carrying a 2 MiB stream nested 4 deep. Pre-fix each
+        // comparison copies the stream key once per nesting level
+        // (~24 MiB charged against the 256 MiB whole-merge cap) and
+        // keys > 1 MiB are never memoised, so dedup exhausts the
+        // shared budget around the 11th input and later copies are
+        // kept as Helv_2, Helv_3, ... Post-fix stream bytes are
+        // charged/keyed once per distinct object: one entry total.
+        let mut inputs = Vec::new();
+        for i in 0..14 {
+            inputs.push(n0410b_form_pdf_large_font(&format!("n0410b-n8-{i}")));
+        }
+        let out = temp_path("n0410b-n8-out");
+        merge(&inputs, &out, false).expect("N8: merge inputs sharing a large font");
+        let fonts = merged_dr_fonts(&out);
+        assert_eq!(
+            fonts,
+            vec![("Helv".to_string(), "Helvetica".to_string())],
+            "N8: identical large fonts must dedup to ONE entry across all inputs, got {fonts:?}"
+        );
+        for p in &inputs {
+            let _ = std::fs::remove_file(p);
+        }
+        let _ = std::fs::remove_file(&out);
+    }
+
+    #[test]
+    fn n0410b_canonical_cycle_marker_names_ancestor_distance() {
+        // N12: `<cycle>` did not say WHICH ancestor a back-reference
+        // returns to. X1 = {a: Y1}, Y1 = {b: X1} (back-ref distance
+        // 2) vs X2 = {a: Y2}, Y2 = {b: Y2} (distance 1) shared one
+        // key pre-fix and would dedup-drop an entry. With the
+        // ancestor distance in the marker they differ, while a
+        // shape-identical clone still compares equal.
+        let mut doc = Document::with_version("1.7");
+        let dict_of = |pairs: Vec<(&str, Object)>| {
+            let mut d = Dictionary::new();
+            for (k, v) in pairs {
+                d.set(k, v);
+            }
+            Object::Dictionary(d)
+        };
+        let mk_pair = |doc: &mut Document, self_loop: bool| -> (ObjectId, ObjectId) {
+            let x_id = doc.add_object(Object::Dictionary(Dictionary::new()));
+            let y_id = doc.add_object(Object::Dictionary(Dictionary::new()));
+            let back = if self_loop { y_id } else { x_id };
+            *doc.get_object_mut(y_id).expect("y placeholder") =
+                dict_of(vec![("b", Object::Reference(back))]);
+            *doc.get_object_mut(x_id).expect("x placeholder") =
+                dict_of(vec![("a", Object::Reference(y_id))]);
+            (x_id, y_id)
+        };
+        let (x1, _y1) = mk_pair(&mut doc, false);
+        let (x2, _y2) = mk_pair(&mut doc, true);
+        let (x1_again, _y1_again) = mk_pair(&mut doc, false);
+        assert!(
+            !canonical_objects_equal(&doc, &Object::Reference(x1), &Object::Reference(x2)),
+            "N12: cycle-to-grandparent and cycle-to-self shapes must NOT compare equal"
+        );
+        assert!(
+            canonical_objects_equal(&doc, &Object::Reference(x1), &Object::Reference(x1_again)),
+            "N12: shape-identical cyclic objects must still compare equal"
         );
     }
 }
