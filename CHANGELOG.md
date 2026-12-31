@@ -3,6 +3,75 @@
 All notable changes to razorpdf are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
+## [0.4.11] - 2026-12-31
+
+### Fixed
+
+- `flatten`'s field-value walk is now bounded by a visited set and
+  a step budget (256 steps): a self-referencing array `/V` no
+  longer hangs the walk, and a cycle or an exhausted budget counts
+  as valued rather than empty. One shared
+  `text_has_display_text` predicate now decides display-emptiness
+  in every path — the value test, fill-time generation,
+  flatten-time generation, the `/NeedAppearances` blanking
+  decision and the multiline exemption — so a whitespace-only
+  text `/V` counts as empty for display everywhere: fill installs
+  an empty appearance for it instead of drawing the whitespace,
+  so a whitespace character with no WinAnsi byte (such as
+  U+3000) never bakes as `?`. The shows-value walk is now
+  three-state
+  (shows / empty / unknown): blanking, and the valued-field
+  drawability decision, act only on a provably value-showing
+  appearance, so an unknown appearance — a nested undecodable
+  form, a cycle, an exhausted budget or a content parse failure
+  — is never blanked; on a valued field it is kept live and
+  reported with its appearance preserved, and on an unvalued
+  widget it bakes as-is. Every `Do` is charged against the walk
+  budget before its outcome is decided, missing XObject names
+  included, the `/XObject` dictionary is resolved once per
+  stream instead of per `Do`, decoded bytes are charged as well
+  as steps, and memoised forms (keyed by form id and resources
+  context) are checked before charging — so a border-only tile
+  repeated past the 256-step bound is judged empty from the memo
+  rather than exhausted, and its field value is regenerated
+  instead of being baked-and-dropped (direct-inherited forms
+  are not memoised). A top-level appearance stream now
+  starts its walk from the page's `/Resources` when it has none
+  of its own. Unchanged in 0.4.11: a first-position Flate stream
+  that inflates to usable output but fails only its Adler-32
+  checksum is still judged from the recovered prefix when the
+  first read already produced output, so damage after that
+  prefix truncates the judgement (see `[0.4.10]`).
+- `split`'s pruning walk and its reachable-`XObject` pre-scan
+  now cache one shared `Arc` per distinct indirect `/Resources`
+  object for the whole walk, so distinct forms each carrying
+  `/Resources R` share that dictionary instead of deep-copying
+  it per stream; a direct inline `/Resources` is
+  still resolved fresh per stream (its cost stays under the
+  walk's step budget), while direct inline Type-3 font
+  `/Resources` in the pre-scan are deduped by canonical key.
+  The Type-3 glyph repoint now runs as a detached, materialising
+  walk through indirect `/Font` dictionaries and form-owned
+  `/Resources`: a font reached through `/Font 9 0 R` or inside a
+  kept form's own `/Resources` is repointed to the pruned clone
+  instead of keeping the unpruned original — and a removed
+  page's glyph scan — reachable, while fonts on kept pages
+  survive the repoint.
+- `merge`'s `/DR` canonical comparison now charges memo-hit key
+  copies to the shared whole-merge byte budget (previously
+  uncharged), and a digest match is re-verified pairwise by a
+  raw stream-byte comparison before two candidates count as
+  equal — the 16-byte coded-bytes digest is a filter, not proof
+  of equality, and budget exhaustion during verification counts
+  as not equal, so the safe rename branch is taken.
+- Documentation: the `[0.4.10]` and `[0.4.9]` CHANGELOG entries
+  and the README flatten limits are rescoped so the claims those
+  releases shipped stay scoped to the shapes they actually
+  covered, each `from 0.4.11` completion above carrying its
+  pointer into the older entry and the unchanged Adler-32
+  prefix judgement stated as unchanged; what `[0.4.10]` shipped
+  on its own is unchanged in the telling.
+
 ## [0.4.10] - 2026-12-31
 
 ### Fixed
