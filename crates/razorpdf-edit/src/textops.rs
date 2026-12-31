@@ -2750,14 +2750,20 @@ enum Base14Face {
 /// if it names one of those exact fonts: the normalised key
 /// (subset prefix stripped, separators removed — see
 /// [`base_font_key`]) is the base name alone or followed only
-/// by a style word, so `Symbol`, `ABCDEF+Symbol` and
-/// `Symbol,Bold` qualify but `SegoeUISymbol`, `Symbola` and
+/// by a style word, so `Symbol`, `ABCDEF+Symbol`,
+/// `Symbol,Bold` and the Monotype `SymbolMT` (with the same
+/// style suffixes) qualify but `SegoeUISymbol`, `Symbola` and
 /// `FooZapfDingbats` do not. Shared by the face and
 /// built-in-encoding lookups so the two can never disagree.
 fn builtin_symbol_face(base_font: &str) -> Option<Base14Face> {
     let key = base_font_key(base_font);
     for (name, face) in [
         ("symbol", Base14Face::Symbol),
+        // /SymbolMT is the Monotype Symbol face: same Symbol
+        // metrics/encoding as /Symbol, with the `mt` (plus any
+        // style suffix after it) part of the base name, not a
+        // style word of its own.
+        ("symbolmt", Base14Face::Symbol),
         ("zapfdingbats", Base14Face::ZapfDingbats),
     ] {
         let Some(rest) = key.strip_prefix(name) else {
@@ -2871,19 +2877,20 @@ fn glyph_width(face: Base14Face, name: &str) -> Option<f64> {
     let width: u16 = match (face, name) {
         (_, "breve" | "caron" | "dotaccent" | "hungarumlaut" | "ogonek" | "ring") => 333,
         (_, "dotlessi") => 278,
-        // `fraction` (StandardEncoding 0xA4): URW AFM row
-        // C 164 is WX 278 in every NimbusSans face (all four
-        // Helvetica faces) and WX 167 in every NimbusRoman
-        // face (all four Times faces).
+        // `fraction` (StandardEncoding 0xA4): the Adobe
+        // base-14 AFM — the defining metrics for the base-14
+        // faces, as tabulated in pdf-extract's
+        // AdobeStandardEncoding tables — gives WX 167 in every
+        // Helvetica face and every Times face. (The URW
+        // NimbusSans clone metrics differ here and must not be
+        // used for the Adobe-named base-14 faces; Courier is
+        // handled above at 600.)
         (
             Base14Face::Helvetica
             | Base14Face::HelveticaOblique
             | Base14Face::HelveticaBold
-            | Base14Face::HelveticaBoldOblique,
-            "fraction",
-        ) => 278,
-        (
-            Base14Face::TimesRoman
+            | Base14Face::HelveticaBoldOblique
+            | Base14Face::TimesRoman
             | Base14Face::TimesBold
             | Base14Face::TimesItalic
             | Base14Face::TimesBoldItalic,
@@ -6481,6 +6488,47 @@ mod tests {
         );
         // The real built-ins keep their tables.
         assert_eq!(widths_for(&doc, "Symbol", false)[97], 631.0, "Symbol alpha");
+        // N11: /SymbolMT is the Monotype Symbol face, not a
+        // generic text face — it (and its style variants) must
+        // take Symbol metrics and the Symbol built-in encoding,
+        // exactly like /Symbol itself.
+        assert_eq!(
+            widths_for(&doc, "SymbolMT", false)[97],
+            631.0,
+            "SymbolMT alpha must use Symbol metrics"
+        );
+        assert_eq!(
+            base14_face_of("SymbolMT"),
+            Base14Face::Symbol,
+            "SymbolMT must resolve to the Symbol face"
+        );
+        assert_eq!(
+            builtin_encoding_of("SymbolMT"),
+            BuiltinEncoding::Symbol,
+            "face and encoding lookup must agree on /SymbolMT"
+        );
+        for variant in [
+            "ABCDEF+SymbolMT",
+            "SymbolMTBold",
+            "SymbolMT-BoldOblique",
+            "SymbolMTItalic",
+        ] {
+            assert_eq!(
+                widths_for(&doc, variant, false)[97],
+                631.0,
+                "{variant} must use Symbol metrics"
+            );
+            assert_eq!(
+                base14_face_of(variant),
+                Base14Face::Symbol,
+                "{variant} must resolve to the Symbol face"
+            );
+            assert_eq!(
+                builtin_encoding_of(variant),
+                BuiltinEncoding::Symbol,
+                "face and encoding lookup must agree on {variant}"
+            );
+        }
         assert_eq!(
             widths_for(&doc, "ABCDEF+Symbol", false)[97],
             631.0,
@@ -6510,11 +6558,13 @@ mod tests {
     }
 
     #[test]
-    fn fraction_widths_match_urw_afm_at_standard_code_a4() {
-        // StandardEncoding code 0xA4 (164) is /fraction. URW AFM
-        // rows (C 164): NimbusSans-* (the Helvetica faces) WX
-        // 278 for Regular, Italic, Bold and BoldItalic;
-        // NimbusRoman-* (the Times faces) WX 167 for all four.
+    fn fraction_widths_match_adobe_base14_at_standard_code_a4() {
+        // StandardEncoding code 0xA4 (164) is /fraction. The
+        // Adobe base-14 AFM metrics (the defining metrics for
+        // the base-14 faces, as in pdf-extract's
+        // AdobeStandardEncoding tables) give WX 167 for all
+        // four Helvetica faces and all four Times faces, and
+        // WX 600 for the Courier faces.
         // Reached here through the no-/Encoding built-in
         // StandardEncoding remap.
         fn plain_widths(face: &str) -> FontWidths {
@@ -6530,7 +6580,7 @@ mod tests {
             "Helvetica-Bold",
             "Helvetica-BoldOblique",
         ] {
-            assert_eq!(plain_widths(face)[0xA4], 278.0, "{face} fraction");
+            assert_eq!(plain_widths(face)[0xA4], 167.0, "{face} fraction");
         }
         for face in [
             "Times-Roman",
