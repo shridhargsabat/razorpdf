@@ -1087,14 +1087,14 @@ impl<'a> CanonicalKeyer<'a> {
         }
         let mut out = Vec::new();
         let mut per_key_left = MAX_CANONICAL_KEY_VISITS;
-        let mut saw_cycle = false;
+        let mut cycle_count = 0usize;
         self.write_key(
             obj,
             &mut out,
             &mut HashSet::new(),
             0,
             &mut per_key_left,
-            &mut saw_cycle,
+            &mut cycle_count,
         )
         .map(|_| out)
     }
@@ -1142,7 +1142,7 @@ impl<'a> CanonicalKeyer<'a> {
         active: &mut HashSet<ObjectId>,
         depth: usize,
         per_key_left: &mut usize,
-        saw_cycle: &mut bool,
+        cycle_count: &mut usize,
     ) -> Option<usize> {
         if *per_key_left == 0 || depth > MAX_OBJECT_DEPTH {
             return None;
@@ -1171,10 +1171,10 @@ impl<'a> CanonicalKeyer<'a> {
                     return Some(expanded);
                 }
                 if !active.insert(*id) {
-                    *saw_cycle = true;
+                    *cycle_count += 1;
                     return self.push_bytes(out, b"<cycle>").then_some(1);
                 }
-                let cycle_before = *saw_cycle;
+                let cycles_before = *cycle_count;
                 match self.doc.get_object(*id) {
                     Ok(inner) => {
                         let inner = inner.clone();
@@ -1185,13 +1185,18 @@ impl<'a> CanonicalKeyer<'a> {
                             active,
                             depth + 1,
                             per_key_left,
-                            saw_cycle,
+                            cycle_count,
                         );
                         active.remove(id);
                         // A cycle met anywhere in this subtree makes
                         // its key entry-point-dependent: never
-                        // memoise it (see the type docs).
-                        let tainted = *saw_cycle && !cycle_before;
+                        // memoise it (see the type docs). Compare
+                        // COUNTS, not a bool: an earlier sibling may
+                        // already have tripped a cycle, and a bool
+                        // `saw && !before` would then miss this
+                        // subtree's own cycle and memoise the
+                        // poisoned, entry-point-dependent key.
+                        let tainted = *cycle_count != cycles_before;
                         match grown {
                             Some(inner_expanded) => {
                                 let expanded = 1 + inner_expanded;
@@ -1242,7 +1247,7 @@ impl<'a> CanonicalKeyer<'a> {
                         return None;
                     }
                     expanded +=
-                        self.write_key(value, out, active, depth + 1, per_key_left, saw_cycle)?;
+                        self.write_key(value, out, active, depth + 1, per_key_left, cycle_count)?;
                 }
                 if !self.push_bytes(out, b">>") {
                     return None;
@@ -1257,7 +1262,7 @@ impl<'a> CanonicalKeyer<'a> {
                     active,
                     depth + 1,
                     per_key_left,
-                    saw_cycle,
+                    cycle_count,
                 )?;
                 // Charge the coded bytes BEFORE copying them in: a
                 // DAG-shared stream visited repeatedly must count
@@ -1280,7 +1285,7 @@ impl<'a> CanonicalKeyer<'a> {
                 }
                 for item in items {
                     expanded +=
-                        self.write_key(item, out, active, depth + 1, per_key_left, saw_cycle)?;
+                        self.write_key(item, out, active, depth + 1, per_key_left, cycle_count)?;
                 }
                 if !self.push_bytes(out, b"];") {
                     return None;
@@ -3796,24 +3801,10 @@ fn pruned_resources_dict(
     Some(new_resources)
 }
 
-/// Repoint inline Type-3 font dictionaries inside resources object
-/// `rid` whose own `/Resources` is `rid` itself to the pruned clone
-/// `new_id` (N6): the cycle shape where an inline font's resources
-/// lead back to the dictionary holding the font. Page-level
-/// pruning clones the page's resources, but the font's
-/// `/Resources` reference would otherwise keep the ORIGINAL
-/// (unpruned) shared dictionary — and every removed page's scans
-/// reachable through it — alive. Depth-capped; only direct
-/// `/Subtype /Type3` (or `/Type /Font`) dictionaries are repointed.
-fn repoint_inline_type3_font_resources(doc: &mut Document, rid: ObjectId, new_id: ObjectId) {
-    if let Ok(obj) = doc.get_object_mut(rid) {
-        repoint_type3_font_resources_in(obj, rid, new_id, 0);
-    }
-}
-
-/// Recursive walk for [`repoint_inline_type3_font_resources`]:
-/// repoints every direct Type-3/Font dictionary in `obj` whose
-/// `/Resources` is the reference `target` to `new_id`.
+/// Recursive walk: repoints every direct Type-3/Font dictionary in
+/// `obj` whose `/Resources` is the reference `target` to `new_id`.
+/// Used on pruned clones (never on a shared original — see the
+/// inline-Type3 branch of [`prune_unused_page_xobjects`]).
 fn repoint_type3_font_resources_in(
     obj: &mut Object,
     target: ObjectId,
@@ -3942,7 +3933,14 @@ fn prune_unused_page_xobjects(
                 continue;
             };
             let new_id = doc.add_object(Object::Dictionary(new_resources));
-            repoint_inline_type3_font_resources(doc, rid, new_id);
+            // Deliberately do NOT repoint fonts inside the ORIGINAL
+            // `rid`: it is shared (other kept pages may resolve their
+            // glyphs against it with different used names), so
+            // mutating it for this page would make a later kept page
+            // lose its glyph scans. Only the pruned clone and this
+            // page's clone are repointed below; the original stays
+            // untouched and becomes unreachable once every kept
+            // page has its own clone.
             // The pruned clone embeds its own copy of the font,
             // still pointing back at the unpruned original — that
             // 3<->clone cycle would keep both alive. Repoint the
@@ -10965,6 +10963,59 @@ mod tests {
     }
 
     #[test]
+    fn n049b_canonical_keyer_cycle_taint_uses_counter_not_sibling_bool() {
+        // Round-2 (PR #95 CHANGES-REQUESTED): a bool cycle flag makes
+        // the memo taint `saw && !before` blind once an EARLIER sibling
+        // tripped the cycle flag. Fixture: P = {a_first: Cyc, b_second: X}
+        // where Cyc self-references (trips first) and X = {back: P,
+        // mark: 1}. Keying P computes X while P is ACTIVE, so X's
+        // `back` truncates to `<cycle>` and its (entry-point-dependent)
+        // key collides with fresh Y = {back: Y, mark: 1} (also `<cycle>`
+        // from its own self-reference). Pre-fix that poisoned X key is
+        // memoised and equal(X, Y) is true; post-fix (cycle counter)
+        // X is never memoised from the poisoned walk, so equal(X, Y)
+        // is false while equal(X, X) stays true (both sides recompute).
+        let mut doc = Document::with_version("1.7");
+        let p_id = doc.add_object(Object::Dictionary(Dictionary::new()));
+        let cyc_id = doc.add_object(Object::Dictionary(Dictionary::new()));
+        let x_id = doc.add_object(Object::Dictionary(Dictionary::new()));
+        let y_id = doc.add_object(Object::Dictionary(Dictionary::new()));
+        let dict_of = |pairs: Vec<(&str, Object)>| {
+            let mut d = Dictionary::new();
+            for (k, v) in pairs {
+                d.set(k, v);
+            }
+            Object::Dictionary(d)
+        };
+        *doc.get_object_mut(cyc_id).expect("cyc placeholder") =
+            dict_of(vec![("self", Object::Reference(cyc_id))]);
+        *doc.get_object_mut(x_id).expect("x placeholder") = dict_of(vec![
+            ("back", Object::Reference(p_id)),
+            ("mark", Object::Integer(1)),
+        ]);
+        *doc.get_object_mut(y_id).expect("y placeholder") = dict_of(vec![
+            ("back", Object::Reference(y_id)),
+            ("mark", Object::Integer(1)),
+        ]);
+        *doc.get_object_mut(p_id).expect("p placeholder") = dict_of(vec![
+            ("a_first", Object::Reference(cyc_id)),
+            ("b_second", Object::Reference(x_id)),
+        ]);
+        let mut keyer = CanonicalKeyer::new(&doc);
+        keyer
+            .key(&Object::Reference(p_id))
+            .expect("keying P (which poisons X pre-fix) must succeed");
+        assert!(
+            !keyer.equal(&Object::Reference(x_id), &Object::Reference(y_id)),
+            "poisoned X must not false-equal fresh Y={{back: Y, mark: 1}}"
+        );
+        assert!(
+            keyer.equal(&Object::Reference(x_id), &Object::Reference(x_id)),
+            "X must still equal itself when recomputed fresh"
+        );
+    }
+
+    #[test]
     fn n049b_merge_three_inputs_dr_family_reuses_second_times() {
         // N7: Helvetica, Times, Times under /Helv -> Helv, Helv_2, and
         // the third input's Times must reuse Helv_2 (compare against
@@ -11236,6 +11287,150 @@ mod tests {
         assert!(
             !graph_contains_marker(&out_doc, b"REMOVEDSCAN-N6CYC"),
             "N6: removed page's scan must be pruned"
+        );
+        let _ = std::fs::remove_file(&src);
+        let _ = std::fs::remove_file(&out);
+    }
+
+    #[test]
+    fn n049b_split_type3_inline_font_resources_shared_rid_two_kept_pages() {
+        // Round-2 (PR #95 CHANGES-REQUESTED): two KEPT pages share one
+        // indirect resources object `rid` holding two inline Type-3
+        // fonts (T1/T2), each font's /Resources is `rid` itself.
+        // T1's glyph draws /Scan1 (page 1 selects T1), T2's glyph
+        // draws /Scan2 (page 2 selects T2). Repointing the SHARED
+        // original rid's fonts at page 1's pruned clone (Scan1 only)
+        // makes page 2's glyph resolve /Scan2 against the Scan1-only
+        // clone — its scan is lost. (One font with two glyphs would
+        // NOT trigger this: the walk enqueues every CharProcs proc,
+        // so both scans land in one context's used set.) Post-fix the
+        // original is never mutated (per-page clones suffice): both
+        // scans survive, the removed page's scan is pruned.
+        let mut doc = Document::with_version("1.7");
+        let root_id = pages_root(&mut doc);
+        let scan1 = scan_image_stream(&mut doc, b"SCAN1-N6TWO");
+        let scan2 = scan_image_stream(&mut doc, b"SCAN2-N6TWO");
+        let removed_scan = scan_image_stream(&mut doc, b"REMOVEDSCAN-N6TWO");
+        let shared_id = doc.add_object(Object::Dictionary(Dictionary::new()));
+        let proc_a = doc.add_object(Object::Stream(lopdf::Stream::new(
+            Dictionary::new(),
+            b"q /Scan1 Do Q\n".to_vec(),
+        )));
+        let proc_b = doc.add_object(Object::Stream(lopdf::Stream::new(
+            Dictionary::new(),
+            b"q /Scan2 Do Q\n".to_vec(),
+        )));
+        let make_font = |name: &str, proc_id: ObjectId| {
+            let mut charprocs = Dictionary::new();
+            charprocs.set("A", Object::Reference(proc_id));
+            let mut font = Dictionary::new();
+            font.set("Type", Object::Name(b"Font".to_vec()));
+            font.set("Subtype", Object::Name(b"Type3".to_vec()));
+            font.set("Name", Object::Name(name.as_bytes().to_vec()));
+            font.set("FontBBox", mediabox(10, 10));
+            font.set(
+                "FontMatrix",
+                Object::Array(vec![
+                    Object::Real(0.001),
+                    Object::Integer(0),
+                    Object::Integer(0),
+                    Object::Real(0.001),
+                    Object::Integer(0),
+                    Object::Integer(0),
+                ]),
+            );
+            font.set("CharProcs", Object::Dictionary(charprocs));
+            font.set("Encoding", Object::Dictionary(Dictionary::new()));
+            font.set("FirstChar", Object::Integer(65));
+            font.set("LastChar", Object::Integer(65));
+            font.set("Widths", Object::Array(vec![Object::Integer(1000)]));
+            font.set("Resources", Object::Reference(shared_id));
+            Object::Dictionary(font)
+        };
+        let mut fonts = Dictionary::new();
+        fonts.set("T1", make_font("T1", proc_a));
+        fonts.set("T2", make_font("T2", proc_b));
+        let mut xobjects = Dictionary::new();
+        xobjects.set("Scan1", Object::Reference(scan1));
+        xobjects.set("Scan2", Object::Reference(scan2));
+        xobjects.set("RemovedImg", Object::Reference(removed_scan));
+        if let Ok(Object::Dictionary(shared)) = doc.get_object_mut(shared_id) {
+            shared.set("Font", Object::Dictionary(fonts));
+            shared.set("XObject", Object::Dictionary(xobjects));
+        }
+        let make_page = |doc: &mut Document, content: &[u8]| -> ObjectId {
+            let content_id = add_stream_object(doc, Dictionary::new(), content.to_vec());
+            let mut page = Dictionary::new();
+            page.set("Type", Object::Name(b"Page".to_vec()));
+            page.set("Parent", Object::Reference(root_id));
+            page.set("MediaBox", mediabox(612, 792));
+            page.set("Contents", Object::Reference(content_id));
+            page.set("Resources", Object::Reference(shared_id));
+            doc.add_object(Object::Dictionary(page))
+        };
+        let p1 = make_page(&mut doc, b"BT /T1 24 Tf 72 700 Td (A) Tj ET\n");
+        let p2 = make_page(&mut doc, b"BT /T2 24 Tf 72 700 Td (A) Tj ET\n");
+        let p3 = make_page(&mut doc, b"q /RemovedImg Do Q\n");
+        let src = finish_doc(&mut doc, root_id, &[p1, p2, p3], &[], "n049b-n6two-src");
+        let src_doc = Document::load(&src).expect("reload source");
+        assert!(
+            graph_contains_marker(&src_doc, b"SCAN1-N6TWO")
+                && graph_contains_marker(&src_doc, b"SCAN2-N6TWO")
+                && graph_contains_marker(&src_doc, b"REMOVEDSCAN-N6TWO"),
+            "round-2: fixture source must carry all three scans before split"
+        );
+        let out = temp_path("n049b-n6two-out");
+        let report = split(&src, "1-2", &out, None)
+            .expect("round-2: two-kept-page split over shared rid must succeed");
+        assert_eq!(report.page_count, 2);
+        let out_doc = Document::load(&out).expect("reload split output");
+        assert!(
+            graph_contains_marker(&out_doc, b"SCAN1-N6TWO"),
+            "round-2: page 1 glyph scan must survive"
+        );
+        assert!(
+            graph_contains_marker(&out_doc, b"SCAN2-N6TWO"),
+            "round-2: page 2 glyph scan must survive (shared original rid must not be repointed by page 1)"
+        );
+        // Marker reachability alone is vacuous here (a stray XObject
+        // entry keeps bytes alive while the glyph cannot resolve the
+        // name): pin SEMANTIC survival — each page's inline Type-3
+        // font /Resources must resolve its glyph's XObject name to
+        // the right scan stream.
+        fn glyph_scan_content(
+            doc: &Document,
+            page_no: u32,
+            font_name: &[u8],
+            xobject_name: &[u8],
+        ) -> Option<Vec<u8>> {
+            let page_id = *doc.get_pages().get(&page_no)?;
+            let page = doc.get_dictionary(page_id).ok()?;
+            let resources = resolve_dict(doc, page.get(b"Resources").ok()?)?;
+            let fonts = resolve_dict(doc, resources.get(b"Font").ok()?)?;
+            let font = resolve_dict(doc, fonts.get(font_name).ok()?)?;
+            let font_resources = resolve_dict(doc, font.get(b"Resources").ok()?)?;
+            let xobjects = resolve_dict(doc, font_resources.get(b"XObject").ok()?)?;
+            let scan = xobjects.get(xobject_name).ok()?;
+            let scan_id = scan.as_reference().ok()?;
+            match doc.get_object(scan_id).ok()? {
+                Object::Stream(stream) => Some(stream.content.clone()),
+                _ => None,
+            }
+        }
+        assert_eq!(
+            glyph_scan_content(&out_doc, 1, b"T1", b"Scan1").as_deref(),
+            Some(&b"SCAN1-N6TWO"[..]),
+            "round-2: page 1 font /Resources must resolve /Scan1 to its scan"
+        );
+        assert_eq!(
+            glyph_scan_content(&out_doc, 2, b"T2", b"Scan2").as_deref(),
+            Some(&b"SCAN2-N6TWO"[..]),
+            "round-2: page 2 font /Resources must resolve /Scan2 to its scan \
+             (page 1's repoint of the shared original rid loses it)"
+        );
+        assert!(
+            !graph_contains_marker(&out_doc, b"REMOVEDSCAN-N6TWO"),
+            "round-2: removed page's scan must be pruned"
         );
         let _ = std::fs::remove_file(&src);
         let _ = std::fs::remove_file(&out);
