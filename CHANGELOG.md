@@ -3,6 +3,75 @@
 All notable changes to razorpdf are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
+## [0.4.10] - 2026-12-31
+
+### Fixed
+
+- `flatten`'s appearance shows-value and `/Filter`-resolution walks
+  are now bounded in total steps, not just depth: a
+  self-referencing Form XObject and a self-referencing `/Filter`
+  array terminate against a shared step budget, and a cycle or an
+  exhausted walk counts as showing/undecodable — the appearance is
+  kept/baked as-is rather than judged empty or blanked. A nested
+  form with no `/Resources` of its own now inherits the enclosing
+  stream's resources when the walk decides whether it shows a
+  value. An empty `/Filter []` counts as no filter, so the raw
+  painting content is judged on its merits and baked instead of
+  decoding to zero bytes. A whitespace-only text `/V` counts as
+  empty and flattens away, whether stored or supplied by the same
+  run's fill. Under `/NeedAppearances`, a valued text/dropdown
+  field whose regeneration is refused — including a non-scalar
+  (array) `/V` — is kept live and reported in `unflattenable` with
+  its existing appearance preserved rather than blanked. Blanking
+  now uses a decodable-only shows-value judgement, so an
+  undecodable appearance is never blanked (it bakes as-is), and a
+  first-position Flate stream that inflates to usable output but
+  fails only its Adler-32 checksum is judged from that output
+  instead of being treated as undecodable.
+- `split`'s pruning walk shares resource contexts (`Arc`) instead
+  of deep-copying them per queue entry, dedups queued streams by
+  (stream id, context) at push time — distinct glyph streams and
+  pattern/soft-mask names pointing at one stream are each queued
+  once — and keys inline font contexts by their resources object
+  in a prescan. When inline Type-3 fonts live in a `/Resources`
+  separate from a shared page `/Resources`, the page resources are
+  cloned before the glyph repoint, so two kept pages sharing that
+  page `/Resources` object each keep resolving their own glyph
+  scans in that shape. `merge`'s `/DR` canonical comparison keys
+  streams by a 16-byte digest of their coded bytes (charged once
+  per distinct object visit) instead of copying coded bytes into
+  every referencing key, charges expanded bytes on memo hits, and
+  never memoises a budget-exhausted result, so a large embedded
+  font shared by every input dedups under the whole-merge caps
+  instead of re-copying and re-charging its program per nesting
+  level per comparison. The canonical cycle marker now carries
+  the ancestor distance (`<cycle:{distance}>`), so a
+  cycle-to-self and a cycle-to-grandparent key differently.
+- `replace_text`'s `fraction` width is corrected to the Adobe
+  base-14 AFM value 167 for every Helvetica and Times face (the
+  278 shipped for Helvetica in 0.4.9 came from the URW clone
+  table, which is not the defining metrics for the Adobe-named
+  faces; Courier stays 600). `/SymbolMT` — including
+  subset-prefixed and style-suffixed variants such as
+  `ABCDEF+SymbolMT`, `SymbolMTBold`, `SymbolMT-BoldOblique` and
+  `SymbolMTItalic` — now resolves to the Symbol face's metrics
+  and built-in encoding under the same exact normalised-name
+  match as `/Symbol`; names that merely contain `symbol` still
+  do not qualify.
+- `redraw_page` reads an annotation's `/RD` inner margins in ISO
+  32000-2 Table 180 `[left top right bottom]` order (the
+  Ghostscript-divergent `[left bottom right top]` order used in
+  0.4.9 swapped the 90° and 270° rotated results), so the
+  permuted `/RD` beside a rotated `/Rect` on FreeText/Square/
+  Circle annotations follows the standard at 90/180/270 — the
+  180° result is unchanged.
+- Documentation: the `[0.4.9]` and `[0.4.8]` CHANGELOG entries
+  and the README flatten limits are rescoped to the shapes those
+  releases actually shipped, with `(completed in 0.4.10)` /
+  `from 0.4.10` pointers where the fixes above completed the
+  earlier claims; what `[0.4.9]` and `[0.4.8]` shipped is
+  unchanged in the telling.
+
 ## [0.4.9] - 2026-12-31
 
 ### Fixed
