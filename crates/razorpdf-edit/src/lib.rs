@@ -3307,6 +3307,7 @@ fn stream_is_tiling_pattern(doc: &Document, stream: &lopdf::Stream) -> bool {
 /// else inherits `context` — exactly like nested forms, via
 /// [`child_context`]. Shading patterns carry no content stream and
 /// are not enqueued. Each (context, name) is queued once.
+#[allow(clippy::too_many_arguments)]
 fn enqueue_named_pattern(
     doc: &Document,
     context: &ResourceContext,
@@ -3377,6 +3378,7 @@ fn enqueue_named_pattern(
 /// Same rationale as [`enqueue_named_pattern`]. The `/SMask` `/G`
 /// group form executes in its own `/Resources` when present, else
 /// inherits `context`. Each (context, name) is queued once.
+#[allow(clippy::too_many_arguments)]
 fn enqueue_named_smask(
     doc: &Document,
     context: &ResourceContext,
