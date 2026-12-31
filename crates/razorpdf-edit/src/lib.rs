@@ -1469,14 +1469,8 @@ impl<'a> CanonicalKeyer<'a> {
                     Ok(inner) => {
                         let mut tmp = Vec::new();
                         let bytes_before = budget.bytes_left;
-                        let grown = self.write_key(
-                            &inner,
-                            &mut tmp,
-                            active,
-                            depth + 1,
-                            budget,
-                            cycle_count,
-                        );
+                        let grown =
+                            self.write_key(inner, &mut tmp, active, depth + 1, budget, cycle_count);
                         if let Some(pos) = active.iter().position(|ancestor| ancestor == id) {
                             active.remove(pos);
                         }
@@ -13959,12 +13953,12 @@ mod tests {
         let cid_dict = match cid_entry {
             Some(entry) => resolve_dict(&out_doc, &entry).expect("cid dict"),
             None => {
-                let t1 = resolve_dict(&out_doc, &fonts.get(b"T1").expect("T1")).expect("t1");
+                let t1 = resolve_dict(&out_doc, fonts.get(b"T1").expect("T1")).expect("t1");
                 let t1_res = resolve_dict(&out_doc, t1.get(b"Resources").expect("t1 res"))
                     .expect("t1 res dict");
                 let r_fonts =
                     resolve_dict(&out_doc, t1_res.get(b"Font").expect("r fonts")).expect("r fonts");
-                resolve_dict(&out_doc, &r_fonts.get(b"CID1").expect("CID1 in R"))
+                resolve_dict(&out_doc, r_fonts.get(b"CID1").expect("CID1 in R"))
                     .expect("cid dict via R")
             }
         };
@@ -13999,7 +13993,7 @@ mod tests {
         cid.set("Subtype", Object::Name(b"Type0".to_vec()));
         cid.set(
             "W",
-            Object::Array((0..10_000).map(|i| Object::Integer(i)).collect()),
+            Object::Array((0..10_000).map(Object::Integer).collect()),
         );
         let mut fonts = Dictionary::new();
         fonts.set("CID1", Object::Dictionary(cid));
