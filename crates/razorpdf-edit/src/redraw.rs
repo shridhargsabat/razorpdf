@@ -682,6 +682,33 @@ fn transformed_point_list(values: &[f64], page_box: &[f64; 4], rotate: i64) -> O
     Some(out)
 }
 
+/// Permute annotation `/RD` inner margins for a clockwise page
+/// rotation (0.4.9 N12). `/RD` is `[left bottom right top]` — the
+/// distances from the annotation `/Rect` edges to the inner
+/// rectangle — so, unlike a point, the values themselves do not move
+/// with the page box; they are reassigned to the edges their length
+/// now borders. A clockwise quarter turn sends old bottom->left,
+/// right->bottom, top->right and left->top, giving `[b r t l]`
+/// (90°), `[r t l b]` (180°) or `[t l b r]` (270°) — the same
+/// rotation [`transformed_rect`] and [`transformed_quad_points`]
+/// apply. `None` for a length other than four, non-finite input, or
+/// a non-quarter turn (the entry is then left as-is).
+fn transformed_rd(values: &[f64], rotate: i64) -> Option<Vec<f64>> {
+    if values.len() != 4
+        || !values.iter().all(|value| value.is_finite())
+        || !matches!(rotate.rem_euclid(360), 0 | 90 | 180 | 270)
+    {
+        return None;
+    }
+    let [left, bottom, right, top] = <[f64; 4]>::try_from(values).ok()?;
+    Some(match rotate.rem_euclid(360) {
+        90 => vec![bottom, right, top, left],
+        180 => vec![right, top, left, bottom],
+        270 => vec![top, left, bottom, right],
+        _ => values.to_vec(),
+    })
+}
+
 /// Map an annotation `/InkList` into display space (P3). The spec
 /// shape is an array of strokes, each stroke a flat point list; a
 /// flat numeric array is also accepted. Each point rotates with the
@@ -732,6 +759,7 @@ struct RemappedAnnotationGeometry {
     vertices: Option<Object>,
     line: Option<Object>,
     callout_line: Option<Object>,
+    rd: Option<Object>,
 }
 
 impl RemappedAnnotationGeometry {
@@ -742,6 +770,7 @@ impl RemappedAnnotationGeometry {
             && self.vertices.is_none()
             && self.line.is_none()
             && self.callout_line.is_none()
+            && self.rd.is_none()
     }
 
     fn apply(&self, dict: &mut Dictionary) {
@@ -763,14 +792,17 @@ impl RemappedAnnotationGeometry {
         if let Some(callout_line) = &self.callout_line {
             dict.set("CL", callout_line.clone());
         }
+        if let Some(rd) = &self.rd {
+            dict.set("RD", rd.clone());
+        }
     }
 }
 
-/// Remapped `/Rect`, `/QuadPoints`, `/InkList`, `/Vertices` and `/L`
-/// objects for one annotation dictionary (N14 `/Rect`, N17
-/// `/QuadPoints`, P3 point lists): each is `Some` only when the
-/// source entry parses and transforms. Any may be present without
-/// the others.
+/// Remapped `/Rect`, `/QuadPoints`, `/InkList`, `/Vertices`, `/L`
+/// and `/RD` objects for one annotation dictionary (N14 `/Rect`,
+/// N17 `/QuadPoints`, P3 point lists, 0.4.9 N12 `/RD` margins): each
+/// is `Some` only when the source entry parses and transforms. Any
+/// may be present without the others.
 fn remapped_annotation_geometry(
     doc: &lopdf::Document,
     dict: &Dictionary,
@@ -808,6 +840,15 @@ fn remapped_annotation_geometry(
         line: point_list(b"L"),
         // FreeText `/CL` is a two-point callout line: same point map.
         callout_line: point_list(b"CL"),
+        // FreeText/Square/Circle `/RD` inner margins permute with
+        // the rotation (0.4.9 N12) -- the distances stay, their
+        // edges rotate.
+        rd: dict
+            .get(b"RD")
+            .ok()
+            .and_then(|obj| numbers_from_object(doc, obj))
+            .and_then(|values| transformed_rd(&values, rotate))
+            .map(|values| numbers_array_object(&values)),
     }
 }
 
@@ -957,6 +998,15 @@ fn dict_pg_tied(dict: &Dictionary, page_id: lopdf::ObjectId, on_page: bool) -> b
     }
 }
 
+/// Remove the four structure text keys (`/ActualText`, `/Alt`, `/E`,
+/// `/T`) from `dict` (0.4.9 N11): every detach branch that strips
+/// old-page text removes all four, never `/ActualText` alone.
+fn strip_text_keys(dict: &mut Dictionary) {
+    for key in [b"ActualText".as_slice(), b"Alt", b"E", b"T"] {
+        let _ = dict.remove(key);
+    }
+}
+
 /// Whether `dict` is a marked-content reference (MCR): `/Type /MCR`,
 /// or an `/MCID`-bearing dictionary with no kids of its own. (The
 /// PDF key is `/MCID`; `/McID` was a typo that missed untyped MCRs.)
@@ -1051,8 +1101,10 @@ fn set_object_dict(doc: &mut lopdf::Document, id: lopdf::ObjectId, dict: Diction
 ///
 /// Text keys (`/ActualText`, `/Alt`, `/E`, `/T`) strip when the
 /// element is tied by either route OR when its whole subtree is
-/// redrawn-page content (0.4.8 N10); `/Pg` strips only on the
-/// `/Pg`-based tie, so an element naming another page keeps it.
+/// redrawn-page content (0.4.8 N10; 0.4.9 N11 shape A: even when the
+/// element's own `/Pg` names another page, the subtree decides);
+/// `/Pg` strips only on the `/Pg`-based tie, so an element naming
+/// another page keeps it.
 /// `elem_depth` counts structure-element nesting only (0.4.8 N8).
 /// Budget/depth exhaustion sets `budget_exceeded` (charged on
 /// attempt) so the caller can error instead of stopping silently.
@@ -1093,20 +1145,23 @@ fn detach_struct_elem_dict(
         None => (None, SubtreeContent::Empty),
     };
     // This element's own contribution: a `/Pg` tie says its content
-    // lives on that page even when `/K` is empty or mixed.
+    // lives on that page even when `/K` is empty or mixed. An
+    // element naming ANOTHER page contributes "other" only when its
+    // subtree is not wholly redrawn-page content (0.4.9 N11 shape
+    // A): when the whole `/K` subtree is redrawn-page content, the
+    // subtree -- not the ancestor's own `/Pg` -- decides, so the
+    // ancestor strips like any redrawn-only element (its `/Pg`
+    // itself still strips only on the `/Pg`-based tie below).
     let own = if pg_tied {
         SubtreeContent::RedrawnOnly
-    } else if dict.get(b"Pg").is_ok() {
+    } else if dict.get(b"Pg").is_ok() && k_content != SubtreeContent::RedrawnOnly {
         SubtreeContent::HasOther
     } else {
         SubtreeContent::Empty
     };
     let content = own.combine(k_content);
     if pg_tied || mcr_tied || content == SubtreeContent::RedrawnOnly {
-        let _ = dict.remove(b"ActualText");
-        let _ = dict.remove(b"Alt");
-        let _ = dict.remove(b"E");
-        let _ = dict.remove(b"T");
+        strip_text_keys(&mut dict);
     }
     if pg_tied {
         let _ = dict.remove(b"Pg");
@@ -1220,9 +1275,12 @@ fn detach_k_entry(
             // reference to the redrawn page keeps its place (the
             // annotation itself is remapped, not removed), but its
             // `/ActualText` described the old content — drop it.
+            // 0.4.9 N11 shape B: a tied untyped dict (neither
+            // `/Type` nor `/K`) loses all four text keys, not only
+            // `/ActualText`.
             if pg_tied {
                 let mut dict = dict.clone();
-                let _ = dict.remove(b"ActualText");
+                strip_text_keys(&mut dict);
                 return Some((Object::Dictionary(dict), SubtreeContent::Empty));
             }
             Some((entry.clone(), SubtreeContent::Empty))
@@ -1299,9 +1357,12 @@ fn detach_k_entry(
                 }
                 return Some((entry.clone(), SubtreeContent::HasOther));
             }
-            if pg_tied && dict.get(b"ActualText").is_ok() {
+            // 0.4.9 N11 shape B (indirect twin of the direct-dict
+            // branch): a tied untyped object loses all four text
+            // keys, even when `/ActualText` itself is absent.
+            if pg_tied {
                 let mut dict = dict;
-                let _ = dict.remove(b"ActualText");
+                strip_text_keys(&mut dict);
                 set_object_dict(doc, *id, dict);
             }
             Some((entry.clone(), SubtreeContent::Empty))
@@ -1367,8 +1428,17 @@ fn scrub_number_tree_dict(
         if let Some(nums) = numbers_items(doc, nums_obj) {
             let mut kept: Vec<Object> = Vec::with_capacity(nums.len());
             for pair in nums.chunks(2) {
+                // 0.4.9 N11 shape C: a ParentTree key stored as an
+                // indirect integer resolves before comparison (and
+                // contributes to the surviving-key range when kept).
                 let pair_key = if pair.len() == 2 {
-                    pair[0].as_i64().ok()
+                    match &pair[0] {
+                        Object::Reference(id) => doc
+                            .get_object(*id)
+                            .ok()
+                            .and_then(|resolved| resolved.as_i64().ok()),
+                        other => other.as_i64().ok(),
+                    }
                 } else {
                     None
                 };
@@ -4735,5 +4805,594 @@ mod tests {
         );
         let _ = std::fs::remove_file(&src);
         let _ = std::fs::remove_file(&out);
+    }
+
+    /// 0.4.9 N11 shape A fixture: an ancestor whose OWN `/Pg` names
+    /// the OTHER page while its whole `/K` subtree is on the redrawn
+    /// page, next to a mixed ancestor (also `/Pg` other page) whose
+    /// subtree spans both pages.
+    fn pdf_with_ancestor_pg_other_whole_subtree_redrawn_n11a() -> Vec<u8> {
+        let mut doc = lopdf::Document::load_mem(&razorpdf_core::test_fixtures::draft_status_pdf())
+            .expect("load fixture");
+        let page_id = doc.get_pages()[&1u32];
+        if let Ok(page) = doc.get_dictionary_mut(page_id) {
+            page.set("StructParents", Object::Integer(0));
+        }
+        let other_id = other_page_id(&mut doc);
+        let mut span_p = Dictionary::new();
+        span_p.set("Type", Object::Name(b"StructElem".to_vec()));
+        span_p.set("Pg", Object::Reference(page_id));
+        span_p.set("ActualText", string_obj(b"N11ASPANPACT"));
+        span_p.set("K", Object::Integer(0));
+        let span_p_id = doc.add_object(Object::Dictionary(span_p));
+        let mut ancestor_q = Dictionary::new();
+        ancestor_q.set("Type", Object::Name(b"StructElem".to_vec()));
+        ancestor_q.set("Pg", Object::Reference(other_id));
+        ancestor_q.set("ActualText", string_obj(b"N11AANCQACT"));
+        ancestor_q.set("Alt", string_obj(b"N11AANCQALT"));
+        ancestor_q.set("E", string_obj(b"N11AANCQEXP"));
+        ancestor_q.set("T", string_obj(b"N11AANCQTIT"));
+        ancestor_q.set("K", Object::Array(vec![Object::Reference(span_p_id)]));
+        let ancestor_q_id = doc.add_object(Object::Dictionary(ancestor_q));
+        let mut span_p2 = Dictionary::new();
+        span_p2.set("Type", Object::Name(b"StructElem".to_vec()));
+        span_p2.set("Pg", Object::Reference(page_id));
+        span_p2.set("K", Object::Integer(1));
+        let span_p2_id = doc.add_object(Object::Dictionary(span_p2));
+        let mut span_q = Dictionary::new();
+        span_q.set("Type", Object::Name(b"StructElem".to_vec()));
+        span_q.set("Pg", Object::Reference(other_id));
+        span_q.set("ActualText", string_obj(b"N11AKEPTSPANQ"));
+        span_q.set("K", Object::Integer(9));
+        let span_q_id = doc.add_object(Object::Dictionary(span_q));
+        let mut mixed_q = Dictionary::new();
+        mixed_q.set("Type", Object::Name(b"StructElem".to_vec()));
+        mixed_q.set("Pg", Object::Reference(other_id));
+        mixed_q.set("ActualText", string_obj(b"N11AKEPTMIXED"));
+        mixed_q.set(
+            "K",
+            Object::Array(vec![
+                Object::Reference(span_p2_id),
+                Object::Reference(span_q_id),
+            ]),
+        );
+        let mixed_q_id = doc.add_object(Object::Dictionary(mixed_q));
+        let mut parent_tree = Dictionary::new();
+        parent_tree.set(
+            "Nums",
+            Object::Array(vec![
+                Object::Integer(0),
+                Object::Array(vec![
+                    Object::Reference(ancestor_q_id),
+                    Object::Reference(mixed_q_id),
+                ]),
+            ]),
+        );
+        let parent_tree_id = doc.add_object(Object::Dictionary(parent_tree));
+        let mut root = Dictionary::new();
+        root.set("Type", Object::Name(b"StructTreeRoot".to_vec()));
+        root.set(
+            "K",
+            Object::Array(vec![
+                Object::Reference(ancestor_q_id),
+                Object::Reference(mixed_q_id),
+            ]),
+        );
+        root.set("ParentTree", Object::Reference(parent_tree_id));
+        let root_id = doc.add_object(Object::Dictionary(root));
+        if let Ok(catalog) = doc.catalog_mut() {
+            catalog.set("StructTreeRoot", Object::Reference(root_id));
+        }
+        let mut buf = Vec::new();
+        doc.save_to(&mut buf).expect("serialize fixture");
+        buf
+    }
+
+    /// 0.4.9 N11 shape A (opus-review §2 N11): the strip decision for
+    /// an ancestor comes from its SUBTREE, not its own `/Pg`: an
+    /// ancestor with `/Pg` naming another page whose whole `/K`
+    /// subtree is the redrawn page loses all four text keys (but
+    /// keeps `/Pg`, which names the other page), while a mixed
+    /// ancestor with the same `/Pg` keeps its text.
+    #[tokio::test]
+    async fn redraw_ancestor_pg_other_subtree_decides_text_strip_n11a() {
+        let src_bytes = pdf_with_ancestor_pg_other_whole_subtree_redrawn_n11a();
+        assert!(
+            src_bytes
+                .windows(b"N11AANCQACT".len())
+                .any(|w| w == b"N11AANCQACT"),
+            "fixture must carry the ancestor-q ActualText (control)"
+        );
+        let src = write_pdf("049n11a-src", &src_bytes);
+        let (port, _captured, server) = spawn_mock(Scenario::Happy);
+        let mut config = config_for(port);
+        config.ocr = false;
+        let out = temp_path("049n11a-out");
+        redraw_synthetic(&src, &out, 1, "make it blue", &config)
+            .await
+            .expect("redraw");
+        server.join().expect("server thread");
+        let out_bytes = std::fs::read(&out).expect("read output");
+        for marker in [
+            &b"N11AANCQACT"[..],
+            b"N11AANCQALT",
+            b"N11AANCQEXP",
+            b"N11AANCQTIT",
+            b"N11ASPANPACT",
+        ] {
+            assert!(
+                !out_bytes.windows(marker.len()).any(|w| w == marker),
+                "redrawn-subtree structure text {marker:?} must not survive"
+            );
+        }
+        for marker in [&b"N11AKEPTMIXED"[..], b"N11AKEPTSPANQ"] {
+            assert!(
+                out_bytes.windows(marker.len()).any(|w| w == marker),
+                "mixed/other-page structure text {marker:?} must survive"
+            );
+        }
+        let doc = lopdf::Document::load(&out).expect("load output");
+        let root_k = root_k_items(&doc);
+        assert_eq!(root_k.len(), 2, "both ancestors stay: {root_k:?}");
+        let ancestor_q = crate::resolve_dict(&doc, &root_k[0]).expect("ancestor_q");
+        for key in [b"ActualText".as_slice(), b"Alt", b"E", b"T"] {
+            assert!(
+                ancestor_q.get(key).is_err(),
+                "ancestor-q must lose /{} when its whole subtree is redrawn: {ancestor_q:?}",
+                String::from_utf8_lossy(key)
+            );
+        }
+        assert!(
+            ancestor_q.get(b"Pg").is_ok(),
+            "ancestor-q /Pg names ANOTHER page and must be kept: {ancestor_q:?}"
+        );
+        let mixed_q = crate::resolve_dict(&doc, &root_k[1]).expect("mixed_q");
+        assert!(
+            mixed_q.get(b"ActualText").is_ok() && mixed_q.get(b"Pg").is_ok(),
+            "mixed ancestor-q keeps /ActualText and /Pg: {mixed_q:?}"
+        );
+        let _ = std::fs::remove_file(&src);
+        let _ = std::fs::remove_file(&out);
+    }
+
+    /// 0.4.9 N11 shape B fixture: untyped dictionaries (neither
+    /// `/Type` nor `/K`, and no `/MCID`, so not MCRs and not struct
+    /// elems) carrying text keys, tied to the redrawn page both as a
+    /// direct `/K` child of a `/Pg`-tied parent (inherited tie) and
+    /// as an indirect object with its own `/Pg` tie; untied direct
+    /// and indirect twins under a `/Pg`-other-page parent.
+    fn pdf_with_untyped_tied_structure_dicts_n11b() -> Vec<u8> {
+        let mut doc = lopdf::Document::load_mem(&razorpdf_core::test_fixtures::draft_status_pdf())
+            .expect("load fixture");
+        let page_id = doc.get_pages()[&1u32];
+        if let Ok(page) = doc.get_dictionary_mut(page_id) {
+            page.set("StructParents", Object::Integer(0));
+        }
+        let other_id = other_page_id(&mut doc);
+        let text_keys = |dict: &mut Dictionary, stem: &[u8]| {
+            let keyed = |dict: &mut Dictionary, name: &str, suffix: &[u8]| {
+                let mut marker = stem.to_vec();
+                marker.extend_from_slice(suffix);
+                dict.set(name, string_obj(&marker));
+            };
+            keyed(dict, "ActualText", b"ACT");
+            keyed(dict, "Alt", b"ALT");
+            keyed(dict, "E", b"EXP");
+            keyed(dict, "T", b"TIT");
+        };
+        let mut direct_tied = Dictionary::new();
+        text_keys(&mut direct_tied, b"N11BDIR");
+        let mut parent_p1 = Dictionary::new();
+        parent_p1.set("Type", Object::Name(b"StructElem".to_vec()));
+        parent_p1.set("Pg", Object::Reference(page_id));
+        parent_p1.set("K", Object::Array(vec![Object::Dictionary(direct_tied)]));
+        let parent_p1_id = doc.add_object(Object::Dictionary(parent_p1));
+        let mut indirect_tied = Dictionary::new();
+        indirect_tied.set("Pg", Object::Reference(page_id));
+        text_keys(&mut indirect_tied, b"N11BIND");
+        let indirect_tied_id = doc.add_object(Object::Dictionary(indirect_tied));
+        let mut parent_p2 = Dictionary::new();
+        parent_p2.set("Type", Object::Name(b"StructElem".to_vec()));
+        parent_p2.set("Pg", Object::Reference(page_id));
+        parent_p2.set(
+            "K",
+            Object::Array(vec![Object::Reference(indirect_tied_id)]),
+        );
+        let parent_p2_id = doc.add_object(Object::Dictionary(parent_p2));
+        let mut direct_kept = Dictionary::new();
+        text_keys(&mut direct_kept, b"N11BKEPTDIR");
+        let mut indirect_kept = Dictionary::new();
+        indirect_kept.set("Pg", Object::Reference(other_id));
+        text_keys(&mut indirect_kept, b"N11BKEPTIND");
+        let indirect_kept_id = doc.add_object(Object::Dictionary(indirect_kept));
+        let mut parent_q = Dictionary::new();
+        parent_q.set("Type", Object::Name(b"StructElem".to_vec()));
+        parent_q.set("Pg", Object::Reference(other_id));
+        parent_q.set("ActualText", string_obj(b"N11BKEPTPARENT"));
+        parent_q.set(
+            "K",
+            Object::Array(vec![
+                Object::Dictionary(direct_kept),
+                Object::Reference(indirect_kept_id),
+            ]),
+        );
+        let parent_q_id = doc.add_object(Object::Dictionary(parent_q));
+        let mut parent_tree = Dictionary::new();
+        parent_tree.set(
+            "Nums",
+            Object::Array(vec![
+                Object::Integer(0),
+                Object::Array(vec![
+                    Object::Reference(parent_p1_id),
+                    Object::Reference(parent_p2_id),
+                    Object::Reference(parent_q_id),
+                ]),
+            ]),
+        );
+        let parent_tree_id = doc.add_object(Object::Dictionary(parent_tree));
+        let mut root = Dictionary::new();
+        root.set("Type", Object::Name(b"StructTreeRoot".to_vec()));
+        root.set(
+            "K",
+            Object::Array(vec![
+                Object::Reference(parent_p1_id),
+                Object::Reference(parent_p2_id),
+                Object::Reference(parent_q_id),
+            ]),
+        );
+        root.set("ParentTree", Object::Reference(parent_tree_id));
+        let root_id = doc.add_object(Object::Dictionary(root));
+        if let Ok(catalog) = doc.catalog_mut() {
+            catalog.set("StructTreeRoot", Object::Reference(root_id));
+        }
+        let mut buf = Vec::new();
+        doc.save_to(&mut buf).expect("serialize fixture");
+        buf
+    }
+
+    /// 0.4.9 N11 shape B (opus-review §2 N11): a tied element with
+    /// neither `/Type` nor `/K` loses ALL FOUR text keys, not only
+    /// `/ActualText` — in both the direct-dict and the indirect-object
+    /// branch. Untied untyped twins keep every key.
+    #[tokio::test]
+    async fn redraw_untyped_tied_dicts_lose_all_text_keys_n11b() {
+        let src_bytes = pdf_with_untyped_tied_structure_dicts_n11b();
+        assert!(
+            src_bytes
+                .windows(b"N11BDIRALT".len())
+                .any(|w| w == b"N11BDIRALT"),
+            "fixture must carry the direct untyped /Alt (control)"
+        );
+        let src = write_pdf("049n11b-src", &src_bytes);
+        let (port, _captured, server) = spawn_mock(Scenario::Happy);
+        let mut config = config_for(port);
+        config.ocr = false;
+        let out = temp_path("049n11b-out");
+        redraw_synthetic(&src, &out, 1, "make it blue", &config)
+            .await
+            .expect("redraw");
+        server.join().expect("server thread");
+        let out_bytes = std::fs::read(&out).expect("read output");
+        for marker in [
+            &b"N11BDIRACT"[..],
+            b"N11BDIRALT",
+            b"N11BDIREXP",
+            b"N11BDIRTIT",
+            b"N11BINDACT",
+            b"N11BINDALT",
+            b"N11BINDEXP",
+            b"N11BINDTIT",
+        ] {
+            assert!(
+                !out_bytes.windows(marker.len()).any(|w| w == marker),
+                "tied untyped structure text {marker:?} must not survive"
+            );
+        }
+        for marker in [&b"N11BKEPTDIRALT"[..], b"N11BKEPTINDALT", b"N11BKEPTPARENT"] {
+            assert!(
+                out_bytes.windows(marker.len()).any(|w| w == marker),
+                "untied untyped structure text {marker:?} must survive"
+            );
+        }
+        let doc = lopdf::Document::load(&out).expect("load output");
+        let root_k = root_k_items(&doc);
+        assert_eq!(root_k.len(), 3, "all three parents stay: {root_k:?}");
+        for (index, label) in [(0usize, "direct"), (1usize, "indirect")] {
+            let parent = crate::resolve_dict(&doc, &root_k[index]).expect("tied parent");
+            let children = elem_k_dicts(&doc, &parent);
+            assert_eq!(
+                children.len(),
+                1,
+                "{label} untyped child stays in the tree: {children:?}"
+            );
+            for key in [b"ActualText".as_slice(), b"Alt", b"E", b"T"] {
+                assert!(
+                    children[0].get(key).is_err(),
+                    "{label} tied untyped dict must lose /{}: {:?}",
+                    String::from_utf8_lossy(key),
+                    children[0]
+                );
+            }
+        }
+        let parent_q = crate::resolve_dict(&doc, &root_k[2]).expect("parent_q");
+        let kept = elem_k_dicts(&doc, &parent_q);
+        assert_eq!(kept.len(), 2, "both untied untyped twins stay: {kept:?}");
+        for child in &kept {
+            for key in [b"ActualText".as_slice(), b"Alt", b"E", b"T"] {
+                assert!(
+                    child.get(key).is_ok(),
+                    "untied untyped dict must keep /{}: {child:?}",
+                    String::from_utf8_lossy(key)
+                );
+            }
+        }
+        let _ = std::fs::remove_file(&src);
+        let _ = std::fs::remove_file(&out);
+    }
+
+    /// 0.4.9 N11 shape C fixture: ParentTree keys 0 and 2 are INDIRECT
+    /// integer objects; key 0 is the redrawn page's key, keys 1 and 2
+    /// belong to other pages. `/Limits` spans all three.
+    fn pdf_with_indirect_parent_tree_keys_n11c() -> Vec<u8> {
+        let mut doc = lopdf::Document::load_mem(&razorpdf_core::test_fixtures::draft_status_pdf())
+            .expect("load fixture");
+        let page_id = doc.get_pages()[&1u32];
+        if let Ok(page) = doc.get_dictionary_mut(page_id) {
+            page.set("StructParents", Object::Integer(0));
+        }
+        let mut para = Dictionary::new();
+        para.set("Type", Object::Name(b"StructElem".to_vec()));
+        para.set("Pg", Object::Reference(page_id));
+        para.set("ActualText", string_obj(b"N11COLD"));
+        para.set("K", Object::Integer(0));
+        let para_id = doc.add_object(Object::Dictionary(para));
+        let mut kept = Dictionary::new();
+        kept.set("Type", Object::Name(b"StructElem".to_vec()));
+        kept.set("ActualText", string_obj(b"N11CKEPT"));
+        kept.set("K", Object::Integer(7));
+        let kept_id = doc.add_object(Object::Dictionary(kept));
+        let key0_id = doc.add_object(Object::Integer(0));
+        let key2_id = doc.add_object(Object::Integer(2));
+        let mut parent_tree = Dictionary::new();
+        parent_tree.set(
+            "Limits",
+            Object::Array(vec![Object::Integer(0), Object::Integer(2)]),
+        );
+        parent_tree.set(
+            "Nums",
+            Object::Array(vec![
+                Object::Reference(key0_id),
+                Object::Array(vec![Object::Reference(para_id)]),
+                Object::Integer(1),
+                Object::Array(vec![Object::Reference(kept_id)]),
+                Object::Reference(key2_id),
+                Object::Array(vec![Object::Reference(kept_id)]),
+            ]),
+        );
+        let parent_tree_id = doc.add_object(Object::Dictionary(parent_tree));
+        let mut root = Dictionary::new();
+        root.set("Type", Object::Name(b"StructTreeRoot".to_vec()));
+        root.set(
+            "K",
+            Object::Array(vec![Object::Reference(para_id), Object::Reference(kept_id)]),
+        );
+        root.set("ParentTree", Object::Reference(parent_tree_id));
+        let root_id = doc.add_object(Object::Dictionary(root));
+        if let Ok(catalog) = doc.catalog_mut() {
+            catalog.set("StructTreeRoot", Object::Reference(root_id));
+        }
+        let mut buf = Vec::new();
+        doc.save_to(&mut buf).expect("serialize fixture");
+        buf
+    }
+
+    /// 0.4.9 N11 shape C (opus-review §2 N11): a ParentTree key stored
+    /// as an indirect integer resolves for the scrub — key 0 is
+    /// removed, indirect key 2 and direct key 1 stay, and `/Limits`
+    /// recomputes from the surviving (resolved) keys.
+    #[tokio::test]
+    async fn redraw_resolves_indirect_parent_tree_keys_n11c() {
+        let src_bytes = pdf_with_indirect_parent_tree_keys_n11c();
+        let fixture = lopdf::Document::load_mem(&src_bytes).expect("load fixture");
+        let fixture_pt = output_parent_tree(&fixture);
+        let fixture_nums = numbers_items(&fixture, fixture_pt.get(b"Nums").expect("nums"))
+            .expect("fixture nums array");
+        assert!(
+            matches!(fixture_nums[0], Object::Reference(_)),
+            "fixture control: key 0 must be an indirect integer: {:?}",
+            fixture_nums[0]
+        );
+        assert!(
+            src_bytes.windows(b"N11COLD".len()).any(|w| w == b"N11COLD"),
+            "fixture must carry the detached paragraph text (control)"
+        );
+        let src = write_pdf("049n11c-src", &src_bytes);
+        let (port, _captured, server) = spawn_mock(Scenario::Happy);
+        let mut config = config_for(port);
+        config.ocr = false;
+        let out = temp_path("049n11c-out");
+        redraw_synthetic(&src, &out, 1, "make it blue", &config)
+            .await
+            .expect("redraw");
+        server.join().expect("server thread");
+        let out_bytes = std::fs::read(&out).expect("read output");
+        assert!(
+            !out_bytes.windows(b"N11COLD".len()).any(|w| w == b"N11COLD"),
+            "detached paragraph text must not survive"
+        );
+        assert!(
+            out_bytes
+                .windows(b"N11CKEPT".len())
+                .any(|w| w == b"N11CKEPT"),
+            "kept element text must survive"
+        );
+        let doc = lopdf::Document::load(&out).expect("load output");
+        let parent_tree = output_parent_tree(&doc);
+        let nums = numbers_items(&doc, parent_tree.get(b"Nums").expect("nums"))
+            .expect("output nums array");
+        let keys: Vec<i64> = nums
+            .iter()
+            .step_by(2)
+            .map(|item| match item {
+                Object::Reference(id) => doc
+                    .get_object(*id)
+                    .expect("indirect key object")
+                    .as_i64()
+                    .expect("indirect key integer"),
+                other => other.as_i64().expect("direct key integer"),
+            })
+            .collect();
+        assert_eq!(
+            keys,
+            vec![1, 2],
+            "indirect key 0 removed; keys 1 and (indirect) 2 kept"
+        );
+        let limits: Vec<i64> = match parent_tree.get(b"Limits").expect("limits") {
+            Object::Array(items) => items
+                .iter()
+                .map(|item| item.as_i64().expect("limit bound"))
+                .collect(),
+            other => panic!("Limits is {other:?}"),
+        };
+        assert_eq!(
+            limits,
+            vec![1, 2],
+            "/Limits must recompute from the surviving resolved keys"
+        );
+        let _ = std::fs::remove_file(&src);
+        let _ = std::fs::remove_file(&out);
+    }
+
+    /// 0.4.9 N12 fixture: a page rotated by `rotate` degrees with
+    /// FreeText, Square and Circle annotations, each carrying
+    /// `/Rect [72 700 200 720]` and `/RD [1 2 3 4]`
+    /// (`[left bottom right top]` inner margins).
+    fn pdf_with_rotated_rd_annots(rotate: i64) -> Vec<u8> {
+        let mut doc = lopdf::Document::load_mem(&razorpdf_core::test_fixtures::draft_status_pdf())
+            .expect("load fixture");
+        let page_id = doc.get_pages()[&1u32];
+        let nums = |values: &[i64]| -> Object {
+            Object::Array(
+                values
+                    .iter()
+                    .map(|v| Object::Integer(*v))
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let mut ids = Vec::new();
+        for subtype in [b"FreeText".as_slice(), b"Square", b"Circle"] {
+            let mut annot = Dictionary::new();
+            annot.set("Type", Object::Name(b"Annot".to_vec()));
+            annot.set("Subtype", Object::Name(subtype.to_vec()));
+            annot.set("Rect", nums(&[72, 700, 200, 720]));
+            annot.set("RD", nums(&[1, 2, 3, 4]));
+            ids.push(doc.add_object(Object::Dictionary(annot)));
+        }
+        let page = doc.get_dictionary_mut(page_id).expect("page dict");
+        page.set("Rotate", Object::Integer(rotate));
+        page.set(
+            "Annots",
+            Object::Array(ids.iter().map(|id| Object::Reference(*id)).collect()),
+        );
+        let mut buf = Vec::new();
+        doc.save_to(&mut buf).expect("serialize fixture");
+        buf
+    }
+
+    /// 0.4.9 N12 (opus-review §2 N12): rotated `/RD` inner margins
+    /// permute with the rotation beside the rotated `/Rect`. A
+    /// clockwise quarter turn sends old bottom->left, right->bottom,
+    /// top->right, left->top, so `[l b r t]` becomes `[b r t l]`
+    /// (90°), `[r t l b]` (180°) or `[t l b r]` (270°). `/Rect` is
+    /// asserted too, proving the rotation really was applied.
+    #[tokio::test]
+    async fn redraw_rotated_rd_permuted_with_rotation_n12() {
+        let cases: [(i64, [f64; 4], [f64; 4]); 3] = [
+            (90, [700.0, 412.0, 720.0, 540.0], [2.0, 3.0, 4.0, 1.0]),
+            (180, [412.0, 72.0, 540.0, 92.0], [3.0, 4.0, 1.0, 2.0]),
+            (270, [72.0, 72.0, 92.0, 200.0], [4.0, 1.0, 2.0, 3.0]),
+        ];
+        for (rotate, expected_rect, expected_rd) in cases {
+            let src_bytes = pdf_with_rotated_rd_annots(rotate);
+            let tag = format!("049n12-{rotate}");
+            let src = write_pdf(&format!("{tag}-src"), &src_bytes);
+            let (port, _captured, server) = spawn_mock(Scenario::Happy);
+            let mut config = config_for(port);
+            config.ocr = false;
+            let out = temp_path(&format!("{tag}-out"));
+            redraw_synthetic(&src, &out, 1, "make it blue", &config)
+                .await
+                .expect("redraw rotated");
+            server.join().expect("server thread");
+            let doc = lopdf::Document::load(&out).expect("load output");
+            let page_id = doc.get_pages()[&1u32];
+            let annots = annots_of(&doc, page_id);
+            for subtype in [b"FreeText".as_slice(), b"Square", b"Circle"] {
+                let annot = annot_by_subtype(&annots, subtype);
+                let subtype_label = String::from_utf8_lossy(subtype);
+                assert_eq!(
+                    annot_numbers(&doc, annot, b"Rect"),
+                    expected_rect,
+                    "{subtype_label} /Rect must rotate {rotate} degrees (control)"
+                );
+                assert_eq!(
+                    annot_numbers(&doc, annot, b"RD"),
+                    expected_rd,
+                    "{subtype_label} /RD margins must permute {rotate} degrees"
+                );
+            }
+            let _ = std::fs::remove_file(&src);
+            let _ = std::fs::remove_file(&out);
+        }
+    }
+
+    /// 0.4.9 depth boundary (opus-review §4): the element-depth cap
+    /// is exactly 64 — a 64-element-deep tree redraws and detaches
+    /// cleanly, a 65-element-deep tree fails with the typed structure
+    /// error before the endpoint is called.
+    #[tokio::test]
+    async fn redraw_structure_depth_boundary_64_passes_65_errors() {
+        let src_bytes = pdf_with_deep_structure(64);
+        let src = write_pdf("049depth64-src", &src_bytes);
+        let (port, _captured, server) = spawn_mock(Scenario::Happy);
+        let mut config = config_for(port);
+        config.ocr = false;
+        let out = temp_path("049depth64-out");
+        redraw_synthetic(&src, &out, 1, "make it blue", &config)
+            .await
+            .expect("64-element-deep structure must redraw (cap boundary)");
+        server.join().expect("server thread");
+        let out_bytes = std::fs::read(&out).expect("read output");
+        for marker in [&b"OLDDEEPINNER"[..], b"OLDDEEPLEVEL"] {
+            assert!(
+                !out_bytes.windows(marker.len()).any(|w| w == marker),
+                "deep old structure text {marker:?} must not survive at depth 64"
+            );
+        }
+        let _ = std::fs::remove_file(&src);
+        let _ = std::fs::remove_file(&out);
+
+        let src_bytes = pdf_with_deep_structure(65);
+        let src = write_pdf("049depth65-src", &src_bytes);
+        let (port, captured, server) = spawn_mock(Scenario::Happy);
+        let mut config = config_for(port);
+        config.ocr = false;
+        let out = temp_path("049depth65-out");
+        let err = redraw_synthetic(&src, &out, 1, "make it blue", &config)
+            .await
+            .expect_err("65-element-deep structure must error at the cap");
+        release_unserved_mock(port);
+        server.join().expect("server thread");
+        let message = err.to_string();
+        assert!(
+            message.contains("structure") && message.contains("deeper than 64"),
+            "error must name the element-depth cause: {message}"
+        );
+        assert!(
+            lock(&captured).is_empty(),
+            "endpoint must not be called for the 65-deep tree"
+        );
+        assert!(!out.exists(), "no output may be written: {message}");
+        let _ = std::fs::remove_file(&src);
     }
 }
