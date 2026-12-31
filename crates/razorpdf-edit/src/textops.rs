@@ -2746,15 +2746,49 @@ enum Base14Face {
     ZapfDingbats,
 }
 
+/// The built-in Symbol/ZapfDingbats face named by `base_font`,
+/// if it names one of those exact fonts: the normalised key
+/// (subset prefix stripped, separators removed — see
+/// [`base_font_key`]) is the base name alone or followed only
+/// by a style word, so `Symbol`, `ABCDEF+Symbol` and
+/// `Symbol,Bold` qualify but `SegoeUISymbol`, `Symbola` and
+/// `FooZapfDingbats` do not. Shared by the face and
+/// built-in-encoding lookups so the two can never disagree.
+fn builtin_symbol_face(base_font: &str) -> Option<Base14Face> {
+    let key = base_font_key(base_font);
+    for (name, face) in [
+        ("symbol", Base14Face::Symbol),
+        ("zapfdingbats", Base14Face::ZapfDingbats),
+    ] {
+        let Some(rest) = key.strip_prefix(name) else {
+            continue;
+        };
+        if matches!(
+            rest,
+            "" | "bold"
+                | "italic"
+                | "oblique"
+                | "regular"
+                | "roman"
+                | "bolditalic"
+                | "boldoblique"
+                | "italicbold"
+                | "obliquebold"
+        ) {
+            return Some(face);
+        }
+    }
+    None
+}
+
 fn base14_face_of(base_font: &str) -> Base14Face {
+    if let Some(face) = builtin_symbol_face(base_font) {
+        return face;
+    }
     let lower = base_font.to_lowercase();
     let bold = lower.contains("bold");
     let slanted = lower.contains("italic") || lower.contains("oblique");
-    if lower.contains("zapfdingbats") {
-        Base14Face::ZapfDingbats
-    } else if lower.contains("symbol") {
-        Base14Face::Symbol
-    } else if lower.contains("courier") || lower.contains("mono") {
+    if lower.contains("courier") || lower.contains("mono") {
         Base14Face::Courier
     } else if lower.contains("times") {
         match (bold, slanted) {
@@ -2837,7 +2871,24 @@ fn glyph_width(face: Base14Face, name: &str) -> Option<f64> {
     let width: u16 = match (face, name) {
         (_, "breve" | "caron" | "dotaccent" | "hungarumlaut" | "ogonek" | "ring") => 333,
         (_, "dotlessi") => 278,
-        (Base14Face::Helvetica | Base14Face::HelveticaOblique, "fraction") => 278,
+        // `fraction` (StandardEncoding 0xA4): URW AFM row
+        // C 164 is WX 278 in every NimbusSans face (all four
+        // Helvetica faces) and WX 167 in every NimbusRoman
+        // face (all four Times faces).
+        (
+            Base14Face::Helvetica
+            | Base14Face::HelveticaOblique
+            | Base14Face::HelveticaBold
+            | Base14Face::HelveticaBoldOblique,
+            "fraction",
+        ) => 278,
+        (
+            Base14Face::TimesRoman
+            | Base14Face::TimesBold
+            | Base14Face::TimesItalic
+            | Base14Face::TimesBoldItalic,
+            "fraction",
+        ) => 167,
         (Base14Face::Helvetica | Base14Face::HelveticaOblique, "fi" | "fl") => 500,
         (Base14Face::HelveticaBold | Base14Face::HelveticaBoldOblique, "fi" | "fl") => 611,
         (Base14Face::Helvetica | Base14Face::HelveticaOblique, "Lslash") => 556,
@@ -2866,7 +2917,6 @@ fn glyph_width(face: Base14Face, name: &str) -> Option<f64> {
         (Base14Face::TimesRoman, "multiply" | "divide") => 564,
         (Base14Face::TimesBold | Base14Face::TimesBoldItalic, "multiply" | "divide") => 570,
         (Base14Face::TimesItalic, "multiply" | "divide") => 675,
-        (_, "fraction") => 167,
         _ => return None,
     };
     Some(f64::from(width))
@@ -2907,12 +2957,13 @@ fn base_font_key(base_font: &str) -> String {
 }
 
 fn builtin_encoding_of(base_font: &str) -> BuiltinEncoding {
+    match builtin_symbol_face(base_font) {
+        Some(Base14Face::Symbol) => return BuiltinEncoding::Symbol,
+        Some(Base14Face::ZapfDingbats) => return BuiltinEncoding::ZapfDingbats,
+        _ => {}
+    }
     let key = base_font_key(base_font);
-    if key.starts_with("zapfdingbats") {
-        BuiltinEncoding::ZapfDingbats
-    } else if key.starts_with("symbol") {
-        BuiltinEncoding::Symbol
-    } else if matches!(
+    if matches!(
         key.as_str(),
         "helvetica"
             | "helveticabold"
@@ -6392,6 +6443,103 @@ mod tests {
         dict.set("Encoding", Object::Dictionary(enc));
         let widths = font_widths_for_dict(&doc, &dict);
         assert_eq!(widths[68], 549.0, "Symbol /Differences /multiply");
+    }
+
+    #[test]
+    fn symbol_name_match_only_exact_builtin_symbol_and_zapfdingbats() {
+        // N9: only the exact built-in Symbol/ZapfDingbats base
+        // fonts (subset prefix stripped, style suffix normalised
+        // away) get those metrics. A font merely containing
+        // "symbol" (/SegoeUISymbol) must use the WinAnsi/base-14
+        // family table even with an explicit WinAnsiEncoding.
+        fn widths_for(doc: &lopdf::Document, face: &str, winansi: bool) -> FontWidths {
+            let mut dict = lopdf::Dictionary::new();
+            dict.set("Subtype", Object::Name(b"Type1".to_vec()));
+            dict.set("BaseFont", Object::Name(face.as_bytes().to_vec()));
+            if winansi {
+                dict.set("Encoding", Object::Name(b"WinAnsiEncoding".to_vec()));
+            }
+            font_widths_for_dict(doc, &dict)
+        }
+        let doc = lopdf::Document::with_version("1.7");
+        // Helvetica WinAnsi 'a' (97) is 556; Symbol alpha is 631.
+        let segoe = widths_for(&doc, "SegoeUISymbol", true);
+        assert_eq!(
+            segoe[97], 556.0,
+            "/SegoeUISymbol + WinAnsiEncoding must not take Symbol metrics"
+        );
+        assert_eq!(
+            widths_for(&doc, "SegoeUISymbol", false)[97],
+            556.0,
+            "/SegoeUISymbol with no /Encoding must not take Symbol metrics"
+        );
+        assert_eq!(base14_face_of("SegoeUISymbol"), Base14Face::Helvetica);
+        assert_eq!(
+            builtin_encoding_of("SegoeUISymbol"),
+            BuiltinEncoding::WinAnsi,
+            "face and encoding lookup must agree on /SegoeUISymbol"
+        );
+        // The real built-ins keep their tables.
+        assert_eq!(widths_for(&doc, "Symbol", false)[97], 631.0, "Symbol alpha");
+        assert_eq!(
+            widths_for(&doc, "ABCDEF+Symbol", false)[97],
+            631.0,
+            "subset-prefixed Symbol alpha"
+        );
+        assert_eq!(
+            widths_for(&doc, "Symbol,Bold", false)[97],
+            631.0,
+            "Symbol,Bold alpha"
+        );
+        assert_eq!(builtin_encoding_of("Symbol,Bold"), BuiltinEncoding::Symbol);
+        assert_eq!(base14_face_of("ZapfDingbats"), Base14Face::ZapfDingbats);
+        assert_ne!(
+            base14_face_of("FooZapfDingbats"),
+            Base14Face::ZapfDingbats,
+            "a name merely containing ZapfDingbats is not the built-in"
+        );
+        assert_eq!(
+            builtin_encoding_of("FooZapfDingbats"),
+            BuiltinEncoding::WinAnsi
+        );
+        assert_ne!(
+            base14_face_of("Symbola"),
+            Base14Face::Symbol,
+            "Symbola merely starts with Symbol; it is not the built-in"
+        );
+    }
+
+    #[test]
+    fn fraction_widths_match_urw_afm_at_standard_code_a4() {
+        // StandardEncoding code 0xA4 (164) is /fraction. URW AFM
+        // rows (C 164): NimbusSans-* (the Helvetica faces) WX
+        // 278 for Regular, Italic, Bold and BoldItalic;
+        // NimbusRoman-* (the Times faces) WX 167 for all four.
+        // Reached here through the no-/Encoding built-in
+        // StandardEncoding remap.
+        fn plain_widths(face: &str) -> FontWidths {
+            let doc = lopdf::Document::with_version("1.7");
+            let mut dict = lopdf::Dictionary::new();
+            dict.set("Subtype", Object::Name(b"Type1".to_vec()));
+            dict.set("BaseFont", Object::Name(face.as_bytes().to_vec()));
+            font_widths_for_dict(&doc, &dict)
+        }
+        for face in [
+            "Helvetica",
+            "Helvetica-Oblique",
+            "Helvetica-Bold",
+            "Helvetica-BoldOblique",
+        ] {
+            assert_eq!(plain_widths(face)[0xA4], 278.0, "{face} fraction");
+        }
+        for face in [
+            "Times-Roman",
+            "Times-Bold",
+            "Times-Italic",
+            "Times-BoldItalic",
+        ] {
+            assert_eq!(plain_widths(face)[0xA4], 167.0, "{face} fraction");
+        }
     }
 
     #[test]
