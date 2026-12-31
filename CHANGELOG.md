@@ -10,30 +10,60 @@ All notable changes to razorpdf are documented here. The format follows
 - `flatten`'s appearance shows-value and `/Filter`-resolution walks
   are now bounded in total steps, not just depth: a
   self-referencing Form XObject and a self-referencing `/Filter`
-  array terminate against a shared step budget, and a cycle or an
-  exhausted walk counts as showing/undecodable — the appearance is
-  kept/baked as-is rather than judged empty or blanked. A nested
-  form with no `/Resources` of its own now inherits the enclosing
-  stream's resources when the walk decides whether it shows a
-  value. An empty `/Filter []` counts as no filter, so the raw
+  array terminate against a shared step budget. The budget covers
+  every `Do` visit: a missing XObject name was charged only when
+  it was found in 0.4.10; from 0.4.11 every `Do` is charged before
+  its outcome is decided, the `/XObject` dictionary is resolved
+  once per stream instead of cloned per `Do`, memoised forms are
+  checked before charging, and decoded bytes are charged as well
+  as steps. A cycle or an exhausted walk is `Unknown` (unprovable)
+  rather than showing: it is never judged empty and never blanked
+  — on a valued text/dropdown field it is kept live and reported
+  in `unflattenable` with its appearance preserved, and on an
+  unvalued widget it bakes as-is (in 0.4.10 it counted as showing,
+  so a valued field could bake-and-drop or blank under
+  `/NeedAppearances`). A nested form with no `/Resources` of its own
+  now inherits the enclosing stream's resources when the walk decides
+  whether it shows a value. An empty `/Filter []` counts as no
+  filter, so the raw
   painting content is judged on its merits and baked instead of
   decoding to zero bytes. A whitespace-only text `/V` counts as
-  empty and flattens away, whether stored or supplied by the same
-  run's fill. Under `/NeedAppearances`, a valued text/dropdown
+  empty for display in every path — the value test, fill-time
+  generation (which installs an empty appearance instead of
+  drawing the whitespace, so a character with no WinAnsi byte
+  such as U+3000 never bakes as `?`), flatten-time generation and
+  the `/NeedAppearances` blanking and multiline exemption all use
+  one predicate (from 0.4.11; in 0.4.10 generation still treated
+  it as valued, so it could replace a border or bake a
+  non-WinAnsi `?`). Under `/NeedAppearances`, a valued text/dropdown
   field whose regeneration is refused — including a non-scalar
   (array) `/V` — is kept live and reported in `unflattenable` with
   its existing appearance preserved rather than blanked. Blanking
-  now uses a decodable-only shows-value judgement, so an
-  undecodable appearance is never blanked (it bakes as-is), and a
+  now acts only on a provably value-showing appearance
+  (three-state: shows / empty / unknown), so an undecodable
+  appearance — including a nested undecodable form, a content
+  parse failure or panic, a cycle and an exhausted budget — is
+  never blanked (from 0.4.11; in 0.4.10 only a top-level
+  decompression failure was exempt), and a
   first-position Flate stream that inflates to usable output but
   fails only its Adler-32 checksum is judged from that output
-  instead of being treated as undecodable.
-- `split`'s pruning walk shares resource contexts (`Arc`) instead
-  of deep-copying them per queue entry, dedups queued streams by
-  (stream id, context) at push time — distinct glyph streams and
+  instead of being treated as undecodable — the recovered output
+  lopdf returns (a clean raw-deflate retry recovers the full
+  output when the zlib read yielded nothing; when the first read
+  already produced output, judgement is from that prefix, so
+  damage after it truncates the judgement; unchanged in 0.4.11).
+- `split`'s pruning walk shares resource contexts (`Arc`) for
+  streams that inherit their parent's context, and — from 0.4.11 —
+  caches one `Arc` per distinct indirect `/Resources` object for
+  the whole walk, so distinct forms each carrying `/Resources R`
+  share that dictionary instead of deep-copying it per stream (a
+  direct inline `/Resources` is still resolved fresh per stream),
+  dedups queued streams by (stream id, context) at push time —
+  distinct glyph streams and
   pattern/soft-mask names pointing at one stream are each queued
   once — and keys inline font contexts by their resources object
-  in a prescan. When inline Type-3 fonts live in a `/Resources`
+  in a prescan (direct inline `/Resources` deduped by canonical
+  key from 0.4.11). When inline Type-3 fonts live in a `/Resources`
   separate from a shared page `/Resources`, the page resources are
   cloned before the glyph repoint, so two kept pages sharing that
   page `/Resources` object each keep resolving their own glyph
@@ -41,7 +71,10 @@ All notable changes to razorpdf are documented here. The format follows
   streams by a 16-byte digest of their coded bytes (charged once
   per distinct object visit) instead of copying coded bytes into
   every referencing key, charges expanded bytes on memo hits, and
-  never memoises a budget-exhausted result, so a large embedded
+  never memoises a budget-exhausted result (memo-hit key copies
+  charge to the shared byte budget and a digest match re-verifies
+  stream bytes pairwise from 0.4.11 — the digest is a filter, not
+  proof of equality), so a large embedded
   font shared by every input dedups under the whole-merge caps
   instead of re-copying and re-charging its program per nesting
   level per comparison. The canonical cycle marker now carries
@@ -69,8 +102,9 @@ All notable changes to razorpdf are documented here. The format follows
   and the README flatten limits are rescoped to the shapes those
   releases actually shipped, with `(completed in 0.4.10)` /
   `from 0.4.10` pointers where the fixes above completed the
-  earlier claims; what `[0.4.9]` and `[0.4.8]` shipped is
-  unchanged in the telling.
+  earlier claims, and `(completed in 0.4.11)` pointers where the
+  0.4.11 fixes completed a 0.4.10 claim; what `[0.4.5]`–`[0.4.7]`
+  shipped is unchanged in the telling.
 
 ## [0.4.9] - 2026-12-31
 
@@ -93,16 +127,23 @@ All notable changes to razorpdf are documented here. The format follows
   actually does (a missing or border-only XObject shows nothing),
   so a valued field with a decoration-only appearance is
   regenerated where safe (a whitespace-only `/V` was still kept
-  as valued in 0.4.9; it counts as empty — and flattens — from
-  0.4.10). Appearance streams that cannot be decoded — an
+  as valued in 0.4.9 and in 0.4.10, where it was still generated
+  as valued and a character with no WinAnsi byte could bake as
+  `?`; from 0.4.11 it counts as empty — with the same handling
+  as an empty value in every path, fill included). Appearance streams that cannot be decoded — an
   indirect `/Filter`/`/DecodeParms` that still cannot
   be resolved after a depth-capped recursive resolution, corrupt
   first-position Flate data, or an invalid predictor row — count
   as undecodable and bake as-is rather than being judged empty,
   while a zero-byte coded stream counts as empty (under
   `/NeedAppearances` with an empty value such an appearance was
-  still blanked in 0.4.9; an undecodable appearance is never
-  blanked from 0.4.10); predictor row
+  still blanked in 0.4.9 when the failure was nested, a parse
+  failure, a cycle or an exhausted budget; blanking acts only on
+  a provably value-showing appearance from 0.4.11, so an
+  undecodable appearance is never blanked from 0.4.11); a
+  first-position Flate stream that inflates to usable output but
+  fails only its Adler-32 checksum is judged from that output
+  from 0.4.10 (see `[0.4.10]`); predictor row
   size is validated against the coded bytes before the decoder
   allocates. A duplicate `/Fields` entry can no longer resurrect
   a field already dropped from the field tree. An invisible or
@@ -121,18 +162,23 @@ All notable changes to razorpdf are documented here. The format follows
   minted, so an entry identical to an earlier input's renamed copy
   is reused once. `split`'s pruning walk checks its queued sets at
   push time before queueing a child context for an indirect
-  stream (distinct glyph streams and pattern/soft-mask names are
-  now deduped by stream id, and resource contexts are `Arc`-shared
-  rather than deep-copied per queue entry — completed in 0.4.10),
+  stream (distinct glyph streams were already deduped by stream
+  id in 0.4.9; pattern/soft-mask names pointing at one stream are
+  likewise queued once, and resource contexts are `Arc`-shared
+  for inherited contexts — completed in 0.4.10 — with one `Arc`
+  per distinct indirect `/Resources` object cached for the whole
+  walk from 0.4.11),
   keys inline font contexts deterministically (no fresh id per
   visit), caps the worklist length, and dedups at push time; a
   font inside the shared original inline-Type-3 `/Resources`
   object is no longer repointed at a pruned clone, so two kept
-  pages sharing that object keep resolving their own glyph scans
-  in the tested shape — no `/XObject` on the shared page
-  `/Resources`, inline Type-3 fonts whose own `/Resources` is a
-  separate object (that shape lost its glyphs in 0.4.9; the page
-  resources are cloned before the repoint from 0.4.10). LZW
+  pages sharing that object — the shape 0.4.9 tested, with each
+  page's `/Resources` and each font's `/Resources` the same
+  object — keep resolving their own glyph scans. The separate
+  shape, inline Type-3 fonts whose own `/Resources` is a
+  different object from the shared page `/Resources`, still lost
+  its glyphs in 0.4.9; the page resources are cloned before the
+  repoint from 0.4.10, so that shape keeps its scans there too. LZW
   predictor rows are validated (checked arithmetic and a limit)
   before the LZW decode allocates.
 - `replace_text` gates a font's built-in metrics and built-in
@@ -202,7 +248,10 @@ All notable changes to razorpdf are documented here. The format follows
   a present `/Filter` that still cannot be resolved (nested or
   dangling references), first-position Flate data that does not
   inflate cleanly, and an invalid predictor row likewise count as
-  undecodable (completed in 0.4.9), while a zero-byte coded stream
+  undecodable (completed in 0.4.9; a first-position Flate stream
+  that inflates to usable output but fails only its Adler-32
+  checksum is judged from that output from 0.4.10 — see
+  `[0.4.10]`), while a zero-byte coded stream
   counts as empty. The WinAnsi gate now applies only to
   text/dropdown appearances generated during the same run
   (including an appearance generated by this run's fill, not only
@@ -233,7 +282,10 @@ All notable changes to razorpdf are documented here. The format follows
   keeps that appearance instead of being regenerated on one line;
   an empty value — or an absent `/V` with no raw value — blanks
   only a value-showing stale appearance to draw-nothing and leaves
-  a decoration-only appearance in place (completed in 0.4.9), and
+  a decoration-only appearance in place (completed in 0.4.9;
+  whitespace-only values share the empty-value handling, and
+  blanking acts only on a provably value-showing appearance,
+  from 0.4.11), and
   a valued field whose regeneration is refused (a scalar with no
   WinAnsiEncoding byte, or a non-scalar `/V` carrying a raw value)
   is kept live and reported in `unflattenable` instead of baking
