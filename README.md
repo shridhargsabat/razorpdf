@@ -394,29 +394,55 @@ on the CLI, MCP and Python surfaces alike — carries two name lists:
 `hidden_skipped`, the fields whose widgets were Hidden/NoView and
 were detached without being baked, and `unflattenable`, valued
 visible widgets that could not be baked (degenerate rect, no page,
-nothing drawable or regenerable, a generated appearance whose
-value has no WinAnsiEncoding byte, an array/stream `/V` with no
-regenerable appearance, or a password field). Unflattenable
+nothing drawable or regenerable, an appearance generated during
+this run — by the fill itself or by flatten-time generation —
+whose value has no WinAnsiEncoding byte, a valued field under
+`/NeedAppearances` whose regeneration was refused, an
+array/stream `/V` with no regenerable appearance, or a password
+field). Unflattenable
 widgets are kept as live fields,
 with `/AcroForm` retained for the survivors only (`/XFA` and
 `/SigFlags` dropped, `/CO` filtered), instead of being dropped;
 password fields are kept live rather than baked, so a stored
 password is never printed as readable page text. An empty or
 drawless appearance (no painting operator) is regenerated where
-safe, `/NeedAppearances true` forces regeneration where safe, and
+safe, `/NeedAppearances true` forces regeneration where safe
+(subject to the limits below), and
 widget-less value-only fields are removed with the AcroForm.
 Flattening limits: an existing drawable appearance is baked as-is
 even when its `/V` has no WinAnsiEncoding byte (the WinAnsi gate
-applies only to appearances generated during flatten, and only to
-text/dropdown fields); for a valued text/dropdown field an
-appearance that merely paints decoration is regenerated where
-safe. `/NeedAppearances` regeneration draws the value on one line
-(newlines become spaces), except that a multiline/comb field with
-a value-showing appearance keeps that appearance. An appearance
-stream that cannot be decoded is kept as drawable and baked
-as-is. Signature fields carry no display value: an invisible
-signature widget is detached without being baked or reported,
-like a pushbutton. Both lists are empty when nothing was skipped
+applies only to appearances generated during this run — by the
+fill itself or by flatten-time generation — and only to
+text/dropdown fields; a widget kept by that gate loses its
+generated `/AP`, so no `?` stream survives). For a valued
+text/dropdown field an appearance that shows no value is
+regenerated where safe: "shows a value" means a text-showing
+operator carrying a non-whitespace string, a `Do` whose named
+Form/Image XObject shows a value (a missing or border-only
+XObject shows nothing), or an inline image. `/NeedAppearances`
+regeneration draws the value on one line (newlines become
+spaces), except that a multiline/comb field with a value-showing
+appearance keeps that appearance; an empty or absent value blanks
+only a value-showing stale appearance to draw-nothing and leaves
+a decoration-only appearance (border/background) in place, and a
+valued field whose regeneration is refused (a scalar with no
+WinAnsiEncoding byte, or a non-scalar `/V` carrying a raw value)
+is kept live and reported in `unflattenable` instead of baking
+its stale appearance. An appearance stream that cannot be
+decoded is kept as drawable and baked as-is, never judged
+drawless from its coded bytes: that covers a decode panic
+(a crafted inline image), a present `/Filter` that still cannot
+be resolved after recursive, depth-capped resolution of indirect
+`/Filter`/`/DecodeParms` entries, first-position Flate data that
+does not inflate cleanly, and an invalid predictor row (a
+zero-byte coded stream counts as empty). Signature fields carry
+no display value: a hidden signature widget is detached without
+being baked or reported (never listed in `hidden_skipped`), and
+when the last signature field is flattened away the catalog
+`/Perms` entry is dropped with it, so no flattened-away signature
+dictionary stays reachable through the removed `/AcroForm` or
+`/Perms`; a visible signature widget falls away like a
+pushbutton. Both lists are empty when nothing was skipped
 or kept, or when flatten is off.
 `replace_text` is **bbox-based, not a layout rewrite**: it blanks the
 matching text operators, paints the occurrence bbox, and retypes in
