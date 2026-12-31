@@ -241,53 +241,103 @@ fn dict_get_text(doc: &Document, dict: &Dictionary, key: &[u8]) -> Option<String
     dict.get(key).ok().and_then(|obj| object_text(doc, obj))
 }
 
+/// Whether a decoded field/AP text carries anything worth showing
+/// (N2/N7, 0.4.11): any non-whitespace character. This ONE predicate
+/// is the value test, the generation test and the `valued &&` gate
+/// test combined — whitespace-only text (including Rust-whitespace
+/// characters with no WinAnsi byte such as U+3000) is EMPTY for
+/// display purposes everywhere, so generation never draws it (as
+/// `?` through `winansi_bytes`) and gates never skip it silently.
+fn text_has_display_text(text: &str) -> bool {
+    text.chars().any(|c| !c.is_whitespace())
+}
+
 /// Whether an arbitrary `/V` object carries a value at all (N4):
 /// any non-null, non-empty value counts — including arrays (a
 /// multi-select list's `/V [(A) (B)]`) and streams (rich text),
 /// which [`object_text`] cannot read as a scalar string.
 fn object_has_value(doc: &Document, obj: &Object) -> bool {
-    object_has_value_depth(doc, obj, 0)
+    HasValueWalk::new().visit(doc, obj, 0)
 }
 
-/// Depth-bounded worker for [`object_has_value`] (0.4.10): array
-/// elements (and references back into an ancestor array) recurse
-/// here, so a self-referencing `/V` array must terminate — beyond
-/// the cap the value is not readable and counts as no value.
-fn object_has_value_depth(doc: &Document, obj: &Object, depth: usize) -> bool {
-    if depth > MAX_OBJECT_DEPTH {
-        return false;
+/// Bounded worker for [`object_has_value`] (N1, 0.4.11): a
+/// self-referencing `/V` array (`12 0 R` = `[12 0 R 12 0 R]`) made
+/// the depth-only recursion visit ~2^128 nodes and hang `flatten`.
+/// This walk carries (a) a visited set — a reference already fully
+/// evaluated and found valueless is not re-expanded, and a reference
+/// back into an ACTIVE ancestor is a cycle; and (b) a step budget
+/// charged on every visit. Both a cycle and budget exhaustion are
+/// UNPROVABLE and count as VALUED, so the field is kept + reported
+/// rather than silently dropped. Direct array nesting stays under
+/// the depth cap, which also reads as valued when exceeded.
+struct HasValueWalk {
+    active: HashSet<ObjectId>,
+    done: HashSet<ObjectId>,
+    steps_left: usize,
+    steps_used: usize,
+}
+
+const MAX_HAS_VALUE_STEPS: usize = 256;
+
+impl HasValueWalk {
+    fn new() -> Self {
+        Self {
+            active: HashSet::new(),
+            done: HashSet::new(),
+            steps_left: MAX_HAS_VALUE_STEPS,
+            steps_used: 0,
+        }
     }
-    let resolved;
-    let obj = match obj {
-        Object::Reference(id) => match doc.get_object(*id) {
-            Ok(target) => {
-                resolved = target.clone();
-                &resolved
+
+    fn visit(&mut self, doc: &Document, obj: &Object, depth: usize) -> bool {
+        if depth > MAX_OBJECT_DEPTH || self.steps_left == 0 {
+            // Unprovable (too deep / over budget): counts as valued.
+            return true;
+        }
+        self.steps_left -= 1;
+        self.steps_used += 1;
+        match obj {
+            Object::Reference(id) => {
+                if self.active.contains(id) {
+                    return true; // cycle: unprovable => valued
+                }
+                if self.done.contains(id) {
+                    return false; // already evaluated, found valueless
+                }
+                let Ok(target) = doc.get_object(*id) else {
+                    return false;
+                };
+                let target = target.clone();
+                self.active.insert(*id);
+                let result = self.visit_inner(doc, &target, depth);
+                self.active.remove(id);
+                if !result {
+                    self.done.insert(*id);
+                }
+                result
             }
-            Err(_) => return false,
-        },
-        other => other,
-    };
-    match obj {
-        Object::Null => false,
-        // N4 (0.4.8): judged on the DECODED string — a lone BOM
-        // (`<FEFF>`, an empty UTF-16BE string) has raw bytes but
-        // shows nothing, so it is not a value.
-        // N4 (0.4.10): whitespace-only text agrees with the
-        // "shows value" test (`operand_string_nonempty`): `( )`
-        // carries no display value in either test, so a
-        // whitespace-only field flattens instead of being kept.
-        Object::String(bytes, _) => decode_field_text(bytes).chars().any(|c| !c.is_whitespace()),
-        Object::Name(name) => !name.is_empty(),
-        Object::Array(items) => items
-            .iter()
-            .any(|item| object_has_value_depth(doc, item, depth + 1)),
-        Object::Stream(stream) => !stream.content.is_empty(),
-        Object::Dictionary(dict) => !dict.is_empty(),
-        Object::Boolean(_) | Object::Integer(_) | Object::Real(_) => true,
-        // A reference to a reference (or the unresolved case above
-        // returned early): not a readable value.
-        Object::Reference(_) => false,
+            other => self.visit_inner(doc, other, depth),
+        }
+    }
+
+    fn visit_inner(&mut self, doc: &Document, obj: &Object, depth: usize) -> bool {
+        match obj {
+            Object::Null => false,
+            // N4 (0.4.8): judged on the DECODED string — a lone BOM
+            // (`<FEFF>`, an empty UTF-16BE string) has raw bytes but
+            // shows nothing, so it is not a value.
+            // N4 (0.4.10) + N2/N7 (0.4.11): whitespace-only text has
+            // no display value (shared `text_has_display_text`), so
+            // a whitespace-only field flattens instead of being kept.
+            Object::String(bytes, _) => text_has_display_text(&decode_field_text(bytes)),
+            Object::Name(name) => !name.is_empty(),
+            Object::Array(items) => items.iter().any(|item| self.visit(doc, item, depth + 1)),
+            Object::Stream(stream) => !stream.content.is_empty(),
+            Object::Dictionary(dict) => !dict.is_empty(),
+            Object::Boolean(_) | Object::Integer(_) | Object::Real(_) => true,
+            // References are handled in `visit` (visited set/budget).
+            Object::Reference(_) => false,
+        }
     }
 }
 
@@ -846,8 +896,16 @@ fn apply_value(
             for widget_id in &info.widgets {
                 let rect = widget_rect(doc, *widget_id);
                 let page_id = widget_page(doc, *widget_id);
-                let ap_id =
-                    text_appearance(doc, page_id, *widget_id, da.as_deref(), rect, &display);
+                // N2/N7 (0.4.11): a whitespace-only fill has no
+                // display text — install an EMPTY appearance instead
+                // of drawing it through `winansi_bytes` (which maps
+                // characters like U+3000 to `?`). The `/V` above still
+                // stores the verbatim value; it simply shows nothing.
+                let ap_id = if text_has_display_text(&display) {
+                    text_appearance(doc, page_id, *widget_id, da.as_deref(), rect, &display)
+                } else {
+                    button_state_stream(doc, rect, false)
+                };
                 // N1 (0.4.9): record that THIS run generated the
                 // appearance (through `winansi_bytes`) so the
                 // flatten loop's WinAnsi gate can see it — a
@@ -1122,28 +1180,48 @@ fn stream_has_painting_operator(bytes: &[u8]) -> bool {
 /// that does. A whitespace-only string (`( ) Tj`) draws no value.
 fn operand_string_nonempty(obj: &Object) -> bool {
     match obj {
-        Object::String(bytes, _) => decode_field_text(bytes).chars().any(|c| !c.is_whitespace()),
+        Object::String(bytes, _) => text_has_display_text(&decode_field_text(bytes)),
         Object::Array(items) => items.iter().any(operand_string_nonempty),
         _ => false,
     }
 }
 
-/// Shared state for one "shows a value" walk (N2/N14, 0.4.10): a
-/// step budget charged on every XObject visit, the set of forms
-/// currently being expanded (a `Do` back into an ancestor is a
-/// cycle), and memoised results for forms whose outcome does not
-/// depend on the enclosing resources (they carry their own
-/// `/Resources`). Exhaustion and cycles are UNPROVABLE, and follow
-/// the walk's undecodable rule: they count as showing, never as
-/// empty — so a cyclic or over-budget appearance is kept/baked
-/// as-is instead of being regenerated over or blanked.
+/// The three outcomes of a "shows a value" judgement (N5, 0.4.11):
+/// provably showing, provably empty, or UNKNOWN (undecodable bytes,
+/// a content-parse failure/panic, an undecodable nested form, a
+/// cycle, or an exhausted step/byte budget). Callers act
+/// differently per state: blanking happens ONLY on `Shows`; a valued
+/// text field is drawable ONLY on `Shows` (anything else is kept +
+/// reported); an unvalued widget bakes its appearance as-is in
+/// every state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ShowsValue {
+    Shows,
+    Empty,
+    Unknown,
+}
+
+/// Shared state for one "shows a value" walk (N2/N14, 0.4.10; N3/
+/// N5/N6, 0.4.11): a STEP budget charged on every XObject visit that
+/// is not a memo hit (a missing name is charged before its outcome
+/// is decided — a million `/Missing Do` ops cannot bypass it), a
+/// DECODED-BYTES budget charged on every form inflation, the set of
+/// forms currently being expanded (a `Do` back into an ancestor is
+/// a cycle => Unknown), and memoised results keyed by (form id,
+/// resources context). The memo is consulted BEFORE charging, so
+/// drawing one memoised tile 300 times costs one step, not 300 —
+/// the pre-0.4.11 charge-first order exhausted the budget on
+/// repeated tiles and silently lost the value (N6).
 struct ShowsValueWalk {
     active: HashSet<ObjectId>,
-    done: HashMap<ObjectId, bool>,
+    done: HashMap<(ObjectId, Option<ObjectId>), ShowsValue>,
     steps_left: usize,
+    steps_used: usize,
+    bytes_left: usize,
 }
 
 const MAX_SHOWS_VALUE_STEPS: usize = 256;
+const MAX_SHOWS_VALUE_BYTES: usize = 32 * 1024 * 1024;
 
 impl ShowsValueWalk {
     fn new() -> Self {
@@ -1151,156 +1229,218 @@ impl ShowsValueWalk {
             active: HashSet::new(),
             done: HashMap::new(),
             steps_left: MAX_SHOWS_VALUE_STEPS,
+            steps_used: 0,
+            bytes_left: MAX_SHOWS_VALUE_BYTES,
         }
     }
 
-    /// Charge one XObject visit against the shared budget.
+    /// Charge one XObject visit against the shared step budget.
     /// Returns false once the budget is exhausted.
-    fn charge(&mut self) -> bool {
+    fn charge_step(&mut self) -> bool {
         if self.steps_left == 0 {
             return false;
         }
         self.steps_left -= 1;
+        self.steps_used += 1;
+        true
+    }
+
+    /// Charge decoded content bytes against the shared byte budget.
+    /// Returns false when the charge would exceed it. Charging on
+    /// attempt (before recursing) bounds total inflation work even
+    /// when the same forms are drawn repeatedly without memo hits.
+    fn charge_bytes(&mut self, n: usize) -> bool {
+        if n > self.bytes_left {
+            return false;
+        }
+        self.bytes_left -= n;
         true
     }
 }
 
 /// Whether the XObject named by a `Do` operand SHOWS a value (N13,
-/// 0.4.9): look into the named form/image in the stream's own
-/// `/Resources`. A missing XObject, or one painting only decoration,
-/// shows nothing. Undecodable nested bytes count as showing (never
-/// judged from coded bytes); depth-capped so cyclic forms terminate.
+/// 0.4.9; three-state since N5, 0.4.11): look into the named
+/// form/image in the stream's already-resolved `/XObject` dict
+/// (resolved ONCE per stream by the caller and passed by reference
+/// — N3: no per-`Do` dictionary clones). A missing XObject shows
+/// nothing once its visit has been CHARGED. N14 (0.4.10): a stream
+/// with no `/Resources` of its own inherits the enclosing stream's
+/// resources (`resources_obj`), as the PDF resource model requires —
+/// a nested form drawing through its parent's resources is no longer
+/// treated as missing. A cycle or budget exhaustion is `Unknown`
+/// (unprovable), never `Shows`.
 ///
-/// N14 (0.4.10): a stream with no `/Resources` of its own inherits
-/// the enclosing stream's resources (`enclosing_resources`), as the
-/// PDF resource model requires — a nested form drawing through its
-/// parent's resources is no longer treated as missing. N2: `walk`
-/// carries the shared budget/cycle state, so a self-referencing
-/// form (`/F Do` x4 with `/F` = itself) terminates at once instead
-/// of expanding ~4^depth decodes; a cycle or budget exhaustion
-/// counts as showing (unprovable, like undecodable).
+/// Memoisation (N6): keyed by (form id, resources context) — `None`
+/// context for a form with its OWN `/Resources` (its result cannot
+/// depend on the caller), `Some(resources_id)` for a form inheriting
+/// through an indirect resources object. A form inheriting through
+/// a DIRECT resources dictionary is not memoised (no stable
+/// identity); the step/byte budgets still bound it. Only `Shows`/
+/// `Empty` results are memoised — an `Unknown` may depend on the
+/// active set or a partly-spent budget and must not be replayed in
+/// another context. The memo is checked BEFORE any charge.
 fn xobject_shows_value(
     doc: &Document,
-    stream_dict: &Dictionary,
-    enclosing_resources: Option<&Object>,
+    resources_obj: &Object,
+    xobjects: Option<&Dictionary>,
     name: &[u8],
     depth: usize,
     walk: &mut ShowsValueWalk,
-) -> bool {
+) -> ShowsValue {
     if depth > 16 {
-        return true;
+        return ShowsValue::Unknown;
     }
-    let resources_obj = match stream_dict.get(b"Resources") {
-        Ok(obj) => obj.clone(),
-        Err(_) => match enclosing_resources {
-            Some(obj) => obj.clone(),
-            None => return false,
-        },
+    // N3: every Do visit is charged — including a missing name —
+    // before its outcome is decided. The lookup itself is a borrowed
+    // hash get on the once-resolved dict, so charging after the
+    // (cheap, clone-free) lookup still bounds total work.
+    let charged_empty = |walk: &mut ShowsValueWalk| {
+        if walk.charge_step() {
+            ShowsValue::Empty
+        } else {
+            ShowsValue::Unknown
+        }
     };
-    let Some(resources) = resolve_dict(doc, &resources_obj) else {
-        return false;
+    let Some(target) = xobjects.and_then(|dict| dict.get(name).ok()) else {
+        return charged_empty(walk);
     };
-    let Some(xobjects_obj) = resources.get(b"XObject").ok().cloned() else {
-        return false;
+    let Ok(target_id) = target.as_reference() else {
+        return charged_empty(walk);
     };
-    let Some(xobjects) = resolve_dict(doc, &xobjects_obj) else {
-        return false;
+    let Ok(Object::Stream(inner)) = doc.get_object(target_id) else {
+        return charged_empty(walk);
     };
-    let Some(target) = xobjects.get(name).ok() else {
-        return false;
-    };
-    let target_id = match target.as_reference() {
-        Ok(id) => id,
-        Err(_) => return false,
-    };
-    if !walk.charge() {
-        return true;
-    }
-    if let Some(cached) = walk.done.get(&target_id) {
-        return *cached;
+    let is_image = matches!(
+        inner.dict.get(b"Subtype"),
+        Ok(Object::Name(subtype)) if subtype == b"Image"
+    );
+    let cache_key: Option<(ObjectId, Option<ObjectId>)> =
+        if is_image || inner.dict.get(b"Resources").is_ok() {
+            Some((target_id, None))
+        } else {
+            resources_obj
+                .as_reference()
+                .ok()
+                .map(|rid| (target_id, Some(rid)))
+        };
+    // N6: memo first — repeated draws of a decided form are free.
+    if let Some(key) = cache_key {
+        if let Some(cached) = walk.done.get(&key) {
+            return *cached;
+        }
     }
     if walk.active.contains(&target_id) {
-        return true;
+        return ShowsValue::Unknown; // cycle: unprovable
     }
-    match doc.get_object(target_id) {
-        Ok(Object::Stream(inner)) => {
-            let is_image = matches!(
-                inner.dict.get(b"Subtype"),
-                Ok(Object::Name(subtype)) if subtype == b"Image"
-            );
-            if is_image {
-                walk.done.insert(target_id, true);
-                return true;
-            }
-            // Only a form with its own /Resources has a
-            // context-independent result worth memoising: one that
-            // inherits resolves its names through whichever
-            // enclosing resources the caller passed.
-            let cacheable = inner.dict.get(b"Resources").is_ok();
-            let result = match stream_bytes_resolved(doc, inner) {
-                Ok(bytes) => {
-                    walk.active.insert(target_id);
-                    let result = stream_has_value_painting_operator_depth(
-                        doc,
-                        &inner.dict,
-                        Some(&resources_obj),
-                        &bytes,
-                        depth + 1,
-                        walk,
-                    );
-                    walk.active.remove(&target_id);
-                    result
-                }
-                Err(_) => !inner.content.is_empty(),
-            };
-            if cacheable && walk.steps_left > 0 {
-                walk.done.insert(target_id, result);
-            }
-            result
+    if !walk.charge_step() {
+        return ShowsValue::Unknown; // budget exhausted: unprovable
+    }
+    if is_image {
+        if let Some(key) = cache_key {
+            walk.done.insert(key, ShowsValue::Shows);
         }
-        _ => false,
+        return ShowsValue::Shows;
     }
+    let Ok(bytes) = stream_bytes_resolved(doc, inner) else {
+        return ShowsValue::Unknown; // undecodable nested form
+    };
+    if !walk.charge_bytes(bytes.len()) {
+        return ShowsValue::Unknown; // byte budget exhausted
+    }
+    walk.active.insert(target_id);
+    let result = stream_has_value_painting_operator_depth(
+        doc,
+        &inner.dict,
+        Some(resources_obj),
+        &bytes,
+        depth + 1,
+        walk,
+    );
+    walk.active.remove(&target_id);
+    if result != ShowsValue::Unknown {
+        if let Some(key) = cache_key {
+            walk.done.insert(key, result);
+        }
+    }
+    result
 }
 
 /// Whether one operation SHOWS a field value (N3, 0.4.8; N13,
-/// 0.4.9): a text-showing operator with a non-whitespace string, a
-/// `Do` whose named XObject shows a value, or an inline image
-/// (`BI`). Decoration-only operations (`re f`, `S`, empty or
-/// whitespace-only `Tj`, …) never count.
+/// 0.4.9; three-state since N5, 0.4.11): a text-showing operator
+/// with a non-whitespace string, a `Do` whose named XObject shows a
+/// value, or an inline image (`BI`). Decoration-only operations
+/// (`re f`, `S`, empty or whitespace-only `Tj`, …) never count.
 fn operation_shows_value(
     doc: &Document,
-    stream_dict: &Dictionary,
-    enclosing_resources: Option<&Object>,
+    resources_obj: Option<&Object>,
+    xobjects: Option<&Dictionary>,
     op: &lopdf::content::Operation,
     depth: usize,
     walk: &mut ShowsValueWalk,
-) -> bool {
+) -> ShowsValue {
     match op.operator.as_str() {
-        "BI" => true,
-        "Do" => op
-            .operands
-            .first()
-            .and_then(|operand| operand.as_name().ok())
-            .is_some_and(|name| {
-                xobject_shows_value(doc, stream_dict, enclosing_resources, name, depth, walk)
-            }),
-        "Tj" | "TJ" => op.operands.first().is_some_and(operand_string_nonempty),
-        "'" | "\"" => op.operands.last().is_some_and(operand_string_nonempty),
-        _ => false,
+        "BI" => ShowsValue::Shows,
+        "Do" => {
+            let Some(name) = op
+                .operands
+                .first()
+                .and_then(|operand| operand.as_name().ok())
+            else {
+                return ShowsValue::Empty;
+            };
+            match resources_obj {
+                Some(resources) => xobject_shows_value(doc, resources, xobjects, name, depth, walk),
+                None => {
+                    if walk.charge_step() {
+                        ShowsValue::Empty
+                    } else {
+                        ShowsValue::Unknown
+                    }
+                }
+            }
+        }
+        "Tj" | "TJ" => {
+            if op.operands.first().is_some_and(operand_string_nonempty) {
+                ShowsValue::Shows
+            } else {
+                ShowsValue::Empty
+            }
+        }
+        "'" | "\"" => {
+            if op.operands.last().is_some_and(operand_string_nonempty) {
+                ShowsValue::Shows
+            } else {
+                ShowsValue::Empty
+            }
+        }
+        _ => ShowsValue::Empty,
     }
 }
 
-/// Whether content-stream bytes show a value (N3, 0.4.8). Like
-/// [`stream_has_painting_operator`], an undecodable stream counts
-/// as showing (non-whitespace bytes) — never a panic, never a
-/// silent regeneration over artwork we could not read (N1/N6).
-fn stream_has_value_painting_operator(
+/// Whether content-stream bytes show a value, in three states
+/// (N5, 0.4.11). `enclosing_resources` is the initial inherited
+/// resources object for a stream with no `/Resources` of its own
+/// (N12: the page resources for a top-level `/AP`). An undecodable
+/// stream (parse failure or guarded panic) is `Unknown` — never
+/// judged from its raw bytes.
+fn stream_shows_value_state(
     doc: &Document,
     stream_dict: &Dictionary,
+    enclosing_resources: Option<&Object>,
     bytes: &[u8],
-) -> bool {
+) -> ShowsValue {
     let mut walk = ShowsValueWalk::new();
-    stream_has_value_painting_operator_depth(doc, stream_dict, None, bytes, 0, &mut walk)
+    if !walk.charge_bytes(bytes.len()) {
+        return ShowsValue::Unknown;
+    }
+    stream_has_value_painting_operator_depth(
+        doc,
+        stream_dict,
+        enclosing_resources,
+        bytes,
+        0,
+        &mut walk,
+    )
 }
 
 fn stream_has_value_painting_operator_depth(
@@ -1310,12 +1450,40 @@ fn stream_has_value_painting_operator_depth(
     bytes: &[u8],
     depth: usize,
     walk: &mut ShowsValueWalk,
-) -> bool {
+) -> ShowsValue {
+    // Resolve this stream's effective resources and /XObject dict
+    // ONCE (N3, 0.4.11) and pass them by reference to every `Do` —
+    // the pre-fix code cloned both dictionaries per operator.
+    let effective_resources: Option<&Object> =
+        stream_dict.get(b"Resources").ok().or(enclosing_resources);
+    let xobjects_holder: Option<Dictionary> = effective_resources
+        .and_then(|obj| resolve_dict(doc, obj))
+        .and_then(|resources| resources.get(b"XObject").ok().cloned())
+        .and_then(|obj| resolve_dict(doc, &obj));
     match decode_content_guarded(bytes, false) {
-        Ok(content) => content.operations.iter().any(|op| {
-            operation_shows_value(doc, stream_dict, enclosing_resources, op, depth, walk)
-        }),
-        Err(_) => bytes.iter().any(|b| !b.is_ascii_whitespace()),
+        Ok(content) => {
+            let mut saw_unknown = false;
+            for op in &content.operations {
+                match operation_shows_value(
+                    doc,
+                    effective_resources,
+                    xobjects_holder.as_ref(),
+                    op,
+                    depth,
+                    walk,
+                ) {
+                    ShowsValue::Shows => return ShowsValue::Shows,
+                    ShowsValue::Unknown => saw_unknown = true,
+                    ShowsValue::Empty => {}
+                }
+            }
+            if saw_unknown {
+                ShowsValue::Unknown
+            } else {
+                ShowsValue::Empty
+            }
+        }
+        Err(_) => ShowsValue::Unknown,
     }
 }
 
@@ -1586,32 +1754,53 @@ fn appearance_stream_is_empty(doc: &Document, ap_id: ObjectId) -> bool {
     }
 }
 
-/// Whether an appearance stream SHOWS a value (N3, 0.4.8): a
-/// text-showing operator with a non-empty string, a `Do`, or an
-/// inline image — or undecodable bytes (treated as showing, N1/N6).
-fn appearance_stream_shows_value(doc: &Document, ap_id: ObjectId) -> bool {
+/// The page `/Resources` object of the page carrying `widget_id`
+/// (N12, 0.4.11): a top-level `/AP` with no `/Resources` of its own
+/// inherits the page's, exactly as renderers resolve it (see
+/// `flatten_widget`'s note that `/Resources` may stay absent).
+fn page_resources_object(doc: &Document, widget_id: ObjectId) -> Option<Object> {
+    let page_id = widget_page(doc, widget_id)?;
+    doc.get_dictionary(page_id)
+        .ok()
+        .and_then(|page| page.get(b"Resources").ok().cloned())
+}
+
+/// Whether an appearance stream SHOWS a value, in three states
+/// (N5, 0.4.11): a text-showing operator with a non-empty string, a
+/// showing `Do`, or an inline image — or `Unknown` when the bytes
+/// cannot be judged (undecodable stream, nested undecodable form,
+/// cycle, exhausted budget). The walk starts with the widget's
+/// PAGE resources as the enclosing resources (N12), so a top-level
+/// `/AP` without `/Resources` resolves page-level XObjects.
+fn appearance_stream_shows_value_state(
+    doc: &Document,
+    ap_id: ObjectId,
+    widget_id: Option<ObjectId>,
+) -> ShowsValue {
     match doc.get_object(ap_id) {
         Ok(Object::Stream(stream)) => match stream_bytes_resolved(doc, stream) {
-            Ok(bytes) => stream_has_value_painting_operator(doc, &stream.dict, &bytes),
-            Err(_) => !stream.content.is_empty(),
+            Ok(bytes) => {
+                let page_resources = widget_id.and_then(|w| page_resources_object(doc, w));
+                stream_shows_value_state(doc, &stream.dict, page_resources.as_ref(), &bytes)
+            }
+            Err(_) => ShowsValue::Unknown,
         },
-        _ => false,
+        _ => ShowsValue::Empty,
     }
 }
 
-/// Like [`appearance_stream_shows_value`] but only for a DECODABLE
-/// stream: undecodable bytes report false here. Blanking is the
-/// one caller that must not act on the undecodable-as-showing
-/// default — an undecodable appearance is never blanked (N9,
-/// 0.4.10), it bakes as-is.
-fn appearance_stream_shows_value_decodable(doc: &Document, ap_id: ObjectId) -> bool {
-    match doc.get_object(ap_id) {
-        Ok(Object::Stream(stream)) => match stream_bytes_resolved(doc, stream) {
-            Ok(bytes) => stream_has_value_painting_operator(doc, &stream.dict, &bytes),
-            Err(_) => false,
-        },
-        _ => false,
-    }
+/// Boolean view for USABILITY callers (`ensure_widget_appearance`'s
+/// leave-as-is check, the multiline exemption): anything not
+/// provably empty — showing OR unknown — counts as a usable
+/// existing appearance that must not be regenerated over or
+/// blanked. Drawability and blanking use the three-state form
+/// instead (N5).
+fn appearance_stream_shows_value(
+    doc: &Document,
+    ap_id: ObjectId,
+    widget_id: Option<ObjectId>,
+) -> bool {
+    appearance_stream_shows_value_state(doc, ap_id, widget_id) != ShowsValue::Empty
 }
 
 /// Whether a widget currently has an appearance [`flatten_widget`]
@@ -1631,7 +1820,12 @@ fn widget_appearance_is_drawable(doc: &Document, info: &FieldInfo, widget_id: Ob
     if matches!(info.field_type, FieldType::Text | FieldType::Dropdown)
         && widget_has_display_value(doc, info, widget_id)
     {
-        appearance_stream_shows_value(doc, ap_id)
+        // N5 (0.4.11): drawable for a valued text-like widget means
+        // PROVABLY showing. An Unknown appearance (undecodable,
+        // cyclic, over-budget) is not drawable here — the flatten
+        // loop keeps + reports the field instead of baking the
+        // appearance and silently dropping the value.
+        appearance_stream_shows_value_state(doc, ap_id, Some(widget_id)) == ShowsValue::Shows
     } else {
         !appearance_stream_is_empty(doc, ap_id)
     }
@@ -1726,15 +1920,17 @@ fn need_appearances_regeneration_refused(
         return false;
     }
     let shows_value = widget_appearance_stream(doc, widget_id)
-        .is_some_and(|ap_id| appearance_stream_shows_value(doc, ap_id));
+        .is_some_and(|ap_id| appearance_stream_shows_value(doc, ap_id, Some(widget_id)));
     if shows_value
         && field_is_multiline_or_comb(doc, info)
-        && field_value(doc, info.field_id).is_some_and(|value| !value.is_empty())
+        && field_value(doc, info.field_id).is_some_and(|value| text_has_display_text(&value))
     {
         return false;
     }
     match field_value(doc, info.field_id) {
-        Some(value) if !value.is_empty() => !field_value_is_winansi_representable(doc, info),
+        Some(value) if text_has_display_text(&value) => {
+            !field_value_is_winansi_representable(doc, info)
+        }
         Some(_) => false,
         None => field_has_raw_value(doc, info.field_id),
     }
@@ -1852,13 +2048,15 @@ fn ensure_widget_appearance(doc: &mut Document, info: &FieldInfo, widget_id: Obj
     }
     let force_regenerate = acroform_need_appearances(doc);
     let existing_appearance = widget_appearance_stream(doc, widget_id);
-    let shows_value =
-        existing_appearance.is_some_and(|ap_id| appearance_stream_shows_value(doc, ap_id));
-    // Decodable-only twin for the blanking sites below (N9): an
-    // undecodable appearance counts as showing above, but must
-    // never be blanked — it bakes as-is instead.
-    let shows_value_decodable = existing_appearance
-        .is_some_and(|ap_id| appearance_stream_shows_value_decodable(doc, ap_id));
+    let shows_value = existing_appearance
+        .is_some_and(|ap_id| appearance_stream_shows_value(doc, ap_id, Some(widget_id)));
+    // Provably-showing twin for the blanking sites below (N5,
+    // 0.4.11; formerly the decodable-only twin of N9): an Unknown
+    // appearance counts as showing above (usable as-is), but must
+    // never be blanked — blanking acts ONLY on `Shows`.
+    let shows_value_proven = existing_appearance.is_some_and(|ap_id| {
+        appearance_stream_shows_value_state(doc, ap_id, Some(widget_id)) == ShowsValue::Shows
+    });
     let generic_drawable =
         existing_appearance.is_some_and(|ap_id| !appearance_stream_is_empty(doc, ap_id));
     let is_text_like = matches!(info.field_type, FieldType::Text | FieldType::Dropdown);
@@ -1878,7 +2076,7 @@ fn ensure_widget_appearance(doc: &mut Document, info: &FieldInfo, widget_id: Obj
         && is_text_like
         && shows_value
         && field_is_multiline_or_comb(doc, info)
-        && field_value(doc, info.field_id).is_some_and(|value| !value.is_empty())
+        && field_value(doc, info.field_id).is_some_and(|value| text_has_display_text(&value))
     {
         // N5 (0.4.8): regenerating a multiline/comb appearance from
         // /V (newlines as spaces, one clipped line, unspaced comb
@@ -1904,17 +2102,24 @@ fn ensure_widget_appearance(doc: &mut Document, info: &FieldInfo, widget_id: Obj
                 // kept widget instead of being erased. N9: never
                 // blank an undecodable stream.
                 if force_regenerate
-                    && shows_value_decodable
+                    && shows_value_proven
                     && !field_has_raw_value(doc, info.field_id)
                 {
                     return blank_widget_appearance(doc, widget_id);
                 }
                 return false;
             };
-            if value.is_empty() {
-                // N9 (0.4.10): decodable-only — an undecodable
-                // appearance is never blanked, it bakes as-is.
-                if force_regenerate && shows_value_decodable {
+            if !text_has_display_text(&value) {
+                // N7/N2 (0.4.11): whitespace-only agrees with empty
+                // here (shared `text_has_display_text`) — a `( )` or
+                // U+3000 value draws nothing and falls into the same
+                // blank-the-stale-AP handling as an empty value,
+                // instead of replacing a border with generated
+                // whitespace or exempting stale text.
+                // N5 (0.4.11): blank ONLY a provably showing AP —
+                // an Unknown appearance (undecodable/cyclic/over
+                // budget) bakes as-is, never blanked.
+                if force_regenerate && shows_value_proven {
                     // N5 (0.4.8) + N3 (0.4.9): under
                     // /NeedAppearances an empty value means "draw
                     // nothing" — replace a stale value-showing
@@ -6669,6 +6874,15 @@ mod tests {
         // itself. Pre-fix this is ~4^17 stream decodes (hangs; the red
         // run is timeout-guarded). Post-fix the cycle is unprovable
         // (= shows, like undecodable) and flatten completes at once.
+        //
+        // 0.4.11 policy update (N5): a cycle is now `Unknown`, not
+        // `Shows`. For a VALUED field an Unknown appearance must not
+        // bake-and-drop the value (the 0.4.10 expectation pinned that
+        // loss): the field is kept live + reported with its cyclic
+        // /AP preserved, and nothing is baked onto the page. The
+        // bound itself is now pinned by the step-counter seam in
+        // `n5_0411_shows_walk_seam_is_bounded_by_count` instead of a
+        // wall-clock limit.
         let mut doc = Document::with_version("1.7");
         let content_id = crate::add_stream_object(
             &mut doc,
@@ -6709,22 +6923,25 @@ mod tests {
             None,
         );
         let out = temp_path("n2cycle0410-out");
-        let start = std::time::Instant::now();
         let report =
             fill_form_with_report(&src, &out, &BTreeMap::new(), true).expect("flatten cyclic AP");
-        assert!(
-            start.elapsed() < std::time::Duration::from_secs(5),
-            "N2-0410: cyclic form flatten must be bounded, took {:?}",
-            start.elapsed()
+        assert_eq!(
+            report.unflattenable,
+            vec!["CycleForm".to_string()],
+            "N2-0410/N5-0411: cyclic AP on a valued field is Unknown => kept + reported: {report:?}"
         );
-        assert!(report.unflattenable.is_empty(), "N2-0410: {report:?}");
         assert!(
-            list_fields(&out).expect("list").is_empty(),
-            "N2-0410: cyclic-valued field must flatten away (AP treated as showing)"
+            !list_fields(&out).expect("list").is_empty(),
+            "N2-0410/N5-0411: cyclic-valued field must stay live (AP unknown, value not dropped)"
         );
         assert!(
             all_stream_text(&out).contains("/F Do"),
-            "N2-0410: cyclic appearance must be baked as-is"
+            "N2-0410/N5-0411: cyclic appearance must be preserved on the kept widget"
+        );
+        let page = String::from_utf8_lossy(&page_content_bytes(&out)).into_owned();
+        assert!(
+            !page.contains("RZPDELFlat"),
+            "N2-0410/N5-0411: unknown AP must not bake-and-drop the valued field: {page}"
         );
         let _ = std::fs::remove_file(&src);
         let _ = std::fs::remove_file(&out);
@@ -6776,14 +6993,25 @@ mod tests {
             None,
         );
         let out = temp_path("n3selffilter0410-out");
-        let start = std::time::Instant::now();
+        // Seam instead of a wall-clock limit (0.4.11): the resolver
+        // must stop with references left unresolved (the caller's
+        // undecodable signal), proving bounded termination by
+        // construction — reverted, this call expands ~20^depth.
+        {
+            let doc = Document::load(&src).expect("reload filter fixture");
+            let resolved = resolve_filter_entry(&doc, &Object::Reference(filter_id));
+            match resolved {
+                Object::Array(items) => {
+                    assert!(
+                        items.iter().any(|i| matches!(i, Object::Reference(_))),
+                        "N3-0410 seam: self-referencing /Filter must be left partly unresolved"
+                    );
+                }
+                other => panic!("N3-0410 seam: unexpected resolved filter shape: {other:?}"),
+            }
+        }
         let report = fill_form_with_report(&src, &out, &BTreeMap::new(), true)
             .expect("flatten self-referencing filter AP");
-        assert!(
-            start.elapsed() < std::time::Duration::from_secs(5),
-            "N3-0410: self-referencing /Filter must be bounded, took {:?}",
-            start.elapsed()
-        );
         assert!(report.unflattenable.is_empty(), "N3-0410: {report:?}");
         assert!(
             list_fields(&out).expect("list").is_empty(),
@@ -7112,5 +7340,653 @@ mod tests {
         );
         let _ = std::fs::remove_file(&src);
         let _ = std::fs::remove_file(&out);
+    }
+
+    // ---- 0.4.11 fix A (opus-review-0410 §5): N1, N2, N3, N5, N6, N7, N12 ----
+
+    #[test]
+    fn n1_0411_self_referencing_value_array_is_valued_and_bounded() {
+        // N1: /V 12 0 R with object 12 = [12 0 R 12 0 R]. Pre-fix
+        // object_has_value_depth recurses ~2^128 times (hang). Post-fix
+        // the cycle is unprovable => valued => kept + reported.
+        let mut doc = Document::with_version("1.7");
+        let content_id = crate::add_stream_object(
+            &mut doc,
+            Dictionary::new(),
+            b"BT /F1 11 Tf 72 700 Td (PageHead) Tj ET\n".to_vec(),
+        );
+        let v_id = doc.add_object(Object::Array(vec![]));
+        if let Ok(obj) = doc.get_object_mut(v_id) {
+            *obj = Object::Array(vec![Object::Reference(v_id), Object::Reference(v_id)]);
+        }
+        let widget_id = merged_widget(
+            &mut doc,
+            "Tx",
+            "CycleVal",
+            Object::Reference(v_id),
+            (72.0, 620.0, 300.0, 640.0),
+            &[("DA", Object::string_literal("/Helv 12 Tf 0 g"))],
+        );
+        let src = finish_doc(
+            &mut doc,
+            "n1cycleval0411",
+            vec![widget_id],
+            vec![widget_id],
+            content_id,
+            None,
+        );
+        let out = temp_path("n1cycleval0411-out");
+        let report =
+            fill_form_with_report(&src, &out, &BTreeMap::new(), true).expect("flatten cyclic /V");
+        assert_eq!(
+            report.unflattenable,
+            vec!["CycleVal".to_string()],
+            "N1-0411: cyclic /V must count as valued (kept, never silently dropped): {report:?}"
+        );
+        let _ = std::fs::remove_file(&src);
+        let _ = std::fs::remove_file(&out);
+    }
+
+    #[test]
+    fn n2_0411_u3000_fill_and_stored_value_never_bake_question_or_stale() {
+        // Shape 1: fill "\u{3000}" + flatten in one call. Pre-fix the
+        // fill draws "(?) Tj" through winansi_bytes and the field is
+        // "not valued", so the `?` bakes unreported.
+        let (src, _id) = single_text_fixture(
+            "n2u3000fill0411",
+            "U3000Fill",
+            "Tx",
+            Object::string_literal(""),
+            None,
+            (72.0, 620.0, 300.0, 640.0),
+            &[],
+        );
+        let mut values = BTreeMap::new();
+        values.insert(
+            "U3000Fill".to_string(),
+            FieldValue::Text("\u{3000}".to_string()),
+        );
+        let out = temp_path("n2u3000fill0411-out");
+        let report = fill_form_with_report(&src, &out, &values, true).expect("fill+flatten U+3000");
+        assert!(
+            report.unflattenable.is_empty(),
+            "N2-0411 shape1: {report:?}"
+        );
+        assert!(
+            list_fields(&out).expect("list").is_empty(),
+            "N2-0411 shape1: whitespace-only field must flatten away"
+        );
+        assert!(
+            !all_stream_text(&out).contains("(?)"),
+            "N2-0411 shape1: U+3000 must never bake as `?`"
+        );
+        let _ = std::fs::remove_file(&src);
+        let _ = std::fs::remove_file(&out);
+
+        // Shape 2: stored /V U+3000, /NeedAppearances set, stale
+        // value-showing /AP. Regeneration must blank the stale text
+        // (whitespace-only value == empty for display), not bake it.
+        let (src, _id) = single_text_fixture(
+            "n2u3000stored0411",
+            "U3000Stored",
+            "Tx",
+            encode_pdf_text("\u{3000}"),
+            Some(b"BT /Helv 12 Tf 4 6 Td (Stale99) Tj ET\n"),
+            (72.0, 620.0, 300.0, 640.0),
+            &[],
+        );
+        set_acroform_entries(&src, &[("NeedAppearances", Object::Boolean(true))]);
+        let out = temp_path("n2u3000stored0411-out");
+        let report = fill_form_with_report(&src, &out, &BTreeMap::new(), true)
+            .expect("flatten stored U+3000");
+        assert!(
+            report.unflattenable.is_empty(),
+            "N2-0411 shape2: {report:?}"
+        );
+        assert!(
+            !all_stream_text(&out).contains("Stale99"),
+            "N2-0411 shape2: stale AP text must be blanked for a whitespace-only /V"
+        );
+        let _ = std::fs::remove_file(&src);
+        let _ = std::fs::remove_file(&out);
+    }
+
+    #[test]
+    fn n3_0411_many_missing_xobject_names_are_charged() {
+        // N3: 600 `/Missing99 Do` ops, /XObject holds only other
+        // names. Pre-fix each Do clones the dicts and returns false
+        // before charge() => judged empty => /V regenerated. Post-fix
+        // every Do is charged first; exhaustion is Unknown => the
+        // valued field is kept + reported, never silently regenerated.
+        let mut doc = Document::with_version("1.7");
+        let content_id = crate::add_stream_object(
+            &mut doc,
+            Dictionary::new(),
+            b"BT /F1 11 Tf 72 700 Td (PageHead) Tj ET\n".to_vec(),
+        );
+        let other_id =
+            crate::add_stream_object(&mut doc, Dictionary::new(), b"q 0 0 4 4 re f Q\n".to_vec());
+        let mut xobjects = Dictionary::new();
+        for i in 0..20 {
+            let key = format!("Other{i}");
+            xobjects.set(key.as_str(), Object::Reference(other_id));
+        }
+        let mut resources = Dictionary::new();
+        resources.set("XObject", Object::Dictionary(xobjects));
+        let mut ap_dict = Dictionary::new();
+        ap_dict.set("Resources", Object::Dictionary(resources));
+        let ap_content = "/Missing99 Do\n".repeat(600).into_bytes();
+        let ap_id = crate::add_stream_object(&mut doc, ap_dict, ap_content);
+        let mut ap = Dictionary::new();
+        ap.set("N", Object::Reference(ap_id));
+        let widget_id = merged_widget(
+            &mut doc,
+            "Tx",
+            "MissingNames",
+            Object::string_literal("KeepMe99"),
+            (72.0, 620.0, 300.0, 640.0),
+            &[
+                ("AP", Object::Dictionary(ap)),
+                ("DA", Object::string_literal("/Helv 12 Tf 0 g")),
+            ],
+        );
+        let src = finish_doc(
+            &mut doc,
+            "n3missing0411",
+            vec![widget_id],
+            vec![widget_id],
+            content_id,
+            None,
+        );
+        let out = temp_path("n3missing0411-out");
+        let report =
+            fill_form_with_report(&src, &out, &BTreeMap::new(), true).expect("flatten missing Do");
+        assert_eq!(
+            report.unflattenable,
+            vec!["MissingNames".to_string()],
+            "N3-0411: missing-name exhaustion is unknown => kept + reported: {report:?}"
+        );
+        let _ = std::fs::remove_file(&src);
+        let _ = std::fs::remove_file(&out);
+    }
+
+    #[test]
+    fn n5_0411_unknown_appearances_are_never_blanked() {
+        // Flag set, /V () in every shape: only a provably SHOWING
+        // appearance may be blanked. Unknown (parse failure,
+        // undecodable nested form, cycle, exhausted budget) bakes
+        // as-is. Pre-fix every shape below reports "shows" and is
+        // blanked, so no RZPDELFlat placement reaches the page.
+        // Shape A: undecodable nested form.
+        {
+            let mut doc = Document::with_version("1.7");
+            let content_id = crate::add_stream_object(
+                &mut doc,
+                Dictionary::new(),
+                b"BT /F1 11 Tf 72 700 Td (PageHead) Tj ET\n".to_vec(),
+            );
+            let mut bad_dict = Dictionary::new();
+            bad_dict.set("Filter", Object::Name(b"FlateDecode".to_vec()));
+            let bad_id = doc.add_object(Object::Stream(lopdf::Stream::new(
+                bad_dict,
+                b"this is not zlib data at all 0123456789".to_vec(),
+            )));
+            let mut xobjects = Dictionary::new();
+            xobjects.set("Bad99", Object::Reference(bad_id));
+            let mut resources = Dictionary::new();
+            resources.set("XObject", Object::Dictionary(xobjects));
+            let mut ap_dict = Dictionary::new();
+            ap_dict.set("Resources", Object::Dictionary(resources));
+            let ap_id = crate::add_stream_object(&mut doc, ap_dict, b"/Bad99 Do\n".to_vec());
+            let mut ap = Dictionary::new();
+            ap.set("N", Object::Reference(ap_id));
+            let widget_id = merged_widget(
+                &mut doc,
+                "Tx",
+                "NestedUndec",
+                Object::string_literal(""),
+                (72.0, 620.0, 300.0, 640.0),
+                &[
+                    ("AP", Object::Dictionary(ap)),
+                    ("DA", Object::string_literal("/Helv 12 Tf 0 g")),
+                ],
+            );
+            let src = finish_doc(
+                &mut doc,
+                "n5nested0411",
+                vec![widget_id],
+                vec![widget_id],
+                content_id,
+                None,
+            );
+            set_acroform_entries(&src, &[("NeedAppearances", Object::Boolean(true))]);
+            let out = temp_path("n5nested0411-out");
+            let report =
+                fill_form_with_report(&src, &out, &BTreeMap::new(), true).expect("flatten nested");
+            assert!(report.unflattenable.is_empty(), "N5-0411 A: {report:?}");
+            let page = String::from_utf8_lossy(&page_content_bytes(&out)).into_owned();
+            assert!(
+                page.contains("/RZPDELFlat1 Do"),
+                "N5-0411 A: undecodable nested form must bake as-is, never blanked: {page}"
+            );
+            let _ = std::fs::remove_file(&src);
+            let _ = std::fs::remove_file(&out);
+        }
+        // Shape B: cyclic form.
+        {
+            let mut doc = Document::with_version("1.7");
+            let content_id = crate::add_stream_object(
+                &mut doc,
+                Dictionary::new(),
+                b"BT /F1 11 Tf 72 700 Td (PageHead) Tj ET\n".to_vec(),
+            );
+            let ap_id =
+                crate::add_stream_object(&mut doc, Dictionary::new(), b"/F Do /F Do\n".to_vec());
+            if let Ok(Object::Stream(stream)) = doc.get_object_mut(ap_id) {
+                let mut xobjects = Dictionary::new();
+                xobjects.set("F", Object::Reference(ap_id));
+                let mut resources = Dictionary::new();
+                resources.set("XObject", Object::Dictionary(xobjects));
+                stream.dict.set("Resources", Object::Dictionary(resources));
+            }
+            let mut ap = Dictionary::new();
+            ap.set("N", Object::Reference(ap_id));
+            let widget_id = merged_widget(
+                &mut doc,
+                "Tx",
+                "CycleEmpty",
+                Object::string_literal(""),
+                (72.0, 620.0, 300.0, 640.0),
+                &[
+                    ("AP", Object::Dictionary(ap)),
+                    ("DA", Object::string_literal("/Helv 12 Tf 0 g")),
+                ],
+            );
+            let src = finish_doc(
+                &mut doc,
+                "n5cycle0411",
+                vec![widget_id],
+                vec![widget_id],
+                content_id,
+                None,
+            );
+            set_acroform_entries(&src, &[("NeedAppearances", Object::Boolean(true))]);
+            let out = temp_path("n5cycle0411-out");
+            let report =
+                fill_form_with_report(&src, &out, &BTreeMap::new(), true).expect("flatten cycle");
+            assert!(report.unflattenable.is_empty(), "N5-0411 B: {report:?}");
+            let page = String::from_utf8_lossy(&page_content_bytes(&out)).into_owned();
+            assert!(
+                page.contains("/RZPDELFlat1 Do"),
+                "N5-0411 B: cyclic AP must bake as-is, never blanked: {page}"
+            );
+            let _ = std::fs::remove_file(&src);
+            let _ = std::fs::remove_file(&out);
+        }
+        // Shape C: budget exhaustion over 300 distinct border tiles.
+        {
+            let mut doc = Document::with_version("1.7");
+            let content_id = crate::add_stream_object(
+                &mut doc,
+                Dictionary::new(),
+                b"BT /F1 11 Tf 72 700 Td (PageHead) Tj ET\n".to_vec(),
+            );
+            let mut xobjects = Dictionary::new();
+            let mut ap_content = Vec::new();
+            for i in 0..300 {
+                let mut tile_dict = Dictionary::new();
+                tile_dict.set("Resources", Object::Dictionary(Dictionary::new()));
+                let tile_id =
+                    crate::add_stream_object(&mut doc, tile_dict, b"q 0 0 4 4 re f Q\n".to_vec());
+                let key = format!("T{i}");
+                xobjects.set(key.as_str(), Object::Reference(tile_id));
+                ap_content.extend_from_slice(format!("/T{i} Do\n").as_bytes());
+            }
+            let mut resources = Dictionary::new();
+            resources.set("XObject", Object::Dictionary(xobjects));
+            let mut ap_dict = Dictionary::new();
+            ap_dict.set("Resources", Object::Dictionary(resources));
+            let ap_id = crate::add_stream_object(&mut doc, ap_dict, ap_content);
+            let mut ap = Dictionary::new();
+            ap.set("N", Object::Reference(ap_id));
+            let widget_id = merged_widget(
+                &mut doc,
+                "Tx",
+                "ExhaustEmpty",
+                Object::string_literal(""),
+                (72.0, 620.0, 300.0, 640.0),
+                &[
+                    ("AP", Object::Dictionary(ap)),
+                    ("DA", Object::string_literal("/Helv 12 Tf 0 g")),
+                ],
+            );
+            let src = finish_doc(
+                &mut doc,
+                "n5exhaust0411",
+                vec![widget_id],
+                vec![widget_id],
+                content_id,
+                None,
+            );
+            set_acroform_entries(&src, &[("NeedAppearances", Object::Boolean(true))]);
+            let out = temp_path("n5exhaust0411-out");
+            let report = fill_form_with_report(&src, &out, &BTreeMap::new(), true)
+                .expect("flatten exhausted");
+            assert!(report.unflattenable.is_empty(), "N5-0411 C: {report:?}");
+            let page = String::from_utf8_lossy(&page_content_bytes(&out)).into_owned();
+            assert!(
+                page.contains("/RZPDELFlat1 Do"),
+                "N5-0411 C: exhausted-budget AP must bake as-is, never blanked: {page}"
+            );
+            let _ = std::fs::remove_file(&src);
+            let _ = std::fs::remove_file(&out);
+        }
+        // Shape D: content that fails to parse (crafted inline
+        // image that panics lopdf's parser — the guarded decode
+        // returns Err, which pre-fix folded into "shows").
+        {
+            let (src, _id) = single_text_fixture(
+                "n5parse0411",
+                "ParseFail",
+                "Tx",
+                Object::string_literal(""),
+                Some(b"BI /W 1 /H 1 /BPC 8 ID x EI"),
+                (72.0, 620.0, 300.0, 640.0),
+                &[],
+            );
+            set_acroform_entries(&src, &[("NeedAppearances", Object::Boolean(true))]);
+            let out = temp_path("n5parse0411-out");
+            let report =
+                fill_form_with_report(&src, &out, &BTreeMap::new(), true).expect("flatten parse");
+            assert!(report.unflattenable.is_empty(), "N5-0411 D: {report:?}");
+            let page = String::from_utf8_lossy(&page_content_bytes(&out)).into_owned();
+            assert!(
+                page.contains("/RZPDELFlat1 Do"),
+                "N5-0411 D: panicking-parse AP must bake as-is, never blanked: {page}"
+            );
+            let _ = std::fs::remove_file(&src);
+            let _ = std::fs::remove_file(&out);
+        }
+    }
+
+    #[test]
+    fn n6_0411_repeated_tile_over_256_do_regenerates_value() {
+        // N6: /AP draws one border-only tile 300 times. Pre-fix the
+        // per-Do charge exhausts the budget before the memo lookup,
+        // exhaustion counts as showing, tiles bake and /V is lost.
+        // Post-fix the memo hit is free: the AP is provably empty and
+        // the value is regenerated.
+        let mut doc = Document::with_version("1.7");
+        let content_id = crate::add_stream_object(
+            &mut doc,
+            Dictionary::new(),
+            b"BT /F1 11 Tf 72 700 Td (PageHead) Tj ET\n".to_vec(),
+        );
+        let mut tile_dict = Dictionary::new();
+        tile_dict.set("Resources", Object::Dictionary(Dictionary::new()));
+        let tile_id = crate::add_stream_object(&mut doc, tile_dict, b"q 0 0 4 4 re f Q\n".to_vec());
+        let mut xobjects = Dictionary::new();
+        xobjects.set("Tile99", Object::Reference(tile_id));
+        let mut resources = Dictionary::new();
+        resources.set("XObject", Object::Dictionary(xobjects));
+        let mut ap_dict = Dictionary::new();
+        ap_dict.set("Resources", Object::Dictionary(resources));
+        let ap_content = "/Tile99 Do\n".repeat(300).into_bytes();
+        let ap_id = crate::add_stream_object(&mut doc, ap_dict, ap_content);
+        let mut ap = Dictionary::new();
+        ap.set("N", Object::Reference(ap_id));
+        let widget_id = merged_widget(
+            &mut doc,
+            "Tx",
+            "TileValue",
+            Object::string_literal("KeepMe99"),
+            (72.0, 620.0, 300.0, 640.0),
+            &[
+                ("AP", Object::Dictionary(ap)),
+                ("DA", Object::string_literal("/Helv 12 Tf 0 g")),
+            ],
+        );
+        let src = finish_doc(
+            &mut doc,
+            "n6tile0411",
+            vec![widget_id],
+            vec![widget_id],
+            content_id,
+            None,
+        );
+        let out = temp_path("n6tile0411-out");
+        let report =
+            fill_form_with_report(&src, &out, &BTreeMap::new(), true).expect("flatten tile AP");
+        assert!(report.unflattenable.is_empty(), "N6-0411: {report:?}");
+        assert!(
+            all_stream_text(&out).contains("(KeepMe99)"),
+            "N6-0411: value must be regenerated over a provably empty 300-Do tile AP"
+        );
+        let _ = std::fs::remove_file(&src);
+        let _ = std::fs::remove_file(&out);
+    }
+
+    #[test]
+    fn n7_0411_whitespace_value_generation_agrees() {
+        // Shape A: /V ( ) with a border-only /AP. The border must be
+        // kept/baked (an empty /V keeps it), not replaced by a
+        // generated "( ) Tj".
+        let (src, _id) = single_text_fixture(
+            "n7border0411",
+            "WsBorder",
+            "Tx",
+            Object::string_literal(" "),
+            Some(b"q 0 0 200 20 re f Q\n"),
+            (72.0, 620.0, 300.0, 640.0),
+            &[],
+        );
+        let out = temp_path("n7border0411-out");
+        let report =
+            fill_form_with_report(&src, &out, &BTreeMap::new(), true).expect("flatten ws border");
+        assert!(report.unflattenable.is_empty(), "N7-0411 A: {report:?}");
+        assert!(
+            all_stream_text(&out).contains("re f"),
+            "N7-0411 A: border-only AP must survive a whitespace-only /V"
+        );
+        let _ = std::fs::remove_file(&src);
+        let _ = std::fs::remove_file(&out);
+
+        // Shape B: flag set, multiline /V (\n) with a stale
+        // value-showing /AP. No display text => no multiline
+        // exemption: the stale text is blanked, not baked.
+        let (src, _id) = single_text_fixture(
+            "n7multinl0411",
+            "WsMultiline",
+            "Tx",
+            Object::string_literal("\n"),
+            Some(b"BT /Helv 12 Tf 4 6 Td (Stale99) Tj ET\n"),
+            (72.0, 620.0, 300.0, 640.0),
+            &[("Ff", Object::Integer(FF_MULTILINE))],
+        );
+        set_acroform_entries(&src, &[("NeedAppearances", Object::Boolean(true))]);
+        let out = temp_path("n7multinl0411-out");
+        let report = fill_form_with_report(&src, &out, &BTreeMap::new(), true)
+            .expect("flatten ws multiline");
+        assert!(report.unflattenable.is_empty(), "N7-0411 B: {report:?}");
+        assert!(
+            !all_stream_text(&out).contains("Stale99"),
+            "N7-0411 B: whitespace-only multiline /V must not exempt stale AP text"
+        );
+        let _ = std::fs::remove_file(&src);
+        let _ = std::fs::remove_file(&out);
+    }
+
+    #[test]
+    fn n12_0411_top_level_ap_inherits_page_resources() {
+        // N12: the /AP stream has no /Resources and draws a
+        // page-level XObject. Renderers inherit the page resources,
+        // so the AP shows its value and must bake as-is (not be
+        // replaced by regenerated /V text).
+        let mut doc = Document::with_version("1.7");
+        let content_id = crate::add_stream_object(
+            &mut doc,
+            Dictionary::new(),
+            b"BT /F1 11 Tf 72 700 Td (PageHead) Tj ET\n".to_vec(),
+        );
+        let ap_id = crate::add_stream_object(&mut doc, Dictionary::new(), b"/Img99 Do\n".to_vec());
+        let mut ap = Dictionary::new();
+        ap.set("N", Object::Reference(ap_id));
+        let widget_id = merged_widget(
+            &mut doc,
+            "Tx",
+            "PageRes",
+            Object::string_literal("OtherVal99"),
+            (72.0, 620.0, 300.0, 640.0),
+            &[
+                ("AP", Object::Dictionary(ap)),
+                ("DA", Object::string_literal("/Helv 12 Tf 0 g")),
+            ],
+        );
+        let src = finish_doc(
+            &mut doc,
+            "n12page0411",
+            vec![widget_id],
+            vec![widget_id],
+            content_id,
+            None,
+        );
+        // Give the page /Resources with the Img99 XObject.
+        {
+            let mut doc = Document::load(&src).expect("reload for page resources");
+            let (_, page_id) = doc.get_pages().into_iter().next().expect("one page");
+            let mut xobjects = Dictionary::new();
+            xobjects.set("Img99", Object::Null);
+            let mut resources = Dictionary::new();
+            resources.set("XObject", Object::Dictionary(xobjects));
+            if let Ok(page) = doc.get_dictionary_mut(page_id) {
+                page.set("Resources", Object::Dictionary(resources));
+            }
+            let fresh_img = crate::add_stream_object(
+                &mut doc,
+                Dictionary::new(),
+                b"BT /Helv 12 Tf 4 6 Td (Page99) Tj ET\n".to_vec(),
+            );
+            if let Ok(page) = doc.get_dictionary_mut(page_id) {
+                if let Ok(Object::Dictionary(res)) = page.get_mut(b"Resources") {
+                    if let Ok(Object::Dictionary(xo)) = res.get_mut(b"XObject") {
+                        xo.set("Img99", Object::Reference(fresh_img));
+                    }
+                }
+            }
+            doc.save(&src).expect("save page resources");
+        }
+        let out = temp_path("n12page0411-out");
+        let report =
+            fill_form_with_report(&src, &out, &BTreeMap::new(), true).expect("flatten page-res AP");
+        assert!(report.unflattenable.is_empty(), "N12-0411: {report:?}");
+        let all = all_stream_text(&out);
+        assert!(
+            !all.contains("(OtherVal99)"),
+            "N12-0411: inherited page-level image counts as showing; /V must not replace it: {all}"
+        );
+        assert!(
+            all.contains("Page99"),
+            "N12-0411: page-level form must survive: {all}"
+        );
+        let _ = std::fs::remove_file(&src);
+        let _ = std::fs::remove_file(&out);
+    }
+
+    #[test]
+    fn n1_0411_has_value_walk_steps_are_bounded_by_count() {
+        // Seam (N1): the /V walk must terminate by COUNT, not by
+        // wall-clock. Reverted to the depth-only recursion this
+        // fixture is ~2^128 visits and never returns.
+        let mut doc = Document::with_version("1.7");
+        let v_id = doc.add_object(Object::Array(vec![]));
+        if let Ok(obj) = doc.get_object_mut(v_id) {
+            *obj = Object::Array(vec![Object::Reference(v_id), Object::Reference(v_id)]);
+        }
+        let mut walk = HasValueWalk::new();
+        let valued = walk.visit(&doc, &Object::Reference(v_id), 0);
+        assert!(
+            valued,
+            "N1-0411 seam: cyclic /V counts as valued (unprovable)"
+        );
+        assert!(
+            walk.steps_used <= MAX_HAS_VALUE_STEPS,
+            "N1-0411 seam: steps_used {} exceeds budget {}",
+            walk.steps_used,
+            MAX_HAS_VALUE_STEPS
+        );
+        assert!(
+            walk.steps_used <= 4,
+            "N1-0411 seam: self-reference must short-circuit in a few steps, used {}",
+            walk.steps_used
+        );
+    }
+
+    #[test]
+    fn n5_0411_shows_walk_seam_is_bounded_by_count() {
+        // Seam (N3/N5/N6): drive the shows-value walk directly and
+        // assert on its counters — no wall-clock. (a) 600 missing
+        // names charge against the step budget and end Unknown;
+        // (b) a memoised tile drawn twice costs ONE step total and
+        // its decoded bytes are charged once.
+        let mut doc = Document::with_version("1.7");
+        let mut tile_dict = Dictionary::new();
+        tile_dict.set("Resources", Object::Dictionary(Dictionary::new()));
+        let tile_id = crate::add_stream_object(&mut doc, tile_dict, b"q 0 0 4 4 re f Q\n".to_vec());
+        let mut xobjects = Dictionary::new();
+        xobjects.set("Tile99", Object::Reference(tile_id));
+        let mut resources = Dictionary::new();
+        resources.set("XObject", Object::Dictionary(xobjects));
+        let mut ap_dict = Dictionary::new();
+        ap_dict.set("Resources", Object::Dictionary(resources));
+
+        // (a) missing names are charged, exhaustion is Unknown.
+        let missing = "/Missing99 Do\n".repeat(600).into_bytes();
+        let mut walk = ShowsValueWalk::new();
+        let state =
+            stream_has_value_painting_operator_depth(&doc, &ap_dict, None, &missing, 0, &mut walk);
+        assert_eq!(
+            state,
+            ShowsValue::Unknown,
+            "N5-0411 seam(a): exhausted missing names"
+        );
+        assert_eq!(
+            walk.steps_used, MAX_SHOWS_VALUE_STEPS,
+            "N5-0411 seam(a): every step charged, none free"
+        );
+
+        // (b) memo hit is free; bytes charged once.
+        let mut walk = ShowsValueWalk::new();
+        let one = b"/Tile99 Do\n".to_vec();
+        let first =
+            stream_has_value_painting_operator_depth(&doc, &ap_dict, None, &one, 0, &mut walk);
+        assert_eq!(
+            first,
+            ShowsValue::Empty,
+            "N5-0411 seam(b): border tile shows nothing"
+        );
+        assert_eq!(
+            walk.steps_used, 1,
+            "N5-0411 seam(b): first draw charges one step"
+        );
+        let bytes_after_first = walk.bytes_left;
+        assert!(
+            bytes_after_first < MAX_SHOWS_VALUE_BYTES,
+            "N5-0411 seam(b): decoded tile bytes must be charged"
+        );
+        let second =
+            stream_has_value_painting_operator_depth(&doc, &ap_dict, None, &one, 0, &mut walk);
+        assert_eq!(
+            second,
+            ShowsValue::Empty,
+            "N5-0411 seam(b): memoised result replayed"
+        );
+        assert_eq!(
+            walk.steps_used, 1,
+            "N5-0411 seam(b): memo hit must be free (300-Do tile case)"
+        );
+        assert_eq!(
+            walk.bytes_left, bytes_after_first,
+            "N5-0411 seam(b): memo hit must not re-charge bytes"
+        );
     }
 }
