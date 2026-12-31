@@ -683,16 +683,23 @@ fn transformed_point_list(values: &[f64], page_box: &[f64; 4], rotate: i64) -> O
 }
 
 /// Permute annotation `/RD` inner margins for a clockwise page
-/// rotation (0.4.9 N12). `/RD` is `[left bottom right top]` — the
+/// rotation (0.4.9 N12; value order corrected in 0.4.10 fix D for
+/// opus-review §4 N13). `/RD` is `[left top right bottom]` — the
 /// distances from the annotation `/Rect` edges to the inner
-/// rectangle — so, unlike a point, the values themselves do not move
-/// with the page box; they are reassigned to the edges their length
-/// now borders. A clockwise quarter turn sends old bottom->left,
-/// right->bottom, top->right and left->top, giving `[b r t l]`
-/// (90°), `[r t l b]` (180°) or `[t l b r]` (270°) — the same
-/// rotation [`transformed_rect`] and [`transformed_quad_points`]
-/// apply. `None` for a length other than four, non-finite input, or
-/// a non-quarter turn (the entry is then left as-is).
+/// rectangle — per ISO 32000-2 Table 180 (ISO 32000-1 Table 194
+/// agrees). Note Ghostscript diverges and reads it as
+/// `[left bottom right top]`; the pre-0.4.10 code followed that
+/// order, which swaps the 90° and 270° results relative to the
+/// standard (180° is unaffected: both orders are opposite pairs).
+/// Unlike a point, the values themselves do not move with the
+/// page box; they are reassigned to the edges their length now
+/// borders. A clockwise quarter turn sends old bottom->left,
+/// right->bottom, top->right and left->top, giving `[b l t r]`
+/// (90°), `[r b l t]` (180°) or `[t r b l]` (270°) in the ISO
+/// output order `[left top right bottom]` — the same rotation
+/// [`transformed_rect`] and [`transformed_quad_points`] apply.
+/// `None` for a length other than four, non-finite input, or a
+/// non-quarter turn (the entry is then left as-is).
 fn transformed_rd(values: &[f64], rotate: i64) -> Option<Vec<f64>> {
     if values.len() != 4
         || !values.iter().all(|value| value.is_finite())
@@ -700,11 +707,11 @@ fn transformed_rd(values: &[f64], rotate: i64) -> Option<Vec<f64>> {
     {
         return None;
     }
-    let [left, bottom, right, top] = <[f64; 4]>::try_from(values).ok()?;
+    let [left, top, right, bottom] = <[f64; 4]>::try_from(values).ok()?;
     Some(match rotate.rem_euclid(360) {
-        90 => vec![bottom, right, top, left],
-        180 => vec![right, top, left, bottom],
-        270 => vec![top, left, bottom, right],
+        90 => vec![bottom, left, top, right],
+        180 => vec![right, bottom, left, top],
+        270 => vec![top, right, bottom, left],
         _ => values.to_vec(),
     })
 }
@@ -5266,7 +5273,7 @@ mod tests {
     /// 0.4.9 N12 fixture: a page rotated by `rotate` degrees with
     /// FreeText, Square and Circle annotations, each carrying
     /// `/Rect [72 700 200 720]` and `/RD [1 2 3 4]`
-    /// (`[left bottom right top]` inner margins).
+    /// (`[left top right bottom]` inner margins, ISO 32000-2 Table 180).
     fn pdf_with_rotated_rd_annots(rotate: i64) -> Vec<u8> {
         let mut doc = lopdf::Document::load_mem(&razorpdf_core::test_fixtures::draft_status_pdf())
             .expect("load fixture");
@@ -5299,18 +5306,23 @@ mod tests {
         buf
     }
 
-    /// 0.4.9 N12 (opus-review §2 N12): rotated `/RD` inner margins
-    /// permute with the rotation beside the rotated `/Rect`. A
-    /// clockwise quarter turn sends old bottom->left, right->bottom,
-    /// top->right, left->top, so `[l b r t]` becomes `[b r t l]`
-    /// (90°), `[r t l b]` (180°) or `[t l b r]` (270°). `/Rect` is
+    /// 0.4.9 N12 (opus-review §2 N12), order corrected for 0.4.10
+    /// fix D (opus-review §4 N13): rotated `/RD` inner margins
+    /// permute with the rotation beside the rotated `/Rect`.
+    /// `/RD` is `[left top right bottom]` per ISO 32000-2
+    /// Table 180 (see [`transformed_rd`]); a clockwise quarter
+    /// turn sends old bottom->left, right->bottom, top->right and
+    /// left->top, so `[l t r b]` becomes `[b l t r]` (90°),
+    /// `[r b l t]` (180°, unchanged from the pre-fix code) or
+    /// `[t r b l]` (270°), and 0° is the identity. `/Rect` is
     /// asserted too, proving the rotation really was applied.
     #[tokio::test]
     async fn redraw_rotated_rd_permuted_with_rotation_n12() {
-        let cases: [(i64, [f64; 4], [f64; 4]); 3] = [
-            (90, [700.0, 412.0, 720.0, 540.0], [2.0, 3.0, 4.0, 1.0]),
+        let cases: [(i64, [f64; 4], [f64; 4]); 4] = [
+            (0, [72.0, 700.0, 200.0, 720.0], [1.0, 2.0, 3.0, 4.0]),
+            (90, [700.0, 412.0, 720.0, 540.0], [4.0, 1.0, 2.0, 3.0]),
             (180, [412.0, 72.0, 540.0, 92.0], [3.0, 4.0, 1.0, 2.0]),
-            (270, [72.0, 72.0, 92.0, 200.0], [4.0, 1.0, 2.0, 3.0]),
+            (270, [72.0, 72.0, 92.0, 200.0], [2.0, 3.0, 4.0, 1.0]),
         ];
         for (rotate, expected_rect, expected_rd) in cases {
             let src_bytes = pdf_with_rotated_rd_annots(rotate);
