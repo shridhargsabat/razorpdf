@@ -398,7 +398,10 @@ nothing drawable or regenerable, an appearance generated during
 this run — by the fill itself or by flatten-time generation —
 whose value has no WinAnsiEncoding byte, a valued field under
 `/NeedAppearances` whose regeneration was refused, an
-array/stream `/V` with no regenerable appearance, or a password
+array/stream `/V` with no regenerable appearance, an appearance
+that cannot be judged (undecodable, a nested undecodable form,
+a content parse failure or panic, a cycle, or an exhausted walk
+budget) on a valued text/dropdown field, or a password
 field). Unflattenable
 widgets are kept as live fields,
 with `/AcroForm` retained for the survivors only (`/XFA` and
@@ -441,11 +444,14 @@ its stale appearance. An appearance that cannot be
 judged — undecodable, a nested undecodable form, a content parse
 failure or panic, a cycle, or an exhausted walk budget — is
 never blanked and never judged empty: on an unvalued widget it is
-kept as drawable and baked as-is, and on a valued text/dropdown
+kept as drawable and baked as-is (including under
+`/NeedAppearances` with an empty value, where it is not blanked),
+and on a valued text/dropdown
 field it is kept live and reported in `unflattenable` with its
-appearance preserved instead of being baked-and-dropped,
-including under
-`/NeedAppearances` with an empty value, where it is not blanked
+appearance preserved instead of being baked-and-dropped — unless
+`/NeedAppearances` regeneration is safe for its value
+(WinAnsi-representable, single-line), in which case the
+appearance is regenerated from `/V` and the field is flattened
 (the never-blanked guarantee is from 0.4.11; in 0.4.10 only a
 top-level decompression failure was exempt): that covers a decode
 panic
