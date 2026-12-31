@@ -3,6 +3,75 @@
 All notable changes to razorpdf are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
+## [0.4.12] - 2026-12-31
+
+### Fixed
+
+- `split`'s Type-3 glyph repoint now runs in two passes over one
+  old-to-new map built in pass 1, repointing each page, owner and
+  clone once in deterministic order instead of sweeping per owner:
+  a page or owner in a keep-all (undecodable or unparseable)
+  context is skipped and never pruned or mapped, so a form that
+  uses all of a font's glyphs in such a context keeps its glyph
+  scans; outside keep-all contexts the repoint covers the target
+  clones, the page and every owner, including an owner sharing
+  the font's `/Resources` and a font nested inside another
+  font's resources. The repoint follows only `/Font` and its
+  font dictionaries — `/Properties`, `/FontDescriptor` and
+  `/ExtGState` are never entered: an indirect dictionary is
+  cloned only when a font under it actually repoints, is stored
+  as a new object whose slots stay references, and unchanged
+  references are borrowed rather than cloned, so indirect
+  dictionaries are no longer inlined. One budget covers the
+  whole second pass, charged only for entered containers and
+  font entries (never `/W` scalars), and exhaustion returns a
+  typed `ContentExpansionTooLarge` error instead of silently
+  leaving the unpruned original reachable. Pruned clones are
+  now cached by (resources id, sorted used-name set), so a
+  cache hit creates no clone. The reachable-font pre-scan keys
+  an inline Type-3 font context by (parent dict identity, font
+  name, shallow direct-structure fingerprint) instead of a
+  canonical graph key, with references contributing ids only
+  and never followed.
+- `merge`'s `/DR` pairwise verification now borrows the resolved
+  objects and streams instead of cloning stream content, and
+  a reference pair already verified raw-equal answers from a
+  per-merge memo (`verified_pairs`) instead of being
+  re-verified and re-charged on every comparison. A memo-hit
+  key's length is charged before the clone in both key paths,
+  so a hit against an exhausted budget clones nothing.
+- `flatten`'s shows-value walk memoises keyed forms instead of
+  re-inflating them on every `Do`: a failed byte charge spends
+  the remaining byte budget, undecodable and over-budget keyed
+  forms are memoised as unknown for the rest of the walk, and a
+  completed keyed form's result — `unknown` included — is
+  memoised (replaying unknown is the safe direction: it keeps
+  widgets and never blanks or drops them). Forms inheriting
+  through a direct `/Resources` dict get no cache key and are
+  not memoised, but remain step/byte-budget bounded. Once
+  either budget is spent the walk stops expanding `Do`s —
+  text operators in already-decoded content can still prove a
+  value-showing appearance. A top-level appearance stream with
+  no `/Resources` of its own now finds a `/Resources` inherited
+  from the `/Pages` tree by climbing `/Parent` (cycle-guarded,
+  depth-capped at 32), instead of seeing only the page's own.
+  The page map is built once per fill (one `get_pages()` tree
+  walk) instead of re-walking the page tree per widget lookup,
+  and the flatten loop's page id is passed to the appearance
+  helpers (the shown state is computed once); `widget_page_in`
+  still scans the built map's values per widget. Unchanged in
+  0.4.12: a first-position Flate stream that inflates to usable
+  output but fails only its Adler-32 checksum is still judged
+  from the recovered prefix when the first read already
+  produced output, so damage after that prefix truncates the
+  judgement (see `[0.4.10]`).
+- Documentation: the `[0.4.11]`, `[0.4.10]` and `[0.4.9]`
+  CHANGELOG entries and the README flatten limits are rescoped
+  so the claims those releases shipped stay scoped to the
+  shapes they actually covered, each `from 0.4.12` completion
+  above carrying its pointer into the older entry; what those
+  releases shipped on their own is unchanged in the telling.
+
 ## [0.4.11] - 2026-12-31
 
 ### Fixed
