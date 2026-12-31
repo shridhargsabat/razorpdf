@@ -20,24 +20,42 @@ All notable changes to razorpdf are documented here. The format follows
   so a whitespace character with no WinAnsi byte (such as
   U+3000) never bakes as `?`. The shows-value walk is now
   three-state
-  (shows / empty / unknown): blanking, and the valued-field
-  drawability decision, act only on a provably value-showing
+  (shows / empty / unknown): blanking
+  acts only on a provably value-showing
   appearance, so an unknown appearance — a nested undecodable
   form, a cycle, an exhausted budget or a content parse failure
-  — is never blanked; on a valued field it is kept live and
-  reported with its appearance preserved, and on an unvalued
-  widget it bakes as-is. Every `Do` is charged against the walk
+  — is never blanked; on an unvalued widget (every widget other
+  than a valued text/dropdown field) it bakes as-is, and on a
+  valued text/dropdown field it counts as not drawable and is
+  kept live and reported in `unflattenable` with its appearance
+  preserved instead of being baked-and-dropped — unless
+  `/NeedAppearances` forces regeneration and regeneration is
+  safe for the value (WinAnsi-representable, single-line): there
+  the appearance is regenerated from `/V` and the field is
+  flattened, not kept. Every `Do` that reaches the XObject
+  lookup is charged against the walk
   budget before its outcome is decided, missing XObject names
-  included, the `/XObject` dictionary is resolved once per
-  stream instead of per `Do`, decoded bytes are charged as well
-  as steps, and memoised forms (keyed by form id and resources
+  included — cycle back-edges, depth-cap exits and memo hits
+  return uncharged — the `/XObject` dictionary is resolved once per
+  stream instead of per `Do`, decoded bytes from a successful
+  inflation are charged as well
+  as steps (a decode that failed, or inflated past the byte
+  budget, was not charged in 0.4.11, so such a form could be
+  re-inflated on every draw; from 0.4.12 a failed byte charge
+  spends the remaining byte budget, undecodable and over-budget
+  forms are memoised as unknown for the rest of the walk, and
+  once either budget is spent the walk stops expanding `Do`s),
+  and memoised forms (keyed by form id and resources
   context) are checked before charging — so a border-only tile
   repeated past the 256-step bound is judged empty from the memo
   rather than exhausted, and its field value is regenerated
   instead of being baked-and-dropped (direct-inherited forms
   are not memoised). A top-level appearance stream now
-  starts its walk from the page's `/Resources` when it has none
-  of its own. Unchanged in 0.4.11: a first-position Flate stream
+  starts its walk from the page's own `/Resources` when it has none
+  of its own (a `/Resources` inherited from the `/Pages` tree was
+  not seen in 0.4.11; completed in 0.4.12, when the walk climbs
+  `/Parent` cycle-guarded to find it). Unchanged in 0.4.11: a
+  first-position Flate stream
   that inflates to usable output but fails only its Adler-32
   checksum is still judged from the recovered prefix when the
   first read already produced output, so damage after that
@@ -50,13 +68,24 @@ All notable changes to razorpdf are documented here. The format follows
   still resolved fresh per stream (its cost stays under the
   walk's step budget), while direct inline Type-3 font
   `/Resources` in the pre-scan are deduped by canonical key.
-  The Type-3 glyph repoint now runs as a detached, materialising
+  In 0.4.11 the Type-3 glyph repoint ran as a detached, materialising
   walk through indirect `/Font` dictionaries and form-owned
-  `/Resources`: a font reached through `/Font 9 0 R` or inside a
-  kept form's own `/Resources` is repointed to the pruned clone
-  instead of keeping the unpruned original — and a removed
-  page's glyph scan — reachable, while fonts on kept pages
-  survive the repoint.
+  `/Resources`, repointing a font reached through `/Font 9 0 R` or
+  inside a kept form's own `/Resources` to a pruned clone — but
+  that walk could also strip glyphs from a kept page (when a
+  form sharing the font's `/Resources` did not parse), keep the
+  unpruned original reachable when its node budget ran out on
+  ordinary font tables, and miss a form sharing the font's
+  `/Resources`. From 0.4.12 the repoint runs in two passes over
+  one old-to-new map: pages and owners in a keep-all
+  (undecodable or unparseable) context are skipped, only
+  `/Font` and its font dictionaries are followed (unchanged
+  references stay indirect), scalars are not charged, and
+  budget exhaustion is a typed error rather than a silent miss
+  — so, outside keep-all contexts, such a font is repointed to
+  the pruned clone instead of keeping the unpruned original —
+  and a removed page's glyph scan — reachable, while fonts on
+  kept pages survive the repoint.
 - `merge`'s `/DR` canonical comparison now charges memo-hit key
   copies to the shared whole-merge byte budget (previously
   uncharged), and a digest match is re-verified pairwise by a
@@ -64,7 +93,7 @@ All notable changes to razorpdf are documented here. The format follows
   equal — the 16-byte coded-bytes digest is a filter, not proof
   of equality, and budget exhaustion during verification counts
   as not equal, so the safe rename branch is taken.
-- Documentation: the `[0.4.10]` and `[0.4.9]` CHANGELOG entries
+- Documentation: the `[0.4.10]`, `[0.4.9]` and `[0.4.8]` CHANGELOG entries
   and the README flatten limits are rescoped so the claims those
   releases shipped stay scoped to the shapes they actually
   covered, each `from 0.4.11` completion above carrying its
@@ -80,18 +109,28 @@ All notable changes to razorpdf are documented here. The format follows
   are now bounded in total steps, not just depth: a
   self-referencing Form XObject and a self-referencing `/Filter`
   array terminate against a shared step budget. The budget covers
-  every `Do` visit: a missing XObject name was charged only when
-  it was found in 0.4.10; from 0.4.11 every `Do` is charged before
-  its outcome is decided, the `/XObject` dictionary is resolved
+  every `Do` visit that reaches the XObject lookup: a missing
+  XObject name was not charged at all
+  in 0.4.10; from 0.4.11 every such `Do` is charged before
+  its outcome is decided (cycle back-edges, depth-cap exits and
+  memo hits return uncharged), the `/XObject` dictionary is resolved
   once per stream instead of cloned per `Do`, memoised forms are
-  checked before charging, and decoded bytes are charged as well
-  as steps. A cycle or an exhausted walk is `Unknown` (unprovable)
+  checked before charging, and decoded bytes from a successful
+  inflation are charged as well as steps (a failed or over-budget
+  inflation was not charged in 0.4.11; from 0.4.12 a failed byte
+  charge spends the remaining byte budget, undecodable and
+  over-budget forms are memoised as unknown, and a spent budget
+  stops `Do` expansion). A cycle or an exhausted walk is `Unknown` (unprovable)
   rather than showing: it is never judged empty and never blanked
   — on a valued text/dropdown field it is kept live and reported
-  in `unflattenable` with its appearance preserved, and on an
+  in `unflattenable` with its appearance preserved, unless
+  `/NeedAppearances` regeneration is safe for its value
+  (WinAnsi-representable, single-line), in which case the
+  appearance is regenerated and the field flattened, and on an
   unvalued widget it bakes as-is (in 0.4.10 it counted as showing,
-  so a valued field could bake-and-drop or blank under
-  `/NeedAppearances`). A nested form with no `/Resources` of its own
+  so a valued field could bake-and-drop; blanking in 0.4.10
+  applied only to empty or absent values). A nested form with
+  no `/Resources` of its own
   now inherits the enclosing stream's resources when the walk decides
   whether it shows a value. An empty `/Filter []` counts as no
   filter, so the raw
@@ -144,9 +183,17 @@ All notable changes to razorpdf are documented here. The format follows
   charge to the shared byte budget and a digest match re-verifies
   stream bytes pairwise from 0.4.11 — the digest is a filter, not
   proof of equality), so a large embedded
-  font shared by every input dedups under the whole-merge caps
-  instead of re-copying and re-charging its program per nesting
-  level per comparison. The canonical cycle marker now carries
+  font shared by every input dedups while the shared
+  whole-merge caps last — each distinct stream charged once
+  for its digest in 0.4.10 — instead of re-copying and
+  re-charging its program per nesting level per comparison
+  (the pairwise re-verification added in 0.4.11 charges each
+  distinct stream a second time, roughly halving how many
+  large-font inputs dedup before the caps refuse; from 0.4.12
+  stream bytes are borrowed instead of cloned for hashing and
+  verifying, and a reference pair already verified raw-equal
+  answers from a memo instead of being re-charged per
+  comparison). The canonical cycle marker now carries
   the ancestor distance (`<cycle:{distance}>`), so a
   cycle-to-self and a cycle-to-grandparent key differently.
 - `replace_text`'s `fraction` width is corrected to the Adobe
@@ -171,7 +218,7 @@ All notable changes to razorpdf are documented here. The format follows
   and the README flatten limits are rescoped to the shapes those
   releases actually shipped, with `(completed in 0.4.10)` /
   `from 0.4.10` pointers where the fixes above completed the
-  earlier claims, and `(completed in 0.4.11)` pointers where the
+  earlier claims, and `from 0.4.11` pointers where the
   0.4.11 fixes completed a 0.4.10 claim; what `[0.4.5]`–`[0.4.7]`
   shipped is unchanged in the telling.
 
@@ -206,9 +253,12 @@ All notable changes to razorpdf are documented here. The format follows
   as undecodable and bake as-is rather than being judged empty,
   while a zero-byte coded stream counts as empty (under
   `/NeedAppearances` with an empty value such an appearance was
-  still blanked in 0.4.9 when the failure was nested, a parse
-  failure, a cycle or an exhausted budget; blanking acts only on
-  a provably value-showing appearance from 0.4.11, so an
+  still blanked in 0.4.9 — top-level decode failures included:
+  the 0.4.9 boolean walk counted undecodable as showing and
+  blanking acted on that, with no step budget and no three-state
+  judgement; from 0.4.10 only a top-level decompression failure
+  was exempt from blanking, and blanking acts only on a
+  provably value-showing appearance from 0.4.11, so an
   undecodable appearance is never blanked from 0.4.11); a
   first-position Flate stream that inflates to usable output but
   fails only its Adler-32 checksum is judged from that output
