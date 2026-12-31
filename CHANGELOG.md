@@ -40,22 +40,26 @@ All notable changes to razorpdf are documented here. The format follows
   re-verified and re-charged on every comparison. A memo-hit
   key's length is charged before the clone in both key paths,
   so a hit against an exhausted budget clones nothing.
-- `flatten`'s shows-value walk no longer re-inflates a form on
-  every `Do`: a failed byte charge spends the remaining byte
-  budget, undecodable and over-budget forms are memoised as
-  unknown for the rest of the walk, every result including
-  unknown is memoised (replaying unknown is the safe direction:
-  it keeps widgets and never blanks or drops them), and once
+- `flatten`'s shows-value walk memoises keyed forms instead of
+  re-inflating them on every `Do`: a failed byte charge spends
+  the remaining byte budget, undecodable and over-budget keyed
+  forms are memoised as unknown for the rest of the walk, and a
+  completed keyed form's result — `unknown` included — is
+  memoised (replaying unknown is the safe direction: it keeps
+  widgets and never blanks or drops them). Forms inheriting
+  through a direct `/Resources` dict get no cache key and are
+  not memoised, but remain step/byte-budget bounded. Once
   either budget is spent the walk stops expanding `Do`s —
   text operators in already-decoded content can still prove a
   value-showing appearance. A top-level appearance stream with
   no `/Resources` of its own now finds a `/Resources` inherited
   from the `/Pages` tree by climbing `/Parent` (cycle-guarded,
   depth-capped at 32), instead of seeing only the page's own.
-  Widget-to-page lookup is linear: a caller-built page map is
-  built once per fill and the flatten loop's page id is passed
-  to the appearance helpers (the shown state is computed once),
-  instead of rescanning the page list per widget. Unchanged in
+  The page map is built once per fill (one `get_pages()` tree
+  walk) instead of re-walking the page tree per widget lookup,
+  and the flatten loop's page id is passed to the appearance
+  helpers (the shown state is computed once); `widget_page_in`
+  still scans the built map's values per widget. Unchanged in
   0.4.12: a first-position Flate stream that inflates to usable
   output but fails only its Adler-32 checksum is still judged
   from the recovered prefix when the first read already
