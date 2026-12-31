@@ -39,15 +39,25 @@
 //!   decoration alone is regenerated. An existing appearance is
 //!   baked as-is whatever the value's encoding — the WinAnsi gate
 //!   applies only to appearances this run generates, and only to
-//!   text/dropdown fields. Undecodable appearances (including
-//!   indirect `/Filter` streams and crafted inline images) are
-//!   treated as drawable and baked as-is, never judged from raw
-//!   coded bytes and never a panic. Signature fields carry no
+//!   text/dropdown fields. Appearances are judged in three states
+//!   — provably showing, provably empty, or UNKNOWN (undecodable
+//!   bytes, including indirect `/Filter` streams and crafted
+//!   inline images, an undecodable nested form, a cycle, or an
+//!   exhausted budget) — and unknown appearances are never judged
+//!   from raw coded bytes and never a panic. An unknown appearance
+//!   is never blanked and never regenerated over: blanking acts
+//!   only on a provably showing appearance. A valued
+//!   text/dropdown field whose appearance is unknown is kept as a
+//!   live widget and reported in [`FillFormReport::unflattenable`]
+//!   instead of being baked (its value cannot be proven shown);
+//!   every other widget bakes an unknown appearance as-is.
+//!   Signature fields carry no
 //!   display value and are detached like pushbuttons. A valued field whose appearance
 //!   still cannot be drawn (degenerate `/Rect`, no page, a state
 //!   no appearance can be synthesised for, a value with no
-//!   WinAnsiEncoding byte, an array/stream `/V`, or a password
-//!   field) is kept as a live widget
+//!   WinAnsiEncoding byte, an array/stream `/V`, an appearance
+//!   that cannot be judged for a valued text/dropdown field, or a
+//!   password field) is kept as a live widget
 //!   and reported in [`FillFormReport::unflattenable`] instead of
 //!   being silently discarded. Password fields (`/Ff` bit 14) are
 //!   always kept + reported on flatten rather than baked, so a
@@ -822,16 +832,47 @@ fn widget_rect(doc: &Document, widget_id: ObjectId) -> [f64; 4] {
         .unwrap_or([0.0, 0.0, 0.0, 0.0])
 }
 
-/// Page id containing `widget_id` (by scanning `/Annots`).
-fn widget_page(doc: &Document, widget_id: ObjectId) -> Option<ObjectId> {
-    for (_, page_id) in doc.get_pages() {
-        let page_no = doc
-            .get_pages()
-            .iter()
-            .find(|(_, id)| **id == page_id)
-            .map(|(no, _)| *no);
-        let _ = page_no;
-        let Ok(page) = doc.get_dictionary(page_id) else {
+// Seam (N12, 0.4.12): how many widget→page lookups this thread has
+// made. Each lookup is a page scan, so a flatten over N pages × M
+// widgets must stay O(N+M), not O(N·M). Thread-local so parallel
+// tests cannot pollute each other's counts.
+#[cfg(test)]
+thread_local! {
+    static WIDGET_PAGE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn note_widget_page_call() {
+    WIDGET_PAGE_CALLS.with(|calls| calls.set(calls.get() + 1));
+}
+
+#[cfg(test)]
+fn widget_page_calls() -> usize {
+    WIDGET_PAGE_CALLS.with(|calls| calls.get())
+}
+
+#[cfg(test)]
+fn reset_widget_page_calls() {
+    WIDGET_PAGE_CALLS.with(|calls| calls.set(0));
+}
+
+/// Page id containing `widget_id` (by scanning `/Annots` in the
+/// caller-supplied page map).
+///
+/// N12 (0.4.12): the map is built ONCE by the caller (`doc.get_pages()`
+/// walks the whole page tree) instead of once per lookup — and the
+/// pre-fix inner loop called `get_pages()` again for every page it
+/// passed, discarding the result, which made one lookup quadratic
+/// in page count.
+fn widget_page_in(
+    doc: &Document,
+    pages: &BTreeMap<u32, ObjectId>,
+    widget_id: ObjectId,
+) -> Option<ObjectId> {
+    #[cfg(test)]
+    note_widget_page_call();
+    for page_id in pages.values() {
+        let Ok(page) = doc.get_dictionary(*page_id) else {
             continue;
         };
         let Some(annots) = page.get(b"Annots").ok() else {
@@ -853,7 +894,7 @@ fn widget_page(doc: &Document, widget_id: ObjectId) -> Option<ObjectId> {
             .iter()
             .any(|item| item.as_reference().ok() == Some(widget_id))
         {
-            return Some(page_id);
+            return Some(*page_id);
         }
     }
     None
@@ -873,6 +914,7 @@ fn apply_value(
     group_exports: &[String],
     group_widget_count: usize,
     generated_appearances: &mut HashSet<ObjectId>,
+    pages: &BTreeMap<u32, ObjectId>,
 ) -> Result<(), EditError> {
     let invalid = |reason: String| EditError::InvalidFieldValue {
         field: info.name.clone(),
@@ -895,7 +937,7 @@ fn apply_value(
             let da = info.da.clone();
             for widget_id in &info.widgets {
                 let rect = widget_rect(doc, *widget_id);
-                let page_id = widget_page(doc, *widget_id);
+                let page_id = widget_page_in(doc, pages, *widget_id);
                 // N2/N7 (0.4.11): a whitespace-only fill has no
                 // display text — install an EMPTY appearance instead
                 // of drawing it through `winansi_bytes` (which maps
@@ -1218,6 +1260,11 @@ struct ShowsValueWalk {
     steps_left: usize,
     steps_used: usize,
     bytes_left: usize,
+    /// Seam (N5, 0.4.12): how many nested forms this walk actually
+    /// inflated via `stream_bytes_resolved`. Tests assert a repeated
+    /// undecodable/oversized form is inflated ONCE per walk, not
+    /// once per `Do`.
+    form_decodes: usize,
 }
 
 const MAX_SHOWS_VALUE_STEPS: usize = 256;
@@ -1231,6 +1278,7 @@ impl ShowsValueWalk {
             steps_left: MAX_SHOWS_VALUE_STEPS,
             steps_used: 0,
             bytes_left: MAX_SHOWS_VALUE_BYTES,
+            form_decodes: 0,
         }
     }
 
@@ -1246,15 +1294,29 @@ impl ShowsValueWalk {
     }
 
     /// Charge decoded content bytes against the shared byte budget.
-    /// Returns false when the charge would exceed it. Charging on
-    /// attempt (before recursing) bounds total inflation work even
-    /// when the same forms are drawn repeatedly without memo hits.
+    /// Returns false when the charge would exceed it — and SPENDS the
+    /// budget (`bytes_left := 0`) on that failure (N5, 0.4.12): before
+    /// this, a failed charge deducted nothing, so every later form in
+    /// the walk inflated again and again against a budget that never
+    /// moved. Charging on attempt (before recursing) plus memoised
+    /// Unknowns (see `xobject_shows_value`) bounds total inflation:
+    /// each distinct form inflates once, and no form inflates at all
+    /// once either budget is spent.
     fn charge_bytes(&mut self, n: usize) -> bool {
         if n > self.bytes_left {
+            self.bytes_left = 0;
             return false;
         }
         self.bytes_left -= n;
         true
+    }
+
+    /// Whether either shared budget is spent. Once spent, the walk
+    /// stops expanding `Do`s (no lookups, no inflation); purely
+    /// local text-showing operators in already-decoded content may
+    /// still prove `Shows` without spending anything.
+    fn budget_spent(&self) -> bool {
+        self.steps_left == 0 || self.bytes_left == 0
     }
 }
 
@@ -1275,10 +1337,15 @@ impl ShowsValueWalk {
 /// depend on the caller), `Some(resources_id)` for a form inheriting
 /// through an indirect resources object. A form inheriting through
 /// a DIRECT resources dictionary is not memoised (no stable
-/// identity); the step/byte budgets still bound it. Only `Shows`/
-/// `Empty` results are memoised — an `Unknown` may depend on the
-/// active set or a partly-spent budget and must not be replayed in
-/// another context. The memo is checked BEFORE any charge.
+/// identity); the step/byte budgets still bound it. `Unknown`
+/// results ARE memoised too (N5, 0.4.12): an undecodable or
+/// over-budget form replays as `Unknown` for the rest of the walk
+/// instead of being re-inflated on every `Do` (256 draws of one
+/// ~32 KB→32 MiB form cost ~16 GiB pre-fix). Replaying `Unknown`
+/// is the safe direction — it can only keep a widget, never blank
+/// or drop one — and a cycle result is not memoised only because
+/// the active-set check ahead of the charge makes it free anyway.
+/// The memo is checked BEFORE any charge.
 fn xobject_shows_value(
     doc: &Document,
     resources_obj: &Object,
@@ -1341,10 +1408,25 @@ fn xobject_shows_value(
         }
         return ShowsValue::Shows;
     }
-    let Ok(bytes) = stream_bytes_resolved(doc, inner) else {
-        return ShowsValue::Unknown; // undecodable nested form
+    walk.form_decodes += 1;
+    let bytes = match stream_bytes_resolved(doc, inner) {
+        Ok(bytes) => bytes,
+        Err(_) => {
+            // N5 (0.4.12): memoise the undecodable form so repeated
+            // draws replay Unknown instead of re-inflating it.
+            if let Some(key) = cache_key {
+                walk.done.insert(key, ShowsValue::Unknown);
+            }
+            return ShowsValue::Unknown; // undecodable nested form
+        }
     };
     if !walk.charge_bytes(bytes.len()) {
+        // N5 (0.4.12): memoise over-budget forms too — the failed
+        // charge has already spent the byte budget, and replaying
+        // this Unknown keeps later draws inflation-free.
+        if let Some(key) = cache_key {
+            walk.done.insert(key, ShowsValue::Unknown);
+        }
         return ShowsValue::Unknown; // byte budget exhausted
     }
     walk.active.insert(target_id);
@@ -1357,10 +1439,11 @@ fn xobject_shows_value(
         walk,
     );
     walk.active.remove(&target_id);
-    if result != ShowsValue::Unknown {
-        if let Some(key) = cache_key {
-            walk.done.insert(key, result);
-        }
+    if let Some(key) = cache_key {
+        // N5 (0.4.12): memoise every result, `Unknown` included —
+        // a form whose subtree hit an undecodable form or a spent
+        // budget must not be re-expanded on the next draw.
+        walk.done.insert(key, result);
     }
     result
 }
@@ -1464,6 +1547,14 @@ fn stream_has_value_painting_operator_depth(
         Ok(content) => {
             let mut saw_unknown = false;
             for op in &content.operations {
+                // N5 (0.4.12): once a budget is spent the walk stops
+                // expanding `Do`s — no lookup, no inflation. Local
+                // text-showing operators in this already-decoded
+                // stream cost no budget and may still prove Shows.
+                if walk.budget_spent() && op.operator == "Do" {
+                    saw_unknown = true;
+                    continue;
+                }
                 match operation_shows_value(
                     doc,
                     effective_resources,
@@ -1645,8 +1736,13 @@ fn first_flate_stream_is_usable(content: &[u8]) -> bool {
         // trailing checksum is wrong (single-read streams), so
         // retry as raw deflate — skipping the 2-byte zlib header
         // and ignoring the checksum, exactly lopdf's fallback —
-        // and accept only a clean, non-empty raw decode. A stream
-        // whose deflate data itself is damaged stays undecodable.
+        // accepting only a clean, non-empty raw decode there.
+        // Note the first branch above accepts whatever prefix was
+        // recovered before the error, even when the deflate data
+        // itself is damaged mid-stream, so the judgement then
+        // rests on that possibly-truncated prefix (base N8,
+        // disclosed unchanged in 0.4.11). Only a stream yielding
+        // no usable output at all is undecodable.
         Err(_) => {
             if !sink.is_empty() {
                 return (sink.len() as u64) <= MAX_VALIDATE_BYTES;
@@ -1667,7 +1763,10 @@ fn first_flate_stream_is_usable(content: &[u8]) -> bool {
 /// Decompressed bytes of a stream with indirect `/Filter`,
 /// `/DecodeParms` and `/DP` entries resolved first (N6, 0.4.8),
 /// under the lopdf panic guard (N1). `Err` means undecodable —
-/// callers treat that as drawable, never as empty.
+/// it must never be judged empty: the shows-value walk treats it
+/// as `Unknown` (never blanked; for a valued text/dropdown field
+/// the widget is kept + reported rather than baked), while the
+/// unvalued bake path treats it as drawable and bakes it as-is.
 fn stream_bytes_resolved(
     doc: &Document,
     stream: &lopdf::Stream,
@@ -1754,15 +1853,32 @@ fn appearance_stream_is_empty(doc: &Document, ap_id: ObjectId) -> bool {
     }
 }
 
-/// The page `/Resources` object of the page carrying `widget_id`
-/// (N12, 0.4.11): a top-level `/AP` with no `/Resources` of its own
-/// inherits the page's, exactly as renderers resolve it (see
-/// `flatten_widget`'s note that `/Resources` may stay absent).
-fn page_resources_object(doc: &Document, widget_id: ObjectId) -> Option<Object> {
-    let page_id = widget_page(doc, widget_id)?;
-    doc.get_dictionary(page_id)
-        .ok()
-        .and_then(|page| page.get(b"Resources").ok().cloned())
+/// The effective page `/Resources` for `page_id` (N12, 0.4.11;
+/// N10, 0.4.12): a top-level `/AP` with no `/Resources` of its own
+/// inherits the page's, exactly as renderers resolve it — and
+/// `/Resources` is an INHERITABLE page attribute, so when the page
+/// dict has none the walk climbs `/Parent` up the page tree
+/// (cycle-guarded, depth-capped) until one is found. Pre-0.4.12
+/// only the page's own entry was read: a `/Pages`-level resources
+/// dict was invisible, the page-level image was judged missing,
+/// and `/V` text replaced it (order-dependently, because baking
+/// an earlier widget materialised the inherited entry onto the
+/// page).
+fn page_resources_object(doc: &Document, page_id: ObjectId) -> Option<Object> {
+    const MAX_PARENT_DEPTH: usize = 32;
+    let mut current = page_id;
+    let mut seen: HashSet<ObjectId> = HashSet::new();
+    for _ in 0..MAX_PARENT_DEPTH {
+        if !seen.insert(current) {
+            return None; // /Parent cycle: unprovable, stop
+        }
+        let dict = doc.get_dictionary(current).ok()?;
+        if let Ok(resources) = dict.get(b"Resources") {
+            return Some(resources.clone());
+        }
+        current = dict.get(b"Parent").ok()?.as_reference().ok()?;
+    }
+    None
 }
 
 /// Whether an appearance stream SHOWS a value, in three states
@@ -1770,17 +1886,20 @@ fn page_resources_object(doc: &Document, widget_id: ObjectId) -> Option<Object> 
 /// showing `Do`, or an inline image — or `Unknown` when the bytes
 /// cannot be judged (undecodable stream, nested undecodable form,
 /// cycle, exhausted budget). The walk starts with the widget's
-/// PAGE resources as the enclosing resources (N12), so a top-level
+/// PAGE resources as the enclosing resources (N12; inherited from
+/// the `/Pages` tree when the page has none, N10), so a top-level
 /// `/AP` without `/Resources` resolves page-level XObjects.
+/// `page_id` is passed in by callers that already know it (N12,
+/// 0.4.12) — the walk itself never scans for the widget's page.
 fn appearance_stream_shows_value_state(
     doc: &Document,
     ap_id: ObjectId,
-    widget_id: Option<ObjectId>,
+    page_id: Option<ObjectId>,
 ) -> ShowsValue {
     match doc.get_object(ap_id) {
         Ok(Object::Stream(stream)) => match stream_bytes_resolved(doc, stream) {
             Ok(bytes) => {
-                let page_resources = widget_id.and_then(|w| page_resources_object(doc, w));
+                let page_resources = page_id.and_then(|p| page_resources_object(doc, p));
                 stream_shows_value_state(doc, &stream.dict, page_resources.as_ref(), &bytes)
             }
             Err(_) => ShowsValue::Unknown,
@@ -1798,9 +1917,9 @@ fn appearance_stream_shows_value_state(
 fn appearance_stream_shows_value(
     doc: &Document,
     ap_id: ObjectId,
-    widget_id: Option<ObjectId>,
+    page_id: Option<ObjectId>,
 ) -> bool {
-    appearance_stream_shows_value_state(doc, ap_id, widget_id) != ShowsValue::Empty
+    appearance_stream_shows_value_state(doc, ap_id, page_id) != ShowsValue::Empty
 }
 
 /// Whether a widget currently has an appearance [`flatten_widget`]
@@ -1809,7 +1928,12 @@ fn appearance_stream_shows_value(
 /// appearance must also SHOW the value (N3, 0.4.8) — decoration
 /// alone does not count; for every other widget any painting
 /// operator counts, as before.
-fn widget_appearance_is_drawable(doc: &Document, info: &FieldInfo, widget_id: ObjectId) -> bool {
+fn widget_appearance_is_drawable(
+    doc: &Document,
+    info: &FieldInfo,
+    widget_id: ObjectId,
+    page_id: Option<ObjectId>,
+) -> bool {
     let Some(ap_id) = widget_appearance_stream(doc, widget_id) else {
         return false;
     };
@@ -1825,7 +1949,7 @@ fn widget_appearance_is_drawable(doc: &Document, info: &FieldInfo, widget_id: Ob
         // cyclic, over-budget) is not drawable here — the flatten
         // loop keeps + reports the field instead of baking the
         // appearance and silently dropping the value.
-        appearance_stream_shows_value_state(doc, ap_id, Some(widget_id)) == ShowsValue::Shows
+        appearance_stream_shows_value_state(doc, ap_id, page_id) == ShowsValue::Shows
     } else {
         !appearance_stream_is_empty(doc, ap_id)
     }
@@ -1911,6 +2035,7 @@ fn need_appearances_regeneration_refused(
     doc: &Document,
     info: &FieldInfo,
     widget_id: ObjectId,
+    page_id: Option<ObjectId>,
 ) -> bool {
     if !acroform_need_appearances(doc)
         || !matches!(info.field_type, FieldType::Text | FieldType::Dropdown)
@@ -1920,7 +2045,7 @@ fn need_appearances_regeneration_refused(
         return false;
     }
     let shows_value = widget_appearance_stream(doc, widget_id)
-        .is_some_and(|ap_id| appearance_stream_shows_value(doc, ap_id, Some(widget_id)));
+        .is_some_and(|ap_id| appearance_stream_shows_value(doc, ap_id, page_id));
     if shows_value
         && field_is_multiline_or_comb(doc, info)
         && field_value(doc, info.field_id).is_some_and(|value| text_has_display_text(&value))
@@ -2039,7 +2164,12 @@ fn appearance_matrix(doc: &Document, dict: &Dictionary) -> [f64; 6] {
 /// Returns whether this call generated a new appearance (the
 /// flatten loop's WinAnsi gate applies only to generated
 /// appearances, N2 0.4.8).
-fn ensure_widget_appearance(doc: &mut Document, info: &FieldInfo, widget_id: ObjectId) -> bool {
+fn ensure_widget_appearance(
+    doc: &mut Document,
+    info: &FieldInfo,
+    widget_id: ObjectId,
+    page_id: Option<ObjectId>,
+) -> bool {
     if widget_is_hidden(doc, widget_id) {
         return false;
     }
@@ -2048,15 +2178,19 @@ fn ensure_widget_appearance(doc: &mut Document, info: &FieldInfo, widget_id: Obj
     }
     let force_regenerate = acroform_need_appearances(doc);
     let existing_appearance = widget_appearance_stream(doc, widget_id);
-    let shows_value = existing_appearance
-        .is_some_and(|ap_id| appearance_stream_shows_value(doc, ap_id, Some(widget_id)));
+    // N12 (0.4.12): compute the three-state judgement ONCE and
+    // derive both views from it. Pre-fix this ran the whole walk
+    // twice per widget (boolean view + provably-showing twin),
+    // each re-inflating the appearance and re-scanning for the
+    // widget's page.
+    let shown_state =
+        existing_appearance.map(|ap_id| appearance_stream_shows_value_state(doc, ap_id, page_id));
+    let shows_value = shown_state.is_some_and(|state| state != ShowsValue::Empty);
     // Provably-showing twin for the blanking sites below (N5,
     // 0.4.11; formerly the decodable-only twin of N9): an Unknown
     // appearance counts as showing above (usable as-is), but must
     // never be blanked — blanking acts ONLY on `Shows`.
-    let shows_value_proven = existing_appearance.is_some_and(|ap_id| {
-        appearance_stream_shows_value_state(doc, ap_id, Some(widget_id)) == ShowsValue::Shows
-    });
+    let shows_value_proven = shown_state == Some(ShowsValue::Shows);
     let generic_drawable =
         existing_appearance.is_some_and(|ap_id| !appearance_stream_is_empty(doc, ap_id));
     let is_text_like = matches!(info.field_type, FieldType::Text | FieldType::Dropdown);
@@ -2140,7 +2274,6 @@ fn ensure_widget_appearance(doc: &mut Document, info: &FieldInfo, widget_id: Obj
             }
             let display = value.replace(['\n', '\r'], " ");
             let rect = widget_rect(doc, widget_id);
-            let page_id = widget_page(doc, widget_id);
             let ap_id =
                 text_appearance(doc, page_id, widget_id, info.da.as_deref(), rect, &display);
             if let Ok(dict) = doc.get_dictionary_mut(widget_id) {
@@ -2586,7 +2719,9 @@ pub struct FillFormReport {
     /// Fully-qualified names of VALUED, visible fields that could
     /// not be flattened (no drawable appearance could be generated:
     /// empty `/AP` that regeneration cannot fix, degenerate `/Rect`,
-    /// or no page). Their widgets are KEPT as live
+    /// no page, or — for a valued text/dropdown field — an
+    /// appearance that cannot be judged: undecodable, cyclic, or
+    /// over budget). Their widgets are KEPT as live
     /// form fields in the output (with `/AcroForm` retained for them)
     /// instead of being silently dropped, and the names are reported
     /// here. Empty when nothing was kept or `flatten` was false.
@@ -2649,6 +2784,9 @@ pub fn fill_form_with_report(
     // to those even though `ensure_widget_appearance` then sees a
     // value-showing appearance and generates nothing itself.
     let mut fill_generated_appearances: HashSet<ObjectId> = HashSet::new();
+    // N12 (0.4.12): build the page map ONCE for the whole fill +
+    // flatten instead of re-walking the page tree per widget.
+    let pages = doc.get_pages();
     for (name, value) in values {
         if let Some(infos) = by_name.get(name.as_str()) {
             // Whole-group exports/widget count (N10), read before any
@@ -2672,6 +2810,7 @@ pub fn fill_form_with_report(
                     &group_exports,
                     group_widget_count,
                     &mut fill_generated_appearances,
+                    &pages,
                 )?;
             }
         }
@@ -2699,7 +2838,7 @@ pub fn fill_form_with_report(
                 continue;
             }
             for widget_id in &info.widgets {
-                match widget_page(&doc, *widget_id) {
+                match widget_page_in(&doc, &pages, *widget_id) {
                     Some(page_id) => widgets.push((*widget_id, page_id, idx)),
                     None => {
                         if widget_is_hidden(&doc, *widget_id) {
@@ -2739,8 +2878,9 @@ pub fn fill_form_with_report(
             // the appearance (N2, 0.4.8): only generated appearances
             // pass through `winansi_bytes`, so only they are subject
             // to the WinAnsi gate below.
-            let generated_appearance = ensure_widget_appearance(&mut doc, info, widget_id)
-                || fill_generated_appearances.contains(&widget_id);
+            let generated_appearance =
+                ensure_widget_appearance(&mut doc, info, widget_id, Some(page_id))
+                    || fill_generated_appearances.contains(&widget_id);
             if widget_is_hidden(&doc, widget_id) {
                 // N15 (0.4.9): a hidden signature widget is detached
                 // silently — never listed in `hidden_skipped`.
@@ -2750,7 +2890,7 @@ pub fn fill_form_with_report(
                 detach_widget_from_page(&mut doc, widget_id, page_id);
                 continue;
             }
-            if valued && !widget_appearance_is_drawable(&doc, info, widget_id) {
+            if valued && !widget_appearance_is_drawable(&doc, info, widget_id, Some(page_id)) {
                 // Nothing drawable to bake (degenerate rect, or an
                 // empty appearance regeneration cannot fix): keep the
                 // widget attached and report the field.
@@ -2772,7 +2912,8 @@ pub fn fill_form_with_report(
                 }
                 continue;
             }
-            if valued && need_appearances_regeneration_refused(&doc, info, widget_id) {
+            if valued && need_appearances_regeneration_refused(&doc, info, widget_id, Some(page_id))
+            {
                 // N2 (0.4.9): under /NeedAppearances a valued field
                 // whose regeneration was refused (non-WinAnsi scalar,
                 // or a non-scalar /V) must be kept + reported — its
@@ -7988,5 +8129,297 @@ mod tests {
             walk.bytes_left, bytes_after_first,
             "N5-0411 seam(b): memo hit must not re-charge bytes"
         );
+    }
+
+    #[test]
+    fn n5_0412_repeated_undecodable_form_inflates_once() {
+        // N5 (0.4.12): an undecodable nested form drawn 256 times
+        // must be inflated ONCE per walk (memoised Unknown), not
+        // once per Do. Seam: `form_decodes` counts actual
+        // `stream_bytes_resolved` calls — no wall-clock. Pre-fix
+        // every Do re-inflates: form_decodes == 256.
+        let mut doc = Document::with_version("1.7");
+        let mut big_dict = Dictionary::new();
+        big_dict.set("Resources", Object::Dictionary(Dictionary::new()));
+        big_dict.set("Filter", Object::Name(b"FlateDecode".to_vec()));
+        let big_id = doc.add_object(Object::Stream(lopdf::Stream::new(
+            big_dict,
+            b"this is not a zlib stream at all, not even close".to_vec(),
+        )));
+        let mut xobjects = Dictionary::new();
+        xobjects.set("Big99", Object::Reference(big_id));
+        let mut resources = Dictionary::new();
+        resources.set("XObject", Object::Dictionary(xobjects));
+        let mut ap_dict = Dictionary::new();
+        ap_dict.set("Resources", Object::Dictionary(resources));
+
+        let ap_bytes = "/Big99 Do\n".repeat(256).into_bytes();
+        let mut walk = ShowsValueWalk::new();
+        let state =
+            stream_has_value_painting_operator_depth(&doc, &ap_dict, None, &ap_bytes, 0, &mut walk);
+        assert_eq!(
+            state,
+            ShowsValue::Unknown,
+            "N5-0412: undecodable form is Unknown"
+        );
+        assert_eq!(
+            walk.form_decodes, 1,
+            "N5-0412: undecodable form must inflate once per walk, inflated {}",
+            walk.form_decodes
+        );
+        assert_eq!(
+            walk.steps_used, 1,
+            "N5-0412: memoised Unknown draws must be free, steps_used {}",
+            walk.steps_used
+        );
+    }
+
+    #[test]
+    fn n5_0412_oversized_form_repeated_inflates_once() {
+        // N5 (0.4.12): a form decoding to >32 MiB (over the walk's
+        // whole byte budget) drawn repeatedly must also inflate
+        // once per walk. The coded stream is ~33 KB of Flate;
+        // validation inflates up to 32 MiB+1 per attempt pre-fix.
+        let mut doc = Document::with_version("1.7");
+        let mut big_dict = Dictionary::new();
+        big_dict.set("Resources", Object::Dictionary(Dictionary::new()));
+        let big_id = crate::add_stream_object(&mut doc, big_dict, vec![b' '; 33 * 1024 * 1024]);
+        let mut xobjects = Dictionary::new();
+        xobjects.set("Big99", Object::Reference(big_id));
+        let mut resources = Dictionary::new();
+        resources.set("XObject", Object::Dictionary(xobjects));
+        let mut ap_dict = Dictionary::new();
+        ap_dict.set("Resources", Object::Dictionary(resources));
+
+        let ap_bytes = "/Big99 Do\n".repeat(4).into_bytes();
+        let mut walk = ShowsValueWalk::new();
+        let state =
+            stream_has_value_painting_operator_depth(&doc, &ap_dict, None, &ap_bytes, 0, &mut walk);
+        assert_eq!(
+            state,
+            ShowsValue::Unknown,
+            "N5-0412: oversized form is Unknown"
+        );
+        assert_eq!(
+            walk.form_decodes, 1,
+            "N5-0412: oversized form must inflate once per walk, inflated {}",
+            walk.form_decodes
+        );
+    }
+
+    #[test]
+    fn n5_0412_byte_budget_exhaustion_stops_inflation() {
+        // N5 (0.4.12): a failed byte charge must SPEND the budget
+        // (bytes_left := 0) and stop further inflation in the walk.
+        // Pre-fix the charge deducts nothing, so the second form
+        // inflates too (form_decodes == 2) and bytes_left stays 8.
+        let mut doc = Document::with_version("1.7");
+        let mut xobjects = Dictionary::new();
+        for name in ["F199", "F298"] {
+            let mut form_dict = Dictionary::new();
+            form_dict.set("Resources", Object::Dictionary(Dictionary::new()));
+            let form_id =
+                crate::add_stream_object(&mut doc, form_dict, b"q 0 0 4 4 re f Q\n".to_vec());
+            xobjects.set(name, Object::Reference(form_id));
+        }
+        let mut resources = Dictionary::new();
+        resources.set("XObject", Object::Dictionary(xobjects));
+        let mut ap_dict = Dictionary::new();
+        ap_dict.set("Resources", Object::Dictionary(resources));
+
+        let mut walk = ShowsValueWalk::new();
+        walk.bytes_left = 8; // less than one decoded form (17 bytes)
+        let ap_bytes = b"/F199 Do /F298 Do\n".to_vec();
+        let state =
+            stream_has_value_painting_operator_depth(&doc, &ap_dict, None, &ap_bytes, 0, &mut walk);
+        assert_eq!(
+            state,
+            ShowsValue::Unknown,
+            "N5-0412: byte exhaustion is Unknown"
+        );
+        assert_eq!(
+            walk.bytes_left, 0,
+            "N5-0412: failed charge must set bytes_left to 0, left {}",
+            walk.bytes_left
+        );
+        assert_eq!(
+            walk.form_decodes, 1,
+            "N5-0412: walk must stop inflating once the byte budget is spent, decoded {}",
+            walk.form_decodes
+        );
+    }
+
+    #[test]
+    fn n10_0412_pages_inherited_resources_count_as_showing() {
+        // N10 (0.4.12): same shape as n12_0411, but the /Resources
+        // live ONLY on the /Pages node (inherited page attribute),
+        // not on the page. Renderers resolve the AP's page-level
+        // image through inheritance, so it shows its value and
+        // must bake as-is instead of being replaced by /V text.
+        let mut doc = Document::with_version("1.7");
+        let content_id = crate::add_stream_object(
+            &mut doc,
+            Dictionary::new(),
+            b"BT /F1 11 Tf 72 700 Td (PageHead) Tj ET\n".to_vec(),
+        );
+        let ap_id = crate::add_stream_object(&mut doc, Dictionary::new(), b"/Img99 Do\n".to_vec());
+        let mut ap = Dictionary::new();
+        ap.set("N", Object::Reference(ap_id));
+        let widget_id = merged_widget(
+            &mut doc,
+            "Tx",
+            "PagesRes",
+            Object::string_literal("OtherVal99"),
+            (72.0, 620.0, 300.0, 640.0),
+            &[
+                ("AP", Object::Dictionary(ap)),
+                ("DA", Object::string_literal("/Helv 12 Tf 0 g")),
+            ],
+        );
+        let src = finish_doc(
+            &mut doc,
+            "n10pages0412",
+            vec![widget_id],
+            vec![widget_id],
+            content_id,
+            None,
+        );
+        // Put the Img99 XObject on the /Pages node only; the page
+        // itself gets NO /Resources entry.
+        {
+            let mut doc = Document::load(&src).expect("reload for pages resources");
+            let (_, page_id) = doc.get_pages().into_iter().next().expect("one page");
+            let pages_id = doc
+                .get_dictionary(page_id)
+                .expect("page dict")
+                .get(b"Parent")
+                .expect("page parent")
+                .as_reference()
+                .expect("parent ref");
+            let fresh_img = crate::add_stream_object(
+                &mut doc,
+                Dictionary::new(),
+                b"BT /Helv 12 Tf 4 6 Td (Page99) Tj ET\n".to_vec(),
+            );
+            let mut xobjects = Dictionary::new();
+            xobjects.set("Img99", Object::Reference(fresh_img));
+            let mut resources = Dictionary::new();
+            resources.set("XObject", Object::Dictionary(xobjects));
+            if let Ok(pages) = doc.get_dictionary_mut(pages_id) {
+                pages.set("Resources", Object::Dictionary(resources));
+            }
+            doc.save(&src).expect("save pages resources");
+        }
+        let out = temp_path("n10pages0412-out");
+        let report = fill_form_with_report(&src, &out, &BTreeMap::new(), true)
+            .expect("flatten pages-res AP");
+        assert!(report.unflattenable.is_empty(), "N10-0412: {report:?}");
+        let all = all_stream_text(&out);
+        assert!(
+            !all.contains("(OtherVal99)"),
+            "N10-0412: /Pages-inherited image counts as showing; /V must not replace it: {all}"
+        );
+        assert!(
+            all.contains("Page99"),
+            "N10-0412: inherited page-level form must survive: {all}"
+        );
+        let _ = std::fs::remove_file(&src);
+        let _ = std::fs::remove_file(&out);
+    }
+
+    #[test]
+    fn n12_0412_flatten_page_lookups_are_linear() {
+        // N12 (0.4.12): flattening N pages x M widgets must not
+        // re-scan the page tree per widget repeatedly. Seam:
+        // `widget_page_calls` counts widget->page lookups on this
+        // thread; with 12 pages x 1 widget the pre-fix code makes
+        // several lookups per widget (collect + 2-3 shows-value
+        // walks + drawable), i.e. > M. Post-fix the flatten loop
+        // passes its page id down: <= M lookups total.
+        const PAGES: usize = 12;
+        let mut doc = Document::with_version("1.7");
+        let content_id = crate::add_stream_object(
+            &mut doc,
+            Dictionary::new(),
+            b"BT /F1 11 Tf 72 700 Td (PageHead) Tj ET\n".to_vec(),
+        );
+        let mut pages = Dictionary::new();
+        pages.set("Type", Object::Name(b"Pages".to_vec()));
+        pages.set("Count", Object::Integer(PAGES as i64));
+        let pages_id = doc.add_object(Object::Dictionary(pages));
+        let mut kids: Vec<Object> = Vec::new();
+        let mut fields: Vec<ObjectId> = Vec::new();
+        for i in 0..PAGES {
+            let ap_id = crate::add_stream_object(
+                &mut doc,
+                Dictionary::new(),
+                format!("BT /Helv 12 Tf 4 6 Td (Val{i}) Tj ET\n").into_bytes(),
+            );
+            let mut ap = Dictionary::new();
+            ap.set("N", Object::Reference(ap_id));
+            let widget_id = merged_widget(
+                &mut doc,
+                "Tx",
+                &format!("Field{i}"),
+                Object::string_literal(format!("Val{i}").as_str()),
+                (72.0, 620.0, 300.0, 640.0),
+                &[
+                    ("AP", Object::Dictionary(ap)),
+                    ("DA", Object::string_literal("/Helv 12 Tf 0 g")),
+                ],
+            );
+            fields.push(widget_id);
+            let mut page = Dictionary::new();
+            page.set("Type", Object::Name(b"Page".to_vec()));
+            page.set("Parent", Object::Reference(pages_id));
+            page.set(
+                "MediaBox",
+                Object::Array(vec![
+                    Object::Integer(0),
+                    Object::Integer(0),
+                    Object::Integer(612),
+                    Object::Integer(792),
+                ]),
+            );
+            page.set("Contents", Object::Reference(content_id));
+            page.set("Annots", Object::Array(vec![Object::Reference(widget_id)]));
+            let page_id = doc.add_object(Object::Dictionary(page));
+            kids.push(Object::Reference(page_id));
+        }
+        if let Ok(Object::Dictionary(pages_dict)) = doc.get_object_mut(pages_id) {
+            pages_dict.set("Kids", Object::Array(kids));
+        }
+        let mut acro = Dictionary::new();
+        acro.set(
+            "Fields",
+            Object::Array(
+                fields
+                    .iter()
+                    .map(|id| Object::Reference(*id))
+                    .collect::<Vec<_>>(),
+            ),
+        );
+        let mut catalog = Dictionary::new();
+        catalog.set("Type", Object::Name(b"Catalog".to_vec()));
+        catalog.set("Pages", Object::Reference(pages_id));
+        catalog.set("AcroForm", Object::Dictionary(acro));
+        let catalog_id = doc.add_object(Object::Dictionary(catalog));
+        doc.trailer.set("Root", Object::Reference(catalog_id));
+        let src = temp_path("n12linear0412");
+        doc.save(&src).expect("write multi-page fixture");
+
+        reset_widget_page_calls();
+        let out = temp_path("n12linear0412-out");
+        let report =
+            fill_form_with_report(&src, &out, &BTreeMap::new(), true).expect("flatten multi-page");
+        let lookups = widget_page_calls();
+        assert!(report.unflattenable.is_empty(), "N12-0412: {report:?}");
+        assert!(
+            lookups <= PAGES,
+            "N12-0412: page lookups must be O(widgets): {lookups} lookups for {PAGES} widgets \
+             (pre-fix re-scans 2-4x per widget on top of the collect pass)"
+        );
+        let _ = std::fs::remove_file(&src);
+        let _ = std::fs::remove_file(&out);
     }
 }
