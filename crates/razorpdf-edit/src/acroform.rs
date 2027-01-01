@@ -44,13 +44,19 @@
 //!   bytes, including indirect `/Filter` streams and crafted
 //!   inline images, an undecodable nested form, a cycle, or an
 //!   exhausted budget) — and unknown appearances are never judged
-//!   from raw coded bytes and never a panic. An unknown appearance
-//!   is never blanked and never regenerated over: blanking acts
-//!   only on a provably showing appearance. A valued
-//!   text/dropdown field whose appearance is unknown is kept as a
-//!   live widget and reported in [`FillFormReport::unflattenable`]
-//!   instead of being baked (its value cannot be proven shown);
-//!   every other widget bakes an unknown appearance as-is.
+//!   bytes and never a panic. An unknown appearance is never
+//!   BLANKED: blanking acts only on a provably showing
+//!   appearance. It can still be REGENERATED over, but only
+//!   under `/NeedAppearances` and only from a safe single-line
+//!   WinAnsi scalar value — multiline/comb-flagged fields
+//!   (whose showing or unknown appearance is kept instead),
+//!   non-WinAnsi values, and non-scalar `/V` are never
+//!   regenerated over. A valued text/dropdown field whose
+//!   appearance is unknown and was not so regenerated is kept
+//!   as a live widget and reported in
+//!   [`FillFormReport::unflattenable`] instead of being baked
+//!   (its value cannot be proven shown); every other widget
+//!   bakes an unknown appearance as-is.
 //!   Signature fields carry no
 //!   display value and are detached like pushbuttons. A valued field whose appearance
 //!   still cannot be drawn (degenerate `/Rect`, no page, a state
@@ -1244,19 +1250,31 @@ enum ShowsValue {
 }
 
 /// Shared state for one "shows a value" walk (N2/N14, 0.4.10; N3/
-/// N5/N6, 0.4.11): a STEP budget charged on every XObject visit that
-/// is not a memo hit (a missing name is charged before its outcome
-/// is decided — a million `/Missing Do` ops cannot bypass it), a
-/// DECODED-BYTES budget charged on every form inflation, the set of
-/// forms currently being expanded (a `Do` back into an ancestor is
-/// a cycle => Unknown), and memoised results keyed by (form id,
-/// resources context). The memo is consulted BEFORE charging, so
-/// drawing one memoised tile 300 times costs one step, not 300 —
-/// the pre-0.4.11 charge-first order exhausted the budget on
-/// repeated tiles and silently lost the value (N6).
+/// N5/N6, 0.4.11; N3/N8, 0.4.13): a STEP budget charged on every
+/// XObject visit that is not a memo hit (a missing name is charged
+/// before its outcome is decided — a million `/Missing Do` ops
+/// cannot bypass it), a DECODED-BYTES budget charged on every form
+/// inflation — and on every decode REJECTION, at the budget cap
+/// (N3, 0.4.13: a rejected form never reached the charge before,
+/// so 256 distinct oversized forms inflated against a budget that
+/// never moved) — the set of forms currently being expanded (a
+/// `Do` back into an ancestor is a cycle => Unknown), memoised
+/// results keyed by (form id, resources context), the set of form
+/// ids whose DECODE failed (memoised by form id alone, N3: a
+/// decode failure does not depend on the caller's resources, so
+/// even a direct-inherited form with no (form, resources) key
+/// inflates once per walk), and a count of depth-cap hits (N8: a
+/// result whose subtree hit the depth cap is NOT memoised, so a
+/// shallow draw of the same form later in the walk can still
+/// prove it). The memo is consulted BEFORE the depth cap and
+/// BEFORE the spent-budget test, so drawing one memoised tile 300
+/// times — or after the last step is spent — costs one step, not
+/// 300, and replays its proven result (N6, N8).
 struct ShowsValueWalk {
     active: HashSet<ObjectId>,
     done: HashMap<(ObjectId, Option<ObjectId>), ShowsValue>,
+    decode_failures: HashSet<ObjectId>,
+    depth_cap_hits: usize,
     steps_left: usize,
     steps_used: usize,
     bytes_left: usize,
@@ -1275,6 +1293,8 @@ impl ShowsValueWalk {
         Self {
             active: HashSet::new(),
             done: HashMap::new(),
+            decode_failures: HashSet::new(),
+            depth_cap_hits: 0,
             steps_left: MAX_SHOWS_VALUE_STEPS,
             steps_used: 0,
             bytes_left: MAX_SHOWS_VALUE_BYTES,
@@ -1336,16 +1356,30 @@ impl ShowsValueWalk {
 /// context for a form with its OWN `/Resources` (its result cannot
 /// depend on the caller), `Some(resources_id)` for a form inheriting
 /// through an indirect resources object. A form inheriting through
-/// a DIRECT resources dictionary is not memoised (no stable
-/// identity); the step/byte budgets still bound it. `Unknown`
-/// results ARE memoised too (N5, 0.4.12): an undecodable or
-/// over-budget form replays as `Unknown` for the rest of the walk
-/// instead of being re-inflated on every `Do` (256 draws of one
-/// ~32 KB→32 MiB form cost ~16 GiB pre-fix). Replaying `Unknown`
-/// is the safe direction — it can only keep a widget, never blank
-/// or drop one — and a cycle result is not memoised only because
-/// the active-set check ahead of the charge makes it free anyway.
-/// The memo is checked BEFORE any charge.
+/// a DIRECT resources dictionary has no (form, resources) key and
+/// its successful result is not memoised (no stable identity) —
+/// but the step/byte budgets still bound it, and a DECODE FAILURE
+/// is memoised by form id alone (N3, 0.4.13): whether a stream
+/// inflates does not depend on the caller's resources, so a
+/// direct-inherited rejected form (e.g. ~33 KB of Flate decoding
+/// past the 32 MiB cap, drawn 256 times ≈ 8 GiB per walk pre-fix)
+/// inflates once. The rejection also CHARGES the byte cap (N3):
+/// validation inflates up to the cap before rejecting, and the
+/// pre-fix code returned before `charge_bytes`, so 256 DISTINCT
+/// rejected forms each inflated against a budget that never
+/// moved. `Unknown` results ARE memoised too (N5, 0.4.12): an
+/// undecodable or over-budget form replays as `Unknown` for the
+/// rest of the walk instead of being re-inflated on every `Do`.
+/// Replaying `Unknown` is the safe direction — it can only keep a
+/// widget, never blank or drop one — with ONE exception (N8,
+/// 0.4.13): a result whose subtree hit the DEPTH CAP is not
+/// memoised, because the same form drawn shallowly later in the
+/// walk may be provable there (a depth-capped `Unknown` replayed
+/// from the memo hid a text-showing form). A cycle result is not
+/// memoised only because the active-set check ahead of the charge
+/// makes it free anyway. The memo is checked BEFORE the depth
+/// cap, before the spent-budget test, and before any charge, so a
+/// proven result replays even at depth or after the last step.
 fn xobject_shows_value(
     doc: &Document,
     resources_obj: &Object,
@@ -1354,9 +1388,6 @@ fn xobject_shows_value(
     depth: usize,
     walk: &mut ShowsValueWalk,
 ) -> ShowsValue {
-    if depth > 16 {
-        return ShowsValue::Unknown;
-    }
     // N3: every Do visit is charged — including a missing name —
     // before its outcome is decided. The lookup itself is a borrowed
     // hash get on the once-resolved dict, so charging after the
@@ -1374,6 +1405,13 @@ fn xobject_shows_value(
     let Ok(target_id) = target.as_reference() else {
         return charged_empty(walk);
     };
+    // N3 (0.4.13): a form whose decode already failed in this walk
+    // replays Unknown by form id alone — free, and independent of
+    // the caller's resources and of depth. This is the only memo
+    // a direct-inherited form (no stable resources identity) gets.
+    if walk.decode_failures.contains(&target_id) {
+        return ShowsValue::Unknown;
+    }
     let Ok(Object::Stream(inner)) = doc.get_object(target_id) else {
         return charged_empty(walk);
     };
@@ -1396,6 +1434,18 @@ fn xobject_shows_value(
             return *cached;
         }
     }
+    // N8 (0.4.13): the depth cap and the spent-budget test come
+    // AFTER the memo (above), so a result proven shallowly still
+    // replays here. A depth-cap hit is counted, never memoised by
+    // the caller frames below, so this form can still be proven
+    // by a shallower draw later in the walk.
+    if depth > 16 {
+        walk.depth_cap_hits += 1;
+        return ShowsValue::Unknown;
+    }
+    if walk.budget_spent() {
+        return ShowsValue::Unknown; // budget spent: no lookup-inflation charged
+    }
     if walk.active.contains(&target_id) {
         return ShowsValue::Unknown; // cycle: unprovable
     }
@@ -1412,8 +1462,15 @@ fn xobject_shows_value(
     let bytes = match stream_bytes_resolved(doc, inner) {
         Ok(bytes) => bytes,
         Err(_) => {
-            // N5 (0.4.12): memoise the undecodable form so repeated
-            // draws replay Unknown instead of re-inflating it.
+            // N5 (0.4.12) + N3 (0.4.13): memoise the undecodable
+            // form by form id alone (resources-independent, so
+            // direct-inherited forms are covered too) AND charge
+            // the byte cap for the inflation validation already
+            // did before rejecting — pre-fix the rejection returned
+            // before `charge_bytes`, so the byte budget never moved
+            // and every distinct rejected form inflated again.
+            walk.decode_failures.insert(target_id);
+            walk.charge_bytes(MAX_SHOWS_VALUE_BYTES);
             if let Some(key) = cache_key {
                 walk.done.insert(key, ShowsValue::Unknown);
             }
@@ -1430,6 +1487,7 @@ fn xobject_shows_value(
         return ShowsValue::Unknown; // byte budget exhausted
     }
     walk.active.insert(target_id);
+    let depth_cap_hits_before = walk.depth_cap_hits;
     let result = stream_has_value_painting_operator_depth(
         doc,
         &inner.dict,
@@ -1442,8 +1500,13 @@ fn xobject_shows_value(
     if let Some(key) = cache_key {
         // N5 (0.4.12): memoise every result, `Unknown` included —
         // a form whose subtree hit an undecodable form or a spent
-        // budget must not be re-expanded on the next draw.
-        walk.done.insert(key, result);
+        // budget must not be re-expanded on the next draw. N8
+        // (0.4.13) exception: a subtree that hit the DEPTH CAP is
+        // not memoised — its Unknown is an artefact of this draw's
+        // depth, and a shallower draw may prove the form.
+        if walk.depth_cap_hits == depth_cap_hits_before {
+            walk.done.insert(key, result);
+        }
     }
     result
 }
@@ -1547,14 +1610,14 @@ fn stream_has_value_painting_operator_depth(
         Ok(content) => {
             let mut saw_unknown = false;
             for op in &content.operations {
-                // N5 (0.4.12): once a budget is spent the walk stops
-                // expanding `Do`s — no lookup, no inflation. Local
+                // N5 (0.4.12) + N8 (0.4.13): a spent budget stops
+                // `Do` EXPANSION, but the test lives in
+                // `xobject_shows_value` AFTER its memo check — a
+                // memoised result still replays (free) when the
+                // budget is spent, and an unmemoised form returns
+                // Unknown there without inflating. Local
                 // text-showing operators in this already-decoded
                 // stream cost no budget and may still prove Shows.
-                if walk.budget_spent() && op.operator == "Do" {
-                    saw_unknown = true;
-                    continue;
-                }
                 match operation_shows_value(
                     doc,
                     effective_resources,
@@ -1641,10 +1704,15 @@ fn resolve_filter_entry(doc: &Document, obj: &Object) -> Object {
 /// `lib.rs`'s `apply_predictor_limited`): checked arithmetic on
 /// `colors * bits / 8 * columns`; a row larger than the stream's
 /// coded bytes (or overflowing) is rejected BEFORE lopdf sizes row
-/// buffers from `/Columns`. Rejection is conservative: callers treat
-/// the stream as undecodable (= drawable, baked as-is), never drop
-/// it — so a highly compressible legitimate predictor stream at
-/// worst bakes its original Form XObject unchanged.
+/// buffers from `/Columns`. Rejection is conservative: the
+/// stream counts as undecodable — three-state `Unknown` in the
+/// shows-value walk, never judged from its raw coded bytes and
+/// never dropped. A valued text/dropdown field is then kept +
+/// reported rather than baked; only the unvalued bake path
+/// treats an undecodable appearance as drawable and bakes it
+/// as-is (N9, 0.4.13). So a highly compressible legitimate
+/// predictor stream at worst keeps its widget (valued) or bakes
+/// its original Form XObject unchanged (unvalued).
 fn predictor_row_invalid(params: &Dictionary, data_len: usize) -> bool {
     let predictor = params
         .get(b"Predictor")
@@ -8325,6 +8393,255 @@ mod tests {
         );
         let _ = std::fs::remove_file(&src);
         let _ = std::fs::remove_file(&out);
+    }
+
+    #[test]
+    fn n3_0413_direct_inherited_rejected_form_inflates_once() {
+        // N3 (0.4.13, base N5 residual): a form with NO /Resources
+        // drawn from an appearance with a DIRECT /Resources has no
+        // (form, resources) cache key, so the 0.4.12 memo never
+        // applies; and its decode rejection returned before
+        // `charge_bytes`, so the byte budget never moved. A garbage-
+        // Flate form exercises the same Err-before-charge branch as
+        // an oversized form, at ~50 coded bytes instead of 33 MiB,
+        // so the red run stays small. Seam: `form_decodes` must be
+        // 1 (decode failures memoised by form id alone) and the
+        // rejection must have charged the byte cap. Pre-fix:
+        // form_decodes == 256, steps_used == 256, bytes untouched.
+        let mut doc = Document::with_version("1.7");
+        let mut big_dict = Dictionary::new();
+        // Deliberately NO /Resources on the form itself.
+        big_dict.set("Filter", Object::Name(b"FlateDecode".to_vec()));
+        let big_id = doc.add_object(Object::Stream(lopdf::Stream::new(
+            big_dict,
+            b"this is not a zlib stream at all, not even close".to_vec(),
+        )));
+        let mut xobjects = Dictionary::new();
+        xobjects.set("Big99", Object::Reference(big_id));
+        let mut resources = Dictionary::new();
+        resources.set("XObject", Object::Dictionary(xobjects));
+        let mut ap_dict = Dictionary::new();
+        // DIRECT /Resources on the appearance: no stable id, so the
+        // pre-fix cache_key is None for this form.
+        ap_dict.set("Resources", Object::Dictionary(resources));
+
+        let ap_bytes = "/Big99 Do\n".repeat(256).into_bytes();
+        let mut walk = ShowsValueWalk::new();
+        let state =
+            stream_has_value_painting_operator_depth(&doc, &ap_dict, None, &ap_bytes, 0, &mut walk);
+        assert_eq!(
+            state,
+            ShowsValue::Unknown,
+            "N3-0413: rejected form is Unknown"
+        );
+        assert_eq!(
+            walk.form_decodes, 1,
+            "N3-0413: direct-inherited rejected form must inflate once per walk, inflated {}",
+            walk.form_decodes
+        );
+        assert_eq!(
+            walk.steps_used, 1,
+            "N3-0413: memoised decode-failure draws must be free, steps_used {}",
+            walk.steps_used
+        );
+        assert_eq!(
+            walk.bytes_left, 0,
+            "N3-0413: rejection must charge the byte cap, bytes_left {}",
+            walk.bytes_left
+        );
+    }
+
+    #[test]
+    fn n3_0413_distinct_rejected_forms_spend_byte_budget() {
+        // N3 (0.4.13), second shape: 256 DISTINCT rejected forms,
+        // each with its own /Resources (so memoisation by form id
+        // cannot help). Pre-fix every rejection returned before
+        // `charge_bytes`, so each form inflated and the byte
+        // budget never moved (form_decodes == 256, bytes_left ==
+        // MAX). Charging the cap on the rejection path spends the
+        // budget on the first form; the spent-budget check then
+        // stops all further inflation (form_decodes == 1).
+        let mut doc = Document::with_version("1.7");
+        let mut xobjects = Dictionary::new();
+        let mut ap_bytes = Vec::new();
+        for i in 0..256 {
+            let mut form_dict = Dictionary::new();
+            form_dict.set("Resources", Object::Dictionary(Dictionary::new()));
+            form_dict.set("Filter", Object::Name(b"FlateDecode".to_vec()));
+            let form_id = doc.add_object(Object::Stream(lopdf::Stream::new(
+                form_dict,
+                b"this is not a zlib stream at all, not even close".to_vec(),
+            )));
+            let name = format!("F{i}99");
+            xobjects.set(name.as_str(), Object::Reference(form_id));
+            ap_bytes.extend_from_slice(format!("/{name} Do\n").as_bytes());
+        }
+        let mut resources = Dictionary::new();
+        resources.set("XObject", Object::Dictionary(xobjects));
+        let mut ap_dict = Dictionary::new();
+        ap_dict.set("Resources", Object::Dictionary(resources));
+
+        let mut walk = ShowsValueWalk::new();
+        let state =
+            stream_has_value_painting_operator_depth(&doc, &ap_dict, None, &ap_bytes, 0, &mut walk);
+        assert_eq!(
+            state,
+            ShowsValue::Unknown,
+            "N3-0413: rejected forms are Unknown"
+        );
+        assert_eq!(
+            walk.form_decodes, 1,
+            "N3-0413: byte budget must be spent after the first rejection, decoded {} forms",
+            walk.form_decodes
+        );
+        assert_eq!(
+            walk.bytes_left, 0,
+            "N3-0413: rejection must charge the byte cap, bytes_left {}",
+            walk.bytes_left
+        );
+    }
+
+    #[test]
+    fn n8_0413_depth_capped_unknown_is_not_memoised() {
+        // N8 (0.4.13): a chain of 16 nested forms ends at B, which
+        // draws C showing text; the appearance also draws B
+        // directly AFTER the chain. Deep in the chain B's expansion
+        // hits the depth cap (C is drawn at depth 17) and pre-fix
+        // that Unknown was memoised under B's key, so the direct
+        // draw replayed it instead of expanding C shallowly.
+        // Post-fix depth-cap results are not memoised, so the
+        // direct draw resolves to Shows.
+        let mut doc = Document::with_version("1.7");
+        let mut c_dict = Dictionary::new();
+        c_dict.set("Resources", Object::Dictionary(Dictionary::new()));
+        let c_id = crate::add_stream_object(&mut doc, c_dict, b"BT (Deep99) Tj ET\n".to_vec());
+        let b_id = crate::add_stream_object(&mut doc, Dictionary::new(), b"/Next Do\n".to_vec());
+        let mut chain_ids = Vec::new();
+        for _ in 0..16 {
+            chain_ids.push(crate::add_stream_object(
+                &mut doc,
+                Dictionary::new(),
+                b"/Next Do\n".to_vec(),
+            ));
+        }
+        let set_next = |doc: &mut Document, form_id: ObjectId, target_id: ObjectId| {
+            let mut xobjects = Dictionary::new();
+            xobjects.set("Next", Object::Reference(target_id));
+            let mut resources = Dictionary::new();
+            resources.set("XObject", Object::Dictionary(xobjects));
+            if let Ok(Object::Stream(stream)) = doc.get_object_mut(form_id) {
+                stream.dict.set("Resources", Object::Dictionary(resources));
+            }
+        };
+        set_next(&mut doc, b_id, c_id);
+        for window in chain_ids.windows(2) {
+            set_next(&mut doc, window[0], window[1]);
+        }
+        set_next(&mut doc, *chain_ids.last().expect("16 chain forms"), b_id);
+        let mut xobjects = Dictionary::new();
+        xobjects.set("F199", Object::Reference(chain_ids[0]));
+        xobjects.set("B99", Object::Reference(b_id));
+        let mut resources = Dictionary::new();
+        resources.set("XObject", Object::Dictionary(xobjects));
+        let mut ap_dict = Dictionary::new();
+        ap_dict.set("Resources", Object::Dictionary(resources));
+
+        let ap_bytes = b"/F199 Do /B99 Do\n".to_vec();
+        let mut walk = ShowsValueWalk::new();
+        let state =
+            stream_has_value_painting_operator_depth(&doc, &ap_dict, None, &ap_bytes, 0, &mut walk);
+        assert_eq!(
+            state,
+            ShowsValue::Shows,
+            "N8-0413: direct draw of B must expand C shallowly and prove Shows"
+        );
+    }
+
+    #[test]
+    fn n8_0413_memo_hit_survives_spent_step_budget() {
+        // N8 (0.4.13), second half: the memo must be checked BEFORE
+        // the spent-budget test. Pre-fix the walk loop skipped
+        // every `Do` once a budget was spent, so even a memoised
+        // Shows result replayed as Unknown after the last step.
+        let mut doc = Document::with_version("1.7");
+        let mut tile_dict = Dictionary::new();
+        tile_dict.set("Resources", Object::Dictionary(Dictionary::new()));
+        let tile_id =
+            crate::add_stream_object(&mut doc, tile_dict, b"BT (Tile99) Tj ET\n".to_vec());
+        let mut xobjects = Dictionary::new();
+        xobjects.set("Tile99", Object::Reference(tile_id));
+        let mut resources = Dictionary::new();
+        resources.set("XObject", Object::Dictionary(xobjects));
+        let mut ap_dict = Dictionary::new();
+        ap_dict.set("Resources", Object::Dictionary(resources));
+
+        let one = b"/Tile99 Do\n".to_vec();
+        let mut walk = ShowsValueWalk::new();
+        let first =
+            stream_has_value_painting_operator_depth(&doc, &ap_dict, None, &one, 0, &mut walk);
+        assert_eq!(first, ShowsValue::Shows, "N8-0413: tile shows its text");
+        assert_eq!(walk.form_decodes, 1, "N8-0413: tile inflated once");
+        walk.steps_left = 0; // spend the step budget, as a long walk would
+        let second =
+            stream_has_value_painting_operator_depth(&doc, &ap_dict, None, &one, 0, &mut walk);
+        assert_eq!(
+            second,
+            ShowsValue::Shows,
+            "N8-0413: memoised Shows must replay even with the step budget spent"
+        );
+        assert_eq!(
+            walk.form_decodes, 1,
+            "N8-0413: memo hit must not re-inflate"
+        );
+        assert_eq!(walk.steps_used, 1, "N8-0413: memo hit must be free");
+    }
+
+    #[test]
+    fn n10_0413_parent_cycle_terminates_unprovable() {
+        // N10 (0.4.12) test audit: page_resources_object's /Parent
+        // cycle guard was untested (n10_0412 covers one level). A
+        // page <-> pages /Parent cycle with no /Resources anywhere
+        // must terminate (seen-set) and report unprovable (None),
+        // not loop to the depth cap and spin.
+        let mut doc = Document::with_version("1.7");
+        let page_id = doc.add_object(Object::Dictionary(Dictionary::new()));
+        let pages_id = doc.add_object(Object::Dictionary(Dictionary::new()));
+        doc.get_dictionary_mut(page_id)
+            .expect("page dict")
+            .set("Parent", Object::Reference(pages_id));
+        doc.get_dictionary_mut(pages_id)
+            .expect("pages dict")
+            .set("Parent", Object::Reference(page_id));
+        assert_eq!(
+            page_resources_object(&doc, page_id),
+            None,
+            "N10-0413: /Parent cycle with no /Resources is unprovable, and must terminate"
+        );
+    }
+
+    #[test]
+    fn n1_0413_has_value_walk_step_budget_exhaustion_is_valued() {
+        // N1 test audit (0.4.13): n1_0411's self-referencing array
+        // short-circuits at step 2 via the active set, so REMOVING
+        // the step budget would still pass it. A wide array of 300
+        // nulls charges one step per element at sibling depth (the
+        // depth cap never fires): with the budget the walk stops
+        // at exactly MAX_HAS_VALUE_STEPS and counts as valued
+        // (unprovable); without it the walk returns false after
+        // 301 steps. Both asserts fail on budget removal.
+        let doc = Document::with_version("1.7");
+        let obj = Object::Array((0..300).map(|_| Object::Null).collect());
+        let mut walk = HasValueWalk::new();
+        let valued = walk.visit(&doc, &obj, 0);
+        assert!(
+            valued,
+            "N1-0413 seam: step-budget exhaustion counts as valued (unprovable)"
+        );
+        assert_eq!(
+            walk.steps_used, MAX_HAS_VALUE_STEPS,
+            "N1-0413 seam: walk must stop at the step budget, used {}",
+            walk.steps_used
+        );
     }
 
     #[test]
